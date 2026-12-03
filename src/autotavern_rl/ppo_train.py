@@ -465,6 +465,11 @@ def run_training(
             total_decisions = int(ckpt["total_decisions"])
             if "runner_waves" in ckpt:
                 runner.load_state_dict({"wave_counter": int(ckpt["runner_waves"])})
+            if rank == 0:
+                print(
+                    f"[ppo_train] Resumed from iteration {start_iter} ({total_decisions:,} decisions)",
+                    flush=True,
+                )
 
     model: torch.nn.Module = base_model
     if train_cfg.compile and device.type == "cuda":
@@ -480,7 +485,7 @@ def run_training(
         if rank != 0:
             return
         try:
-            ckpt_mgr.save_full(
+            saved = ckpt_mgr.save_full(
                 step_iter,
                 {
                     "iteration": step_iter,
@@ -492,6 +497,7 @@ def run_training(
                     "train_cfg": asdict(train_cfg),
                 },
             )
+            print(f"[ppo_train] Saved checkpoint: {saved.name}", flush=True)
         except DiskGuardError as exc:
             print(f"[ppo_train] DiskGuardError on rank 0 while saving step {step_iter}: {exc}", flush=True)
 
@@ -569,6 +575,15 @@ def run_training(
                 }
                 with open(metrics_path, "a", encoding="utf-8") as mf:
                     mf.write(json.dumps(rec) + "\n")
+                print(
+                    f"[iter={it:4d}/{train_cfg.total_iterations}] "
+                    f"dec={total_decisions:,} fps={rec['decisions_per_sec']:.0f} "
+                    f"place={rec['avg_placement']:.2f} top1={rec['top1_rate']:.2f} "
+                    f"top4={rec['top4_rate']:.2f} ev={rec['explained_variance']:.3f} "
+                    f"ent={rec['entropy']:.2f} kl={rec['approx_kl']:.4f} "
+                    f"p_acc={rec['placement_acc']:.2f}",
+                    flush=True,
+                )
 
                 should_ckpt = (
                     it % max(1, train_cfg.checkpoint_every_iters) == 0
