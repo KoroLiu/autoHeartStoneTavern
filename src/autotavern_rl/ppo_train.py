@@ -1,0 +1,592 @@
+"""Deadlock-free multi-GPU DDP PPO trainer (Rung 1 synchronous on-policy baseline)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import signal
+import time
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+import yaml
+import taverngym
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+from autotavern_rl.card_text_emb import load_or_build_card_tables
+from autotavern_rl.checkpoint import CheckpointManager
+from autotavern_rl.env_runner import EnvRunner
+from autotavern_rl.episode_buffer import RolloutBatch, collect_complete_episodes
+from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
+from autotavern_rl.obs_adapter import ObsAdapter
+
+
+@dataclass
+class TrainConfig:
+    seed: int = 42
+    mode: str = "bots"
+    n_games_per_rank: int = 64
+    threads_per_rank: int = 8
+    target_decisions_per_iter: int = 16384
+    total_iterations: int = 100
+
+    gamma: float = 1.0
+    gae_lambda: float = 0.995
+    clip_eps: float = 0.2
+    target_kl: float = 0.05
+    kl_abort_mult: float = 3.0
+    entropy_coef: float = 0.01
+    value_coef: float = 0.5
+    aux_coef: float = 0.1
+    lr: float = 3.0e-4
+    grad_norm_clip: float = 1.0
+    minibatch_size: int = 8192
+    micro_batch_size: int = 512
+    epochs: int = 1
+
+    precision: str = "fp32"  # "fp32" or "amp_bf16"
+    allow_tf32: bool = False
+    compile: bool = False
+
+    checkpoint_every_iters: int = 10
+    eval_every_iters: int = 10
+    max_runs_gb: float = 15.0
+    min_partition_free_gb: float = 20.0
+    keep_full_checkpoints: int = 2
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> "TrainConfig":
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        return cls(**data)
+
+
+def _amp_dtype(precision: str, device: torch.device) -> torch.dtype | None:
+    if precision == "amp_bf16" and device.type == "cuda":
+        return torch.bfloat16
+    if precision not in ("fp32", "amp_bf16"):
+        raise ValueError(f"Unsupported precision: {precision}")
+    return None
+
+
+def _amp_context(device: torch.device, amp_dtype: torch.dtype | None):
+    if amp_dtype is not None and device.type == "cuda":
+        return torch.amp.autocast("cuda", dtype=amp_dtype)
+    return nullcontext()
+
+
+def _is_distributed(world_size: int) -> bool:
+    return world_size > 1 and dist.is_available() and dist.is_initialized()
+
+
+def _sync_stop_flag(
+    stop_flag_fn: Callable[[], bool] | None,
+    device: torch.device,
+    world_size: int,
+) -> bool:
+    local_stop = 1 if (stop_flag_fn is not None and stop_flag_fn()) else 0
+    if not _is_distributed(world_size):
+        return bool(local_stop)
+    t = torch.tensor([local_stop], dtype=torch.int64, device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    return bool(t.item())
+
+
+def _global_normalize_advantages(
+    adv: torch.Tensor,
+    device: torch.device,
+    world_size: int,
+) -> tuple[torch.Tensor, float, float]:
+    """Normalize advantages globally across all DDP ranks using exact 1st & 2nd moments."""
+    adv_f64 = adv.to(dtype=torch.float64)
+    local_count = torch.tensor([float(adv_f64.numel())], dtype=torch.float64, device=device)
+    local_sum = adv_f64.sum().unsqueeze(0)
+    local_sq = (adv_f64 * adv_f64).sum().unsqueeze(0)
+
+    if _is_distributed(world_size):
+        stats = torch.cat([local_count, local_sum, local_sq])
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+        total_n, total_sum, total_sq = stats[0].item(), stats[1].item(), stats[2].item()
+    else:
+        total_n, total_sum, total_sq = local_count.item(), local_sum.item(), local_sq.item()
+
+    mean = total_sum / max(1.0, total_n)
+    var = max(0.0, total_sq / max(1.0, total_n) - mean * mean)
+    std = math.sqrt(var) + 1e-8
+    normed = ((adv_f64 - mean) / std).float()
+
+    # Re-check global normalized mean/std for diagnostics
+    n_sum = normed.to(torch.float64).sum().unsqueeze(0)
+    n_sq = (normed.to(torch.float64) ** 2).sum().unsqueeze(0)
+    if _is_distributed(world_size):
+        chk = torch.cat([n_sum, n_sq])
+        dist.all_reduce(chk, op=dist.ReduceOp.SUM)
+        g_mean = chk[0].item() / max(1.0, total_n)
+        g_std = math.sqrt(max(0.0, chk[1].item() / max(1.0, total_n) - g_mean * g_mean))
+    else:
+        g_mean = n_sum.item() / max(1.0, total_n)
+        g_std = math.sqrt(max(0.0, n_sq.item() / max(1.0, total_n) - g_mean * g_mean))
+
+    return normed, g_mean, g_std
+
+
+def _compute_explained_variance(
+    returns: torch.Tensor,
+    values: torch.Tensor,
+    device: torch.device,
+    world_size: int,
+) -> float:
+    y = returns.to(torch.float64)
+    diff = (returns - values).to(torch.float64)
+    n = torch.tensor([float(y.numel())], dtype=torch.float64, device=device)
+    vec = torch.stack([n[0], y.sum(), (y * y).sum(), diff.sum(), (diff * diff).sum()])
+    if _is_distributed(world_size):
+        dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+    total_n = max(1.0, vec[0].item())
+    y_mean = vec[1].item() / total_n
+    y_var = max(0.0, vec[2].item() / total_n - y_mean * y_mean)
+    d_mean = vec[3].item() / total_n
+    d_var = max(0.0, vec[4].item() / total_n - d_mean * d_mean)
+    if y_var < 1e-12:
+        return 0.0
+    return float(1.0 - d_var / y_var)
+
+
+def ppo_update_step(
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    batch: RolloutBatch,
+    adapter: ObsAdapter,
+    cfg: TrainConfig,
+    device: torch.device,
+    rank: int = 0,
+    world_size: int = 1,
+    stop_flag_fn: Callable[[], bool] | None = None,
+) -> dict[str, float]:
+    """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL checks."""
+    raw_model = model.module if hasattr(model, "module") else model
+    amp_dt = _amp_dtype(cfg.precision, device)
+
+    micro_bs = int(cfg.micro_batch_size)
+    grad_accum = max(1, round(cfg.minibatch_size / max(1, world_size * micro_bs)))
+    step_chunk = micro_bs * grad_accum
+
+    # 1. Align sample count across DDP ranks (all_reduce MIN) so collective counts match strictly
+    local_len = int(len(batch.actions))
+    if _is_distributed(world_size):
+        len_t = torch.tensor([local_len], dtype=torch.int64, device=device)
+        dist.all_reduce(len_t, op=dist.ReduceOp.MIN)
+        min_len = int(len_t.item())
+    else:
+        min_len = local_len
+
+    aligned_len = (min_len // step_chunk) * step_chunk
+    if aligned_len == 0:
+        # Fallback for tiny unit-test batches smaller than step_chunk
+        micro_bs = min(micro_bs, min_len)
+        grad_accum = 1
+        step_chunk = micro_bs
+        aligned_len = (min_len // step_chunk) * step_chunk
+
+    # Trim tail cleanly after GAE was already computed per episode
+    features = batch.features[:aligned_len]
+    cards = batch.cards[:aligned_len]
+    masks = batch.action_mask[:aligned_len]
+    actions_t = torch.from_numpy(batch.actions[:aligned_len]).to(device)
+    old_lp_t = torch.from_numpy(batch.old_log_probs[:aligned_len]).to(device)
+    values_t = torch.from_numpy(batch.values[:aligned_len]).to(device)
+    returns_t = torch.from_numpy(batch.returns[:aligned_len]).to(device)
+    raw_adv_t = torch.from_numpy(batch.advantages[:aligned_len]).to(device)
+    placements_t = torch.from_numpy(batch.placements[:aligned_len]).to(device)
+    has_pl_t = torch.from_numpy(batch.has_placement[:aligned_len]).to(device)
+
+    # 2. Global cross-rank advantage normalization & explained variance
+    adv_t, g_adv_mean, g_adv_std = _global_normalize_advantages(raw_adv_t, device, world_size)
+    explained_var = _compute_explained_variance(returns_t, values_t, device, world_size)
+
+    model.train()
+    # Deterministic per-rank permutation seed
+    perm_gen = torch.Generator(device="cpu")
+    perm_gen.manual_seed(cfg.seed + rank * 9973 + aligned_len)
+
+    tot_pi_loss = 0.0
+    tot_v_loss = 0.0
+    tot_pl_loss = 0.0
+    tot_pl_acc = 0.0
+    tot_ent = 0.0
+    tot_clip = 0.0
+    tot_kl = 0.0
+    tot_gnorm = 0.0
+    opt_steps = 0
+    first_mb_ratio_max_err = -1.0
+    stopped_early = False
+    kl_aborted = False
+
+    is_ddp = isinstance(model, DDP)
+
+    for _epoch in range(cfg.epochs):
+        perm = torch.randperm(aligned_len, generator=perm_gen).numpy()
+        for start in range(0, aligned_len, step_chunk):
+            # Lockstep stop check before every optimizer step
+            if _sync_stop_flag(stop_flag_fn, device, world_size):
+                stopped_early = True
+                break
+
+            optimizer.zero_grad(set_to_none=True)
+            step_kl_sum = 0.0
+            step_pi_sum = 0.0
+            step_v_sum = 0.0
+            step_pl_sum = 0.0
+            step_pl_acc_sum = 0.0
+            step_ent_sum = 0.0
+            step_clip_sum = 0.0
+
+            for acc_i in range(grad_accum):
+                mb_start = start + acc_i * micro_bs
+                idx = perm[mb_start : mb_start + micro_bs]
+                mb_obs = adapter.encode_batch(features[idx], cards[idx], device=device)
+                mb_mask = torch.from_numpy(masks[idx]).to(device, non_blocking=True)
+                idx_t = torch.from_numpy(idx).to(device)
+
+                mb_act = actions_t[idx_t]
+                mb_old_lp = old_lp_t[idx_t]
+                mb_ret = returns_t[idx_t]
+                mb_adv = adv_t[idx_t]
+                mb_pl = placements_t[idx_t]
+                mb_has_pl = has_pl_t[idx_t]
+
+                sync_ctx = (
+                    model.no_sync()
+                    if (is_ddp and acc_i < grad_accum - 1)
+                    else nullcontext()
+                )
+                with sync_ctx:
+                    with _amp_context(device, amp_dt):
+                        # Call model via __call__ (DDP hooks fire properly) using forward, then fp32 Categorical
+                        logits, value_pred, pl_logits = model(mb_obs, mb_mask)
+                    dist_pi = torch.distributions.Categorical(logits=logits.float())
+                    new_lp = dist_pi.log_prob(mb_act).float()
+                    entropy = dist_pi.entropy().float().mean()
+
+                    log_ratio = new_lp - mb_old_lp
+                    ratio = torch.exp(log_ratio)
+                    if first_mb_ratio_max_err < 0.0:
+                        first_mb_ratio_max_err = float(torch.max(torch.abs(ratio - 1.0)).item())
+
+                    approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                    clip_frac = ((ratio - 1.0).abs() > cfg.clip_eps).float().mean()
+
+                    surr1 = ratio * mb_adv
+                    surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * mb_adv
+                    pi_loss = -torch.min(surr1, surr2).mean()
+                    v_loss = 0.5 * F.mse_loss(value_pred.float(), mb_ret.float())
+
+                    if mb_has_pl.any():
+                        valid_pl_logits = pl_logits.float()[mb_has_pl]
+                        valid_pl_targets = mb_pl[mb_has_pl]
+                        pl_loss = F.cross_entropy(valid_pl_logits, valid_pl_targets)
+                        pl_acc = (valid_pl_logits.argmax(dim=-1) == valid_pl_targets).float().mean()
+                    else:
+                        pl_loss = torch.zeros((), dtype=torch.float32, device=device)
+                        pl_acc = torch.zeros((), dtype=torch.float32, device=device)
+
+                    loss = (
+                        pi_loss
+                        + cfg.value_coef * v_loss
+                        + cfg.aux_coef * pl_loss
+                        - cfg.entropy_coef * entropy
+                    ) / float(grad_accum)
+                    loss.backward()
+
+                step_kl_sum += float(approx_kl.detach().item())
+                step_pi_sum += float(pi_loss.detach().item())
+                step_v_sum += float(v_loss.detach().item())
+                step_pl_sum += float(pl_loss.detach().item())
+                step_pl_acc_sum += float(pl_acc.detach().item())
+                step_ent_sum += float(entropy.detach().item())
+                step_clip_sum += float(clip_frac.detach().item())
+
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_norm_clip).item())
+            optimizer.step()
+            opt_steps += 1
+
+            step_kl = step_kl_sum / grad_accum
+            if _is_distributed(world_size):
+                kl_t = torch.tensor([step_kl], dtype=torch.float64, device=device)
+                dist.all_reduce(kl_t, op=dist.ReduceOp.AVG)
+                global_step_kl = float(kl_t.item())
+            else:
+                global_step_kl = step_kl
+
+            tot_pi_loss += step_pi_sum / grad_accum
+            tot_v_loss += step_v_sum / grad_accum
+            tot_pl_loss += step_pl_sum / grad_accum
+            tot_pl_acc += step_pl_acc_sum / grad_accum
+            tot_ent += step_ent_sum / grad_accum
+            tot_clip += step_clip_sum / grad_accum
+            tot_kl += global_step_kl
+            tot_gnorm += grad_norm
+
+            # Lockstep KL safety circuit breaker (only on extreme divergence)
+            if cfg.target_kl > 0 and global_step_kl > cfg.kl_abort_mult * cfg.target_kl:
+                kl_aborted = True
+                break
+
+        if stopped_early or kl_aborted:
+            break
+
+    denom = max(1, opt_steps)
+    return {
+        "aligned_samples_per_rank": float(aligned_len),
+        "opt_steps": float(opt_steps),
+        "policy_loss": tot_pi_loss / denom,
+        "value_loss": tot_v_loss / denom,
+        "placement_loss": tot_pl_loss / denom,
+        "placement_acc": tot_pl_acc / denom,
+        "explained_variance": explained_var,
+        "entropy": tot_ent / denom,
+        "clip_frac": tot_clip / denom,
+        "approx_kl": tot_kl / denom,
+        "grad_norm": tot_gnorm / denom,
+        "first_mb_ratio_max_err": max(0.0, first_mb_ratio_max_err),
+        "global_adv_norm_mean": g_adv_mean,
+        "global_adv_norm_std": g_adv_std,
+        "stopped_early": 1.0 if stopped_early else 0.0,
+        "kl_aborted": 1.0 if kl_aborted else 0.0,
+    }
+
+
+def _seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def run_training(
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+    run_dir: Path,
+    text_emb_cache: Path | None = None,
+    resume: bool = False,
+    device_override: str | None = None,
+) -> Path:
+    """Main single-process or torchrun DDP training loop."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+
+    if device_override is not None:
+        device = torch.device(device_override)
+    elif torch.cuda.is_available():
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = torch.device("cpu")
+
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+        torch.backends.cuda.matmul.allow_tf32 = bool(train_cfg.allow_tf32)
+        torch.backends.cudnn.allow_tf32 = bool(train_cfg.allow_tf32)
+
+    did_init_dist = False
+    if world_size > 1 and not dist.is_initialized():
+        backend = "nccl" if (device.type == "cuda" and os.name != "nt") else "gloo"
+        dist.init_process_group(backend=backend)
+        did_init_dist = True
+
+    stop_requested = {"flag": False}
+
+    def _on_signal(_signum, _frame):
+        stop_requested["flag"] = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _on_signal)
+
+    _seed_everything(train_cfg.seed + rank * 1009)
+    adapter = ObsAdapter(taverngym.layout())
+    static_meta, text_emb = load_or_build_card_tables(
+        cache_path=text_emb_cache,
+        use_text_emb=model_cfg.use_text_emb,
+        text_emb_dim=model_cfg.text_emb_dim,
+    )
+    base_model = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(device)
+    optimizer = torch.optim.AdamW(base_model.parameters(), lr=train_cfg.lr)
+
+    run_dir = Path(run_dir)
+    ckpt_mgr = CheckpointManager(
+        run_dir=run_dir,
+        max_runs_gb=train_cfg.max_runs_gb,
+        min_free_gb=train_cfg.min_partition_free_gb,
+        keep_full=train_cfg.keep_full_checkpoints,
+    )
+
+    start_iter = 0
+    total_decisions = 0
+    runner = EnvRunner(
+        n_games=train_cfg.n_games_per_rank,
+        seed=train_cfg.seed + rank * 100_003,
+        threads=train_cfg.threads_per_rank,
+        controlled=(0,),
+    )
+
+    if resume:
+        ckpt = ckpt_mgr.load_latest(map_location=device)
+        if ckpt is not None:
+            base_model.load_state_dict(ckpt["model"])
+            optimizer.load_state_dict(ckpt["optimizer"])
+            start_iter = int(ckpt["iteration"])
+            total_decisions = int(ckpt["total_decisions"])
+            if "runner_waves" in ckpt:
+                runner.load_state_dict({"wave_counter": int(ckpt["runner_waves"])})
+
+    model: torch.nn.Module = base_model
+    if train_cfg.compile and device.type == "cuda":
+        model = torch.compile(model, mode="reduce-overhead")
+    if world_size > 1:
+        model = DDP(model, device_ids=[local_rank] if device.type == "cuda" else None)
+
+    amp_dt = _amp_dtype(train_cfg.precision, device)
+    metrics_path = run_dir / "metrics.jsonl"
+    per_rank_target = math.ceil(train_cfg.target_decisions_per_iter / max(1, world_size))
+
+    try:
+        for it in range(start_iter + 1, train_cfg.total_iterations + 1):
+            t0 = time.perf_counter()
+            batch = collect_complete_episodes(
+                runner=runner,
+                model=model,
+                adapter=adapter,
+                target_decisions=per_rank_target,
+                device=device,
+                gamma=train_cfg.gamma,
+                gae_lambda=train_cfg.gae_lambda,
+                amp_dtype=amp_dt,
+            )
+            assert batch is not None
+
+            # Lockstep check before update
+            if _sync_stop_flag(lambda: stop_requested["flag"], device, world_size):
+                if rank == 0:
+                    ckpt_mgr.save_full(
+                        it - 1,
+                        {
+                            "iteration": it - 1,
+                            "total_decisions": total_decisions,
+                            "model": base_model.state_dict(),
+                            "optimizer": optimizer.state_dict(),
+                            "runner_waves": runner.state_dict()["wave_counter"],
+                            "model_cfg": asdict(model_cfg),
+                            "train_cfg": asdict(train_cfg),
+                        },
+                    )
+                break
+
+            upd = ppo_update_step(
+                model=model,
+                optimizer=optimizer,
+                batch=batch,
+                adapter=adapter,
+                cfg=train_cfg,
+                device=device,
+                rank=rank,
+                world_size=world_size,
+                stop_flag_fn=lambda: stop_requested["flag"],
+            )
+            dt = max(1e-6, time.perf_counter() - t0)
+            iter_decisions = int(upd["aligned_samples_per_rank"]) * world_size
+            total_decisions += iter_decisions
+
+            # Aggregate rollout stats across ranks for clean rank-0 logging
+            roll_vec = torch.tensor(
+                [
+                    batch.stats["completed_games"],
+                    batch.stats["avg_placement"] * batch.stats["completed_games"],
+                    batch.stats["top1_rate"] * batch.stats["completed_games"],
+                    batch.stats["top4_rate"] * batch.stats["completed_games"],
+                    batch.stats["truncated_game_rate"] * batch.stats["completed_games"],
+                ],
+                dtype=torch.float64,
+                device=device,
+            )
+            if _is_distributed(world_size):
+                dist.all_reduce(roll_vec, op=dist.ReduceOp.SUM)
+            g_games = max(1.0, roll_vec[0].item())
+
+            if rank == 0:
+                rec = {
+                    "iteration": it,
+                    "total_decisions": total_decisions,
+                    "decisions_per_sec": iter_decisions / dt,
+                    "world_size": world_size,
+                    "precision": train_cfg.precision,
+                    "allow_tf32": train_cfg.allow_tf32,
+                    "completed_games": g_games,
+                    "avg_placement": roll_vec[1].item() / g_games,
+                    "top1_rate": roll_vec[2].item() / g_games,
+                    "top4_rate": roll_vec[3].item() / g_games,
+                    "truncated_game_rate": roll_vec[4].item() / g_games,
+                    **upd,
+                }
+                with open(metrics_path, "a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(rec) + "\n")
+
+                should_ckpt = (
+                    it % max(1, train_cfg.checkpoint_every_iters) == 0
+                    or it == train_cfg.total_iterations
+                    or upd["stopped_early"] > 0.5
+                )
+                if should_ckpt:
+                    ckpt_mgr.save_full(
+                        it,
+                        {
+                            "iteration": it,
+                            "total_decisions": total_decisions,
+                            "model": base_model.state_dict(),
+                            "optimizer": optimizer.state_dict(),
+                            "runner_waves": runner.state_dict()["wave_counter"],
+                            "model_cfg": asdict(model_cfg),
+                            "train_cfg": asdict(train_cfg),
+                        },
+                    )
+
+            if upd["stopped_early"] > 0.5:
+                break
+    finally:
+        if did_init_dist and dist.is_initialized():
+            dist.destroy_process_group()
+
+    return metrics_path
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="DDP PPO trainer for autoHeartStoneTavern")
+    ap.add_argument("--model-cfg", required=True)
+    ap.add_argument("--train-cfg", required=True)
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--text-emb-cache", default=None)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--device", default=None)
+    args = ap.parse_args()
+
+    run_training(
+        model_cfg=ModelConfig.from_yaml(args.model_cfg),
+        train_cfg=TrainConfig.from_yaml(args.train_cfg),
+        run_dir=Path(args.run_dir),
+        text_emb_cache=Path(args.text_emb_cache) if args.text_emb_cache else None,
+        resume=args.resume,
+        device_override=args.device,
+    )
+
+
+if __name__ == "__main__":
+    main()
