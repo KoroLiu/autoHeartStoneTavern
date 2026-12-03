@@ -1,19 +1,37 @@
-"""Zero-dependency single-file HTML training dashboard and optional HTTP push hook."""
+"""Zero-dependency single-file HTML training dashboard, run lifecycle status, and HTTP push hook."""
 
 from __future__ import annotations
 
 import argparse
 import html
 import json
+import math
 import os
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
+
+from autotavern_rl.watchdog import (
+    RUN_STATUSES,
+    build_dashboard_url,
+    send_wechat_notification,
+)
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
+
+_ACTION_CHART_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("play_mag", "Play/Mag", "#38bdf8"),
+    ("buy", "Buy", "#4ade80"),
+    ("move", "Move", "#f87171"),
+    ("end_turn", "EndTurn", "#fbbf24"),
+    ("refresh", "Refresh", "#a78bfa"),
+    ("freeze", "Freeze", "#22d3ee"),
+    ("sell", "Sell", "#fb923c"),
+    ("upgrade", "Upgrade", "#f472b6"),
+)
 
 
 def format_duration(seconds: float) -> str:
@@ -27,6 +45,90 @@ def _format_ts_cn(epoch_s: float | None) -> str:
     if not epoch_s:
         return "-"
     return datetime.fromtimestamp(float(epoch_s), tz=_BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+
+
+def _is_finite(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+
+def read_run_status(run_dir: Path) -> dict[str, Any]:
+    status_path = run_dir / "status.json"
+    if not status_path.exists():
+        return {}
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_run_status(
+    run_dir: Path,
+    status: str,
+    reason: str = "",
+    *,
+    health: str | None = None,
+    alerts: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Atomically write run lifecycle status (`status.json`) for dashboard & dead-man switch."""
+    if status not in RUN_STATUSES:
+        raise ValueError(f"Unsupported run status {status!r}; expected one of {RUN_STATUSES}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    prev = read_run_status(run_dir)
+    now = time.time()
+    if health is None:
+        if status in ("halted_anomaly", "failed"):
+            health = "HALTED"
+        else:
+            health = str(prev.get("health", "HEALTHY"))
+    if alerts is None:
+        alert_list = list(prev.get("alerts") or [])
+    else:
+        alert_list = [dict(a) for a in alerts]
+
+    payload = {
+        "status": status,
+        "reason": reason,
+        "health": health,
+        "alerts": alert_list,
+        "updated_at": now,
+        "updated_at_cn": _format_ts_cn(now),
+    }
+    target = run_dir / "status.json"
+    tmp = run_dir / f".status.{os.getpid()}.tmp.json"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+    return payload
+
+
+def report_run_status(
+    run_dir: Path,
+    status: str,
+    reason: str = "",
+    *,
+    health: str | None = None,
+    alerts: Sequence[dict[str, Any]] | None = None,
+    push: bool = True,
+    notify: bool = False,
+    notify_title: str | None = None,
+    notify_md: str | None = None,
+) -> dict[str, Any]:
+    """Update status.json, regenerate dashboard HTML, optionally push to VPS and notify WeChat."""
+    write_run_status(run_dir, status, reason=reason, health=health, alerts=alerts)
+    _, doc, summary = write_dashboard(run_dir)
+    if push:
+        push_dashboard_if_configured(run_dir, doc, summary)
+    if notify:
+        url = build_dashboard_url(run_dir.name)
+        title = notify_title or f"[{status.upper()}] {run_dir.name}"
+        md = notify_md or f"### {title}\n- **状态**: `{status}`\n- **说明**: {reason or '-'}"
+        send_wechat_notification(title, md, dashboard_url=url)
+    return summary
 
 
 def load_metrics(metrics_path: Path) -> list[dict[str, Any]]:
@@ -53,27 +155,28 @@ def read_log_tail(log_path: Path, max_lines: int = 60) -> str:
 
 def _svg_line_chart(
     title: str,
-    xs: list[float],
-    series: list[tuple[str, list[float], str]],
+    xs: Sequence[float],
+    series: Sequence[tuple[str, Sequence[float | None], str]],
     *,
     y_min: float | None = None,
     y_max: float | None = None,
     target_y: float | None = None,
     target_label: str = "",
     unit: str = "",
+    empty_text: str = "Waiting for training iterations...",
 ) -> str:
     width, height = 560, 220
     pad_l, pad_r, pad_t, pad_b = 52, 16, 20, 30
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
 
-    all_ys = [v for _, ys, _ in series for v in ys if v == v]
-    if target_y is not None:
+    all_ys = [float(v) for _, ys, _ in series for v in ys if _is_finite(v)]
+    if target_y is not None and all_ys:
         all_ys.append(target_y)
     if not xs or not all_ys:
         return (
             f'<div class="card"><h3>{html.escape(title)}</h3>'
-            f'<div class="empty">Waiting for training iterations...</div></div>'
+            f'<div class="empty">{html.escape(empty_text)}</div></div>'
         )
 
     lo = min(all_ys) if y_min is None else y_min
@@ -131,7 +234,8 @@ def _svg_line_chart(
     paths_svg: list[str] = []
     legend_parts: list[str] = []
     for name, ys, color in series:
-        pts = [f"{px(x):.1f},{py(y):.1f}" for x, y in zip(xs, ys) if y == y]
+        valid_pairs = [(x, float(y)) for x, y in zip(xs, ys) if _is_finite(y)]
+        pts = [f"{px(x):.1f},{py(y):.1f}" for x, y in valid_pairs]
         if len(pts) == 1:
             cx, cy = pts[0].split(",")
             paths_svg.append(f'<circle cx="{cx}" cy="{cy}" r="3.5" fill="{color}"/>')
@@ -140,9 +244,14 @@ def _svg_line_chart(
                 f'<polyline fill="none" stroke="{color}" stroke-width="2" '
                 f'stroke-linejoin="round" points="{" ".join(pts)}"/>'
             )
-            lx, ly = pts[-1].split(",")
-            paths_svg.append(f'<circle cx="{lx}" cy="{ly}" r="3" fill="{color}"/>')
-        last_val = f"{ys[-1]:.3f}{unit}" if ys else "-"
+            if len(pts) <= 20:
+                for pt in pts:
+                    cx, cy = pt.split(",")
+                    paths_svg.append(f'<circle cx="{cx}" cy="{cy}" r="2.8" fill="{color}"/>')
+            else:
+                lx, ly = pts[-1].split(",")
+                paths_svg.append(f'<circle cx="{lx}" cy="{ly}" r="3" fill="{color}"/>')
+        last_val = f"{valid_pairs[-1][1]:.3f}{unit}" if valid_pairs else "-"
         legend_parts.append(
             f'<span class="leg"><i style="background:{color}"></i>'
             f'{html.escape(name)}: <b>{html.escape(last_val)}</b></span>'
@@ -158,11 +267,30 @@ def _svg_line_chart(
     )
 
 
+def _latest_finite(rows: Sequence[dict[str, Any]], key: str) -> float | None:
+    for r in reversed(rows):
+        if _is_finite(r.get(key)):
+            return float(r[key])
+    return None
+
+
 def build_summary(run_dir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
     now = time.time()
+    status_obj = read_run_status(run_dir)
+    status = str(status_obj.get("status") or ("running" if rows else "waiting_gpu"))
+    status_reason = str(status_obj.get("reason") or "")
+    health = str(status_obj.get("health") or ("HALTED" if status in ("halted_anomaly", "failed") else "HEALTHY"))
+    alerts = list(status_obj.get("alerts") or [])
+    status_ts = float(status_obj["updated_at"]) if _is_finite(status_obj.get("updated_at")) else 0.0
+
     if not rows:
+        ts = status_ts if status_ts > 0.0 else now
         return {
             "run_name": run_dir.name,
+            "status": status,
+            "status_reason": status_reason,
+            "health": health,
+            "alerts": alerts,
             "iteration": 0,
             "total_decisions": 0,
             "elapsed_s": 0.0,
@@ -174,18 +302,22 @@ def build_summary(run_dir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
             "decisions_per_game": None,
             "explained_variance": None,
             "entropy": None,
-            "updated_at": now,
-            "updated_at_cn": _format_ts_cn(now),
+            "norm_entropy": None,
+            "tb_decision_acc": None,
+            "eval_avg_placement": None,
+            "action_fracs": None,
+            "updated_at": ts,
+            "updated_at_cn": _format_ts_cn(ts),
         }
+
     last = rows[-1]
-    placements = [float(r["avg_placement"]) for r in rows if "avg_placement" in r]
-    # Estimate cumulative elapsed_s even for older logs without elapsed_s
-    if "elapsed_s" in last:
+    placements = [float(r["avg_placement"]) for r in rows if _is_finite(r.get("avg_placement"))]
+    if _is_finite(last.get("elapsed_s")):
         elapsed_s = float(last["elapsed_s"])
     else:
         elapsed_s = sum(
             float(r.get("iter_s", 0.0))
-            if "iter_s" in r
+            if _is_finite(r.get("iter_s"))
             else (
                 float(r.get("aligned_samples_per_rank", 0.0))
                 * float(r.get("world_size", 1.0))
@@ -195,26 +327,93 @@ def build_summary(run_dir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
         )
     games = max(1.0, float(last.get("completed_games", 1.0)))
     iter_dec = float(last.get("aligned_samples_per_rank", 0.0)) * float(last.get("world_size", 1.0))
-    dec_per_game = float(last.get("decisions_per_game", iter_dec / games))
-    ts = float(last.get("wall_time_s", now))
+    dec_per_game = float(last["decisions_per_game"]) if _is_finite(last.get("decisions_per_game")) else (iter_dec / games)
+    metric_ts = float(last["wall_time_s"]) if _is_finite(last.get("wall_time_s")) else now
+    ts = max(metric_ts, status_ts)
+
+    norm_ent = _latest_finite(rows, "norm_entropy")
+    tb_acc = _latest_finite(rows, "tb_decision_acc")
+    eval_pl = _latest_finite(rows, "eval_avg_placement")
+    latest_fracs = next((r["action_fracs"] for r in reversed(rows) if isinstance(r.get("action_fracs"), dict)), None)
+
     return {
         "run_name": run_dir.name,
+        "status": status,
+        "status_reason": status_reason,
+        "health": health,
+        "alerts": alerts,
         "iteration": int(last.get("iteration", len(rows))),
         "total_decisions": int(last.get("total_decisions", 0)),
         "elapsed_s": round(elapsed_s, 1),
-        "avg_placement": round(float(last.get("avg_placement", 0.0)), 3),
+        "avg_placement": round(float(last["avg_placement"]), 3) if _is_finite(last.get("avg_placement")) else None,
         "best_placement": round(min(placements), 3) if placements else None,
-        "top1_rate": round(float(last.get("top1_rate", 0.0)), 4),
-        "top4_rate": round(float(last.get("top4_rate", 0.0)), 4),
-        "decisions_per_sec": round(float(last.get("decisions_per_sec", 0.0)), 1),
+        "top1_rate": round(float(last["top1_rate"]), 4) if _is_finite(last.get("top1_rate")) else None,
+        "top4_rate": round(float(last["top4_rate"]), 4) if _is_finite(last.get("top4_rate")) else None,
+        "decisions_per_sec": round(float(last["decisions_per_sec"]), 1) if _is_finite(last.get("decisions_per_sec")) else None,
         "decisions_per_game": round(dec_per_game, 1),
-        "explained_variance": round(float(last.get("explained_variance", 0.0)), 4),
-        "entropy": round(float(last.get("entropy", 0.0)), 3),
+        "explained_variance": round(float(last["explained_variance"]), 4) if _is_finite(last.get("explained_variance")) else None,
+        "entropy": round(float(last["entropy"]), 3) if _is_finite(last.get("entropy")) else None,
+        "norm_entropy": round(norm_ent, 4) if norm_ent is not None else None,
+        "tb_decision_acc": round(tb_acc, 4) if tb_acc is not None else None,
+        "eval_avg_placement": round(eval_pl, 3) if eval_pl is not None else None,
+        "action_fracs": latest_fracs,
         "precision": str(last.get("precision", "fp32")),
         "world_size": int(last.get("world_size", 1)),
         "updated_at": ts,
         "updated_at_cn": _format_ts_cn(ts),
     }
+
+
+def _render_health_banner(summary: dict[str, Any]) -> str:
+    status = str(summary.get("status", "running")).lower()
+    health = str(summary.get("health", "HEALTHY")).upper()
+    reason = str(summary.get("status_reason") or "")
+    alerts = summary.get("alerts") or []
+
+    if health == "HALTED" or status in ("halted_anomaly", "failed"):
+        cls = "banner halt"
+        badge = "HALTED"
+    elif status == "waiting_gpu":
+        cls = "banner wait"
+        badge = "WAITING_GPU"
+    elif health == "WARNING":
+        cls = "banner warn"
+        badge = "WARNING"
+    else:
+        cls = "banner ok"
+        badge = "HEALTHY"
+
+    status_label = status.upper()
+    reason_html = f'<span class="b-reason">{html.escape(reason)}</span>' if reason else ""
+    wait_note = (
+        '<div class="b-note">实验室共享卡礼让排队中：VPS 15 分钟失联死人开关已自动暂停，避免误报。</div>'
+        if status == "waiting_gpu"
+        else ""
+    )
+
+    alert_items: list[str] = []
+    for al in alerts:
+        lvl = str(al.get("level", "warn")).lower()
+        lvl_tag = "熔断" if lvl == "halt" else ("喜报" if lvl == "milestone" else "告警")
+        al_title = html.escape(str(al.get("title", "")))
+        al_msg = html.escape(str(al.get("message", "")))
+        al_sug = html.escape(str(al.get("suggestion", "")))
+        sug_html = f'<div class="al-sug">建议：{al_sug}</div>' if al_sug else ""
+        alert_items.append(
+            f'<li class="al-{html.escape(lvl)}"><b>[{lvl_tag}] {al_title}</b> — {al_msg}{sug_html}</li>'
+        )
+    alerts_html = f'<ul class="b-alerts">{"".join(alert_items)}</ul>' if alert_items else ""
+
+    return (
+        f'<section class="{cls}">'
+        f'<div class="b-top">'
+        f'<span class="pill pill-{html.escape(badge.lower())}">{html.escape(badge)}</span>'
+        f'<span class="pill pill-st">{html.escape(status_label)}</span>'
+        f'{reason_html}'
+        f'</div>'
+        f'{wait_note}{alerts_html}'
+        f'</section>'
+    )
 
 
 def render_dashboard_html(
@@ -227,33 +426,63 @@ def render_dashboard_html(
     page_title = title or f"AutoTavern RL - {run_dir.name}"
 
     xs = [float(r.get("iteration", idx + 1)) for idx, r in enumerate(rows)]
-    places = [float(r.get("avg_placement", 0.0)) for r in rows]
-    top1s = [float(r.get("top1_rate", 0.0)) * 100.0 for r in rows]
-    top4s = [float(r.get("top4_rate", 0.0)) * 100.0 for r in rows]
-    evs = [float(r.get("explained_variance", 0.0)) for r in rows]
-    paccs = [float(r.get("placement_acc", 0.0)) for r in rows]
-    ents = [float(r.get("entropy", 0.0)) for r in rows]
-    kls = [float(r.get("approx_kl", 0.0)) for r in rows]
-    fps_list = [float(r.get("decisions_per_sec", 0.0)) for r in rows]
-    dec_per_game_list = [
-        float(
-            r.get(
-                "decisions_per_game",
-                (float(r.get("aligned_samples_per_rank", 0.0)) * float(r.get("world_size", 1.0)))
-                / max(1.0, float(r.get("completed_games", 1.0))),
-            )
+    places: list[float | None] = [float(r["avg_placement"]) if _is_finite(r.get("avg_placement")) else None for r in rows]
+    eval_places: list[float | None] = [
+        float(r["eval_avg_placement"]) if _is_finite(r.get("eval_avg_placement")) else None for r in rows
+    ]
+    top1s: list[float | None] = [float(r["top1_rate"]) * 100.0 if _is_finite(r.get("top1_rate")) else None for r in rows]
+    top4s: list[float | None] = [float(r["top4_rate"]) * 100.0 if _is_finite(r.get("top4_rate")) else None for r in rows]
+    evs: list[float | None] = [
+        float(r["explained_variance"]) if _is_finite(r.get("explained_variance")) else None for r in rows
+    ]
+    paccs: list[float | None] = [float(r["placement_acc"]) if _is_finite(r.get("placement_acc")) else None for r in rows]
+    ents: list[float | None] = [float(r["entropy"]) if _is_finite(r.get("entropy")) else None for r in rows]
+    norm_ents: list[float | None] = [
+        float(r["norm_entropy"]) if _is_finite(r.get("norm_entropy")) else None for r in rows
+    ]
+    kls: list[float | None] = [float(r["approx_kl"]) * 100.0 if _is_finite(r.get("approx_kl")) else None for r in rows]
+    fps_list: list[float | None] = [
+        float(r["decisions_per_sec"]) if _is_finite(r.get("decisions_per_sec")) else None for r in rows
+    ]
+    dec_per_game_list: list[float | None] = [
+        float(r["decisions_per_game"])
+        if _is_finite(r.get("decisions_per_game"))
+        else (
+            (float(r.get("aligned_samples_per_rank", 0.0)) * float(r.get("world_size", 1.0)))
+            / max(1.0, float(r.get("completed_games", 1.0)))
         )
         for r in rows
     ]
-    iter_s_list = [float(r.get("iter_s", 0.0)) for r in rows]
-    roll_s_list = [float(r.get("rollout_s", 0.0)) for r in rows]
-    upd_s_list = [float(r.get("update_s", 0.0)) for r in rows]
+    iter_s_list: list[float | None] = [float(r["iter_s"]) if _is_finite(r.get("iter_s")) else None for r in rows]
+    roll_s_list: list[float | None] = [float(r["rollout_s"]) if _is_finite(r.get("rollout_s")) else None for r in rows]
+    upd_s_list: list[float | None] = [float(r["update_s"]) if _is_finite(r.get("update_s")) else None for r in rows]
+
+    tb_dec_accs: list[float | None] = [
+        float(r["tb_decision_acc"]) * 100.0 if _is_finite(r.get("tb_decision_acc")) else None for r in rows
+    ]
+    tb_full_accs: list[float | None] = [
+        float(r["tb_full_acc"]) * 100.0 if _is_finite(r.get("tb_full_acc")) else None for r in rows
+    ]
+
+    action_series: list[tuple[str, list[float | None], str]] = []
+    for key, label, color in _ACTION_CHART_SPECS:
+        ys = [
+            float(r["action_fracs"][key]) * 100.0
+            if isinstance(r.get("action_fracs"), dict) and _is_finite(r["action_fracs"].get(key))
+            else None
+            for r in rows
+        ]
+        action_series.append((label, ys, color))
+
+    place_series: list[tuple[str, Sequence[float | None], str]] = [("train_place", places, "#38bdf8")]
+    if any(v is not None for v in eval_places):
+        place_series.append(("eval_1v7_place", eval_places, "#4ade80"))
 
     charts = [
         _svg_line_chart(
             "Avg Placement (1v7 Bots, Lower is Better)",
             xs,
-            [("avg_placement", places, "#38bdf8")],
+            place_series,
             y_min=1.0,
             y_max=8.0,
             target_y=3.5,
@@ -275,9 +504,37 @@ def render_dashboard_html(
             y_max=1.05,
         ),
         _svg_line_chart(
+            "Normalized Entropy (H / ln(K_valid), K>=2)",
+            xs,
+            [("norm_entropy", norm_ents, "#34d399")],
+            y_min=0.0,
+            y_max=1.0,
+            target_y=0.12,
+            target_label="Collapse Warning (0.12)",
+            empty_text="Waiting for normalized entropy metrics...",
+        ),
+        _svg_line_chart(
+            "Tavern Action Breakdown (%)",
+            xs,
+            action_series,
+            y_min=0.0,
+            y_max=100.0,
+            unit="%",
+            empty_text="Waiting for action breakdown metrics...",
+        ),
+        _svg_line_chart(
+            "TavernBench 30-Task Accuracy (%)",
+            xs,
+            [("decision_acc %", tb_dec_accs, "#38bdf8"), ("full_play_acc %", tb_full_accs, "#c084fc")],
+            y_min=0.0,
+            y_max=100.0,
+            unit="%",
+            empty_text="Waiting for periodic TavernBench evaluation...",
+        ),
+        _svg_line_chart(
             "Policy Entropy & Approx KL",
             xs,
-            [("entropy", ents, "#f472b6"), ("approx_kl x100", [k * 100.0 for k in kls], "#2dd4bf")],
+            [("entropy", ents, "#f472b6"), ("approx_kl x100", kls, "#2dd4bf")],
         ),
         _svg_line_chart(
             "Decisions / Game (Action-Loop Health Monitor)",
@@ -294,12 +551,16 @@ def render_dashboard_html(
             y_min=0.0,
         ),
     ]
-    if any(v > 0 for v in iter_s_list):
+    if any(v is not None and v > 0 for v in iter_s_list):
         charts.append(
             _svg_line_chart(
                 "Iteration Duration Breakdown (seconds)",
                 xs,
-                [("total_s", iter_s_list, "#e2e8f0"), ("rollout_s", roll_s_list, "#38bdf8"), ("update_s", upd_s_list, "#f87171")],
+                [
+                    ("total_s", iter_s_list, "#e2e8f0"),
+                    ("rollout_s", roll_s_list, "#38bdf8"),
+                    ("update_s", upd_s_list, "#f87171"),
+                ],
                 y_min=0.0,
                 unit="s",
             )
@@ -307,14 +568,23 @@ def render_dashboard_html(
 
     dpg = summary["decisions_per_game"]
     dpg_cls = "warn" if (dpg is not None and dpg > 600.0) else ""
+    nent = summary.get("norm_entropy")
+    nent_cls = "warn" if (nent is not None and nent < 0.12) else ""
     place_str = f"{summary['avg_placement']:.2f}" if summary["avg_placement"] is not None else "-"
     best_str = f"best {summary['best_placement']:.2f}" if summary["best_placement"] is not None else "-"
     top4_str = f"{summary['top4_rate'] * 100:.1f}%" if summary["top4_rate"] is not None else "-"
     top1_str = f"top1 {summary['top1_rate'] * 100:.1f}%" if summary["top1_rate"] is not None else "-"
     ev_str = f"{summary['explained_variance']:.3f}" if summary["explained_variance"] is not None else "-"
+    nent_str = f"{nent:.3f}" if nent is not None else "-"
+    ent_str = f"{summary['entropy']:.2f}" if summary["entropy"] is not None else "-"
+    tb_str = f"{summary['tb_decision_acc'] * 100:.1f}%" if summary.get("tb_decision_acc") is not None else "-"
+    eval_pl_str = (
+        f"eval {summary['eval_avg_placement']:.2f}" if summary.get("eval_avg_placement") is not None else "no eval yet"
+    )
     fps_str = f"{summary['decisions_per_sec']:.0f}/s" if summary["decisions_per_sec"] is not None else "-"
     dpg_str = f"{dpg:.0f}/g" if dpg is not None else "-"
 
+    health_banner = _render_health_banner(summary)
     log_tail = html.escape(read_log_tail(run_dir / "train.log", max_lines=log_tail_lines))
 
     doc = f"""<!doctype html>
@@ -328,13 +598,30 @@ def render_dashboard_html(
   :root {{ color-scheme: dark; }}
   body {{ margin:0; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f141e; color:#e5e7eb; }}
   .wrap {{ max-width:1240px; margin:0 auto; padding:16px; }}
-  header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:14px; border-bottom:1px solid #242c3c; padding-bottom:10px; }}
+  header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:12px; border-bottom:1px solid #242c3c; padding-bottom:10px; }}
   h1 {{ font-size:20px; margin:0; color:#f8fafc; }}
   .meta {{ font-size:12px; color:#94a3b8; }}
-  .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-bottom:16px; }}
+  .banner {{ border-radius:10px; padding:12px 14px; margin-bottom:14px; border:1px solid #242c3c; background:#161d2b; }}
+  .banner.ok {{ border-color:#15803d; background:#0d1f17; }}
+  .banner.wait {{ border-color:#2563eb; background:#0f1a2e; }}
+  .banner.warn {{ border-color:#d97706; background:#231b0e; }}
+  .banner.halt {{ border-color:#dc2626; background:#281115; }}
+  .b-top {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; }}
+  .pill {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:0.4px; }}
+  .pill-healthy {{ background:#16a34a; color:#fff; }}
+  .pill-waiting_gpu {{ background:#2563eb; color:#fff; }}
+  .pill-warning {{ background:#d97706; color:#111827; }}
+  .pill-halted {{ background:#dc2626; color:#fff; }}
+  .pill-st {{ background:#242c3c; color:#cbd5e1; }}
+  .b-reason {{ font-size:13px; color:#e2e8f0; }}
+  .b-note {{ font-size:12px; color:#93c5fd; margin-top:6px; }}
+  .b-alerts {{ margin:8px 0 0 0; padding-left:18px; font-size:12px; line-height:1.5; }}
+  .b-alerts li {{ margin-bottom:4px; }}
+  .al-sug {{ color:#cbd5e1; opacity:0.9; margin-top:2px; }}
+  .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; margin-bottom:16px; }}
   .kpi {{ background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:12px; }}
   .kpi .lbl {{ font-size:11px; color:#94a3b8; text-transform:uppercase; }}
-  .kpi .val {{ font-size:22px; font-weight:700; margin-top:4px; color:#f8fafc; }}
+  .kpi .val {{ font-size:21px; font-weight:700; margin-top:4px; color:#f8fafc; }}
   .kpi .sub {{ font-size:11px; color:#94a3b8; margin-top:2px; }}
   .kpi.warn {{ border-color:#f59e0b; }}
   .kpi.warn .val {{ color:#fbbf24; }}
@@ -358,13 +645,16 @@ def render_dashboard_html(
     <h1>{html.escape(page_title)}</h1>
     <div class="meta">Updated: {html.escape(summary['updated_at_cn'])} | Auto-refresh 30s | <a href="/" onclick="location.href='/'+location.search;return false;">All Runs</a></div>
   </header>
+  {health_banner}
   <section class="kpis">
     <div class="kpi"><div class="lbl">Iteration</div><div class="val">{summary['iteration']}</div><div class="sub">{summary['total_decisions']:,} dec</div></div>
     <div class="kpi"><div class="lbl">Elapsed</div><div class="val">{format_duration(summary['elapsed_s'])}</div><div class="sub">{summary.get('world_size', 1)} GPU ({html.escape(str(summary.get('precision', 'fp32')))})</div></div>
     <div class="kpi"><div class="lbl">Avg Placement</div><div class="val">{place_str}</div><div class="sub">{best_str} (goal &le; 3.5)</div></div>
     <div class="kpi"><div class="lbl">Top-4 Rate</div><div class="val">{top4_str}</div><div class="sub">{top1_str}</div></div>
-    <div class="kpi"><div class="lbl">Explained Var</div><div class="val">{ev_str}</div><div class="sub">ent {summary['entropy'] if summary['entropy'] is not None else '-'}</div></div>
-    <div class="kpi {dpg_cls}"><div class="lbl">Dec / Game</div><div class="val">{dpg_str}</div><div class="sub">fps {fps_str}</div></div>
+    <div class="kpi"><div class="lbl">TavernBench</div><div class="val">{tb_str}</div><div class="sub">{eval_pl_str}</div></div>
+    <div class="kpi {nent_cls}"><div class="lbl">Norm Entropy</div><div class="val">{nent_str}</div><div class="sub">raw ent {ent_str}</div></div>
+    <div class="kpi"><div class="lbl">Explained Var</div><div class="val">{ev_str}</div><div class="sub">fps {fps_str}</div></div>
+    <div class="kpi {dpg_cls}"><div class="lbl">Dec / Game</div><div class="val">{dpg_str}</div><div class="sub">halt &gt; 1500 x3</div></div>
   </section>
   <section class="grid">
     {"".join(charts)}

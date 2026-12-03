@@ -16,6 +16,7 @@ from typing import Callable
 import yaml
 
 from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
+from autotavern_rl.dashboard import read_run_status, report_run_status
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,7 @@ def wait_for_idle_gpus(
     confirm_polls: int = 2,
     query_fn: Callable[[], list[GpuStatus]] = query_gpus,
     sleep_fn: Callable[[float], None] = time.sleep,
+    on_wait_tick: Callable[[int, int], None] | None = None,
 ) -> list[int]:
     """Politely poll until `count` GPUs stay strictly idle for `confirm_polls` consecutive checks."""
     needed = max(1, int(confirm_polls))
@@ -125,6 +127,11 @@ def wait_for_idle_gpus(
                 f"rechecking in {poll_interval_s:.0f}s...",
                 flush=True,
             )
+        if on_wait_tick is not None:
+            try:
+                on_wait_tick(len(idle), streak)
+            except Exception as exc:
+                print(f"[lab_guard] Wait-tick status hook warning (non-fatal): {exc}", flush=True)
         sleep_fn(poll_interval_s)
 
 
@@ -186,6 +193,27 @@ def _descendant_pids(root_pid: int) -> set[int]:
     return owned
 
 
+def _safe_report_status(
+    run_dir: Path,
+    status: str,
+    reason: str = "",
+    *,
+    notify: bool = False,
+    notify_title: str | None = None,
+) -> None:
+    try:
+        report_run_status(
+            run_dir,
+            status,
+            reason=reason,
+            push=True,
+            notify=notify,
+            notify_title=notify_title,
+        )
+    except Exception as exc:
+        print(f"[lab_guard] Status push failed (non-fatal): {exc}", flush=True)
+
+
 def launch_guarded_stage(
     n_gpus: int,
     model_cfg: str,
@@ -214,9 +242,20 @@ def launch_guarded_stage(
         min_free_gb=float(guard_cfg.get("min_partition_free_gb", 20.0)),
         keep_full=int(guard_cfg.get("keep_full_checkpoints", 2)),
     )
-    ckpt_mgr.check_disk_quota()
+    try:
+        ckpt_mgr.check_disk_quota()
+    except DiskGuardError as exc:
+        _safe_report_status(
+            run_dir,
+            "failed",
+            f"启动前磁盘空间不足: {exc}",
+            notify=True,
+            notify_title=f"[磁盘拦截] {run_dir.name}: 磁盘空间不足",
+        )
+        raise
 
     should_resume = resume
+    resumed_after_collision = False
     while True:
         if gpu_ids is not None:
             gpus = query_gpus()
@@ -227,11 +266,21 @@ def launch_guarded_stage(
             if collisions:
                 raise RuntimeError(f"Requested GPUs are not idle; foreign processes found: {collisions}")
         elif wait_idle:
+            _safe_report_status(
+                run_dir,
+                "waiting_gpu",
+                f"排队等待 {n_gpus} 张空闲 GPU（死人开关已暂停）",
+            )
             selected = wait_for_idle_gpus(
                 count=n_gpus,
                 max_vram_mib=max_vram,
                 poll_interval_s=wait_poll_s,
                 confirm_polls=wait_confirm_polls,
+                on_wait_tick=lambda free_n, streak: _safe_report_status(
+                    run_dir,
+                    "waiting_gpu",
+                    f"排队等待 {n_gpus} 张空闲 GPU（当前空闲 {free_n} 张，确认 {streak}/{max(1, int(wait_confirm_polls))}）",
+                ),
             )
         else:
             selected = select_idle_gpus(query_gpus(), count=n_gpus, max_vram_mib=max_vram)
@@ -270,6 +319,19 @@ def launch_guarded_stage(
             cmd = torchrun_cmd
 
         print(f"[lab_guard] Launching on GPUs {selected}: {' '.join(cmd)}", flush=True)
+        start_reason = (
+            f"撞卡礼让后已重新分配 GPU {selected}，自动断点续训"
+            if resumed_after_collision
+            else f"已分配 GPU {selected}，训练运行中"
+        )
+        _safe_report_status(
+            run_dir,
+            "running",
+            start_reason,
+            notify=resumed_after_collision,
+            notify_title=f"[自动恢复] {run_dir.name}: 已重新分配 GPU {selected}" if resumed_after_collision else None,
+        )
+        resumed_after_collision = False
         proc = subprocess.Popen(cmd, env=env)
         signaled_reason: str | None = None
 
@@ -284,6 +346,13 @@ def launch_guarded_stage(
                 if signaled_reason is None:
                     if _signal_process_tree(proc, _stop_signal()):
                         signaled_reason = "disk"
+                    _safe_report_status(
+                        run_dir,
+                        "failed",
+                        f"磁盘空间保护触发: {exc}",
+                        notify=True,
+                        notify_title=f"[磁盘熔断] {run_dir.name}: 磁盘空间触发保护",
+                    )
                 continue
 
             try:
@@ -297,14 +366,52 @@ def launch_guarded_stage(
                     )
                     if _signal_process_tree(proc, _stop_signal()):
                         signaled_reason = "collision"
+                    _safe_report_status(
+                        run_dir,
+                        "waiting_gpu",
+                        f"检测到外源占卡 {collisions}，正在优雅保存断点并礼让退场",
+                    )
             except Exception as exc:
                 print(f"[lab_guard] Warning: nvidia-smi poll failed: {exc}", flush=True)
 
         rc = int(proc.returncode or 0)
-        if signaled_reason == "collision" and wait_idle:
-            print("[lab_guard] Yielded cleanly on collision; waiting for idle GPUs to auto-resume...", flush=True)
-            should_resume = True
-            continue
+        if signaled_reason == "collision":
+            if wait_idle:
+                print("[lab_guard] Yielded cleanly on collision; waiting for idle GPUs to auto-resume...", flush=True)
+                _safe_report_status(
+                    run_dir,
+                    "waiting_gpu",
+                    f"已安全礼让退出，正在排队等待 {n_gpus} 张空闲 GPU 自动续训",
+                )
+                should_resume = True
+                resumed_after_collision = True
+                continue
+            _safe_report_status(
+                run_dir,
+                "waiting_gpu",
+                "检测到外源占卡已安全保存并礼让退出（未启用 --wait-idle）",
+                notify=True,
+                notify_title=f"[撞卡礼让] {run_dir.name}: 已保存断点退出",
+            )
+            return rc
+
+        existing = read_run_status(run_dir).get("status")
+        if existing == "halted_anomaly":
+            return rc if rc != 0 else 2
+        if signaled_reason == "disk":
+            return rc if rc != 0 else 3
+        if rc == 0:
+            if existing != "completed":
+                _safe_report_status(run_dir, "completed", "训练阶段正常结束")
+        else:
+            if existing != "failed":
+                _safe_report_status(
+                    run_dir,
+                    "failed",
+                    f"训练进程异常退出 (exit_code={rc})",
+                    notify=True,
+                    notify_title=f"[异常退出] {run_dir.name}: exit_code={rc}",
+                )
         return rc
 
 
