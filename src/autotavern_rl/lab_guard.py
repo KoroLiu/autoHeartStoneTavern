@@ -11,6 +11,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import yaml
 
@@ -85,6 +86,48 @@ def select_idle_gpus(gpus: list[GpuStatus], count: int, max_vram_mib: int = 1024
     return idle[:count]
 
 
+def wait_for_idle_gpus(
+    count: int,
+    max_vram_mib: int = 1024,
+    poll_interval_s: float = 60.0,
+    confirm_polls: int = 2,
+    query_fn: Callable[[], list[GpuStatus]] = query_gpus,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[int]:
+    """Politely poll until `count` GPUs stay strictly idle for `confirm_polls` consecutive checks."""
+    needed = max(1, int(confirm_polls))
+    streak = 0
+    last_selected: list[int] = []
+    while True:
+        gpus = query_fn()
+        idle = [g.index for g in gpus if g.used_mib < max_vram_mib and len(g.pids) == 0]
+        if len(idle) >= count:
+            candidate = idle[:count]
+            if streak == 0 or set(candidate).issubset(set(idle)):
+                streak += 1
+                last_selected = candidate
+            else:
+                streak = 1
+                last_selected = candidate
+            if streak >= needed:
+                return last_selected
+            print(
+                f"[lab_guard] Found {len(idle)} idle GPUs {candidate} "
+                f"(confirm {streak}/{needed}); rechecking in {poll_interval_s:.0f}s...",
+                flush=True,
+            )
+        else:
+            if streak > 0:
+                print("[lab_guard] Idle GPU count dropped during confirmation; resetting wait.", flush=True)
+            streak = 0
+            print(
+                f"[lab_guard] Waiting for {count} idle GPUs (currently {len(idle)} free); "
+                f"rechecking in {poll_interval_s:.0f}s...",
+                flush=True,
+            )
+        sleep_fn(poll_interval_s)
+
+
 def detect_foreign_collision(
     gpus: list[GpuStatus],
     owned_gpu_ids: list[int],
@@ -152,6 +195,9 @@ def launch_guarded_stage(
     gpu_ids: list[int] | None = None,
     resume: bool = False,
     text_emb_cache: str | None = None,
+    wait_idle: bool = False,
+    wait_poll_s: float = 60.0,
+    wait_confirm_polls: int = 2,
 ) -> int:
     guard_cfg = yaml.safe_load(guard_cfg_path.read_text(encoding="utf-8"))
     threads_per_gpu = int(guard_cfg.get("threads_per_gpu", 16))
@@ -170,80 +216,96 @@ def launch_guarded_stage(
     )
     ckpt_mgr.check_disk_quota()
 
-    gpus = query_gpus()
-    if gpu_ids is not None:
-        if len(gpu_ids) != n_gpus:
-            raise ValueError(f"--gpu-ids count ({len(gpu_ids)}) != --n-gpus ({n_gpus})")
-        selected = list(gpu_ids)
-        collisions = detect_foreign_collision(gpus, selected, set())
-        if collisions:
-            raise RuntimeError(f"Requested GPUs are not idle; foreign processes found: {collisions}")
-    else:
-        selected = select_idle_gpus(gpus, count=n_gpus, max_vram_mib=max_vram)
+    should_resume = resume
+    while True:
+        if gpu_ids is not None:
+            gpus = query_gpus()
+            if len(gpu_ids) != n_gpus:
+                raise ValueError(f"--gpu-ids count ({len(gpu_ids)}) != --n-gpus ({n_gpus})")
+            selected = list(gpu_ids)
+            collisions = detect_foreign_collision(gpus, selected, set())
+            if collisions:
+                raise RuntimeError(f"Requested GPUs are not idle; foreign processes found: {collisions}")
+        elif wait_idle:
+            selected = wait_for_idle_gpus(
+                count=n_gpus,
+                max_vram_mib=max_vram,
+                poll_interval_s=wait_poll_s,
+                confirm_polls=wait_confirm_polls,
+            )
+        else:
+            selected = select_idle_gpus(query_gpus(), count=n_gpus, max_vram_mib=max_vram)
 
-    env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected)
-    env["OMP_NUM_THREADS"] = str(threads_per_gpu)
-    env["RAYON_NUM_THREADS"] = str(threads_per_gpu)
-    if guard_cfg.get("nccl_p2p_disable", False):
-        env["NCCL_P2P_DISABLE"] = "1"
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected)
+        env["OMP_NUM_THREADS"] = str(threads_per_gpu)
+        env["RAYON_NUM_THREADS"] = str(threads_per_gpu)
+        if guard_cfg.get("nccl_p2p_disable", False):
+            env["NCCL_P2P_DISABLE"] = "1"
 
-    torchrun_cmd = [
-        sys.executable,
-        "-m",
-        "torch.distributed.run",
-        f"--nproc_per_node={n_gpus}",
-        "--standalone",
-        "-m",
-        "autotavern_rl.ppo_train",
-        "--model-cfg",
-        model_cfg,
-        "--train-cfg",
-        train_cfg,
-        "--run-dir",
-        str(run_dir),
-    ]
-    if resume:
-        torchrun_cmd.append("--resume")
-    if text_emb_cache:
-        torchrun_cmd.extend(["--text-emb-cache", text_emb_cache])
+        torchrun_cmd = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            f"--nproc_per_node={n_gpus}",
+            "--standalone",
+            "-m",
+            "autotavern_rl.ppo_train",
+            "--model-cfg",
+            model_cfg,
+            "--train-cfg",
+            train_cfg,
+            "--run-dir",
+            str(run_dir),
+        ]
+        if should_resume or ckpt_mgr.latest_path() is not None:
+            torchrun_cmd.append("--resume")
+        if text_emb_cache:
+            torchrun_cmd.extend(["--text-emb-cache", text_emb_cache])
 
-    if shutil.which("taskset"):
-        affinity = build_cpu_affinity_range(n_gpus, threads_per_gpu)
-        cmd = ["taskset", "-c", affinity] + torchrun_cmd
-    else:
-        cmd = torchrun_cmd
+        if shutil.which("taskset"):
+            affinity = build_cpu_affinity_range(n_gpus, threads_per_gpu)
+            cmd = ["taskset", "-c", affinity] + torchrun_cmd
+        else:
+            cmd = torchrun_cmd
 
-    print(f"[lab_guard] Launching on GPUs {selected}: {' '.join(cmd)}", flush=True)
-    proc = subprocess.Popen(cmd, env=env)
-    signaled = False
+        print(f"[lab_guard] Launching on GPUs {selected}: {' '.join(cmd)}", flush=True)
+        proc = subprocess.Popen(cmd, env=env)
+        signaled_reason: str | None = None
 
-    while proc.poll() is None:
-        time.sleep(poll_s)
-        if proc.poll() is not None:
-            break
-        try:
-            ckpt_mgr.check_disk_quota()
-        except DiskGuardError as exc:
-            print(f"[lab_guard] DISK GUARD TRIGGERED: {exc}. Sending SIGUSR1...", flush=True)
-            if not signaled:
-                signaled = _signal_process_tree(proc, _stop_signal())
+        while proc.poll() is None:
+            time.sleep(poll_s)
+            if proc.poll() is not None:
+                break
+            try:
+                ckpt_mgr.check_disk_quota()
+            except DiskGuardError as exc:
+                print(f"[lab_guard] DISK GUARD TRIGGERED: {exc}. Sending SIGUSR1...", flush=True)
+                if signaled_reason is None:
+                    if _signal_process_tree(proc, _stop_signal()):
+                        signaled_reason = "disk"
+                continue
+
+            try:
+                curr_gpus = query_gpus()
+                owned = _descendant_pids(proc.pid)
+                collisions = detect_foreign_collision(curr_gpus, selected, owned)
+                if collisions and signaled_reason is None:
+                    print(
+                        f"[lab_guard] FOREIGN GPU COLLISION DETECTED: {collisions}. Sending graceful stop...",
+                        flush=True,
+                    )
+                    if _signal_process_tree(proc, _stop_signal()):
+                        signaled_reason = "collision"
+            except Exception as exc:
+                print(f"[lab_guard] Warning: nvidia-smi poll failed: {exc}", flush=True)
+
+        rc = int(proc.returncode or 0)
+        if signaled_reason == "collision" and wait_idle:
+            print("[lab_guard] Yielded cleanly on collision; waiting for idle GPUs to auto-resume...", flush=True)
+            should_resume = True
             continue
-
-        try:
-            curr_gpus = query_gpus()
-            owned = _descendant_pids(proc.pid)
-            collisions = detect_foreign_collision(curr_gpus, selected, owned)
-            if collisions and not signaled:
-                print(
-                    f"[lab_guard] FOREIGN GPU COLLISION DETECTED: {collisions}. Sending graceful stop...",
-                    flush=True,
-                )
-                signaled = _signal_process_tree(proc, _stop_signal())
-        except Exception as exc:
-            print(f"[lab_guard] Warning: nvidia-smi poll failed: {exc}", flush=True)
-
-    return int(proc.returncode or 0)
+        return rc
 
 
 def _stop_signal() -> int:
@@ -275,6 +337,9 @@ def main() -> None:
     ap.add_argument("--guard-cfg", default="configs/lab_guard.yaml")
     ap.add_argument("--text-emb-cache", default=None)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--wait-idle", action="store_true", help="Wait politely until enough GPUs are idle, and auto-resume after collision yields")
+    ap.add_argument("--wait-poll-s", type=float, default=60.0)
+    ap.add_argument("--wait-confirm-polls", type=int, default=2)
     args = ap.parse_args()
 
     gpu_ids = [int(x) for x in args.gpu_ids.split(",") if x.strip()] if args.gpu_ids else None
@@ -287,6 +352,9 @@ def main() -> None:
         gpu_ids=gpu_ids,
         resume=args.resume,
         text_emb_cache=args.text_emb_cache,
+        wait_idle=args.wait_idle,
+        wait_poll_s=args.wait_poll_s,
+        wait_confirm_polls=args.wait_confirm_polls,
     )
     raise SystemExit(code)
 

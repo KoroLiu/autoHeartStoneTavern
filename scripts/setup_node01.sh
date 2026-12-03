@@ -44,7 +44,7 @@ export XDG_CACHE_HOME="$AUTOTAVERN_ROOT/cache/xdg"
 export PYTHONPYCACHEPREFIX="$AUTOTAVERN_ROOT/cache/pycache"
 export MPLCONFIGDIR="$AUTOTAVERN_ROOT/cache/mpl"
 export TMPDIR="$AUTOTAVERN_ROOT/cache/tmp"
-export PATH="$AUTOTAVERN_ROOT/cache/cargo/bin:\$PATH"
+export PATH="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin:$AUTOTAVERN_ROOT/cache/cargo/bin:\$PATH"
 export AUTOTAVERN_BENCH_ROOT="$AUTOTAVERN_ROOT/repos/AutoTavern/tavernbench"
 EOF
 
