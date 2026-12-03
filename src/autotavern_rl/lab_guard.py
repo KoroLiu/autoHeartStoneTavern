@@ -1,0 +1,290 @@
+"""Conservative lab GPU collision guard and fixed-GPU stage launcher for node01."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
+
+
+@dataclass(frozen=True)
+class GpuStatus:
+    index: int
+    used_mib: int
+    pids: set[int]
+
+
+def parse_nvidia_smi_outputs(gpu_csv: str, apps_csv: str) -> list[GpuStatus]:
+    """Parse CSV outputs of nvidia-smi GPU query and compute-apps query."""
+    uuid_to_idx: dict[str, int] = {}
+    used_by_idx: dict[int, int] = {}
+    pids_by_idx: dict[int, set[int]] = {}
+
+    for line in gpu_csv.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        idx = int(parts[0])
+        uuid = parts[1]
+        used_mib = int(float(parts[2]))
+        uuid_to_idx[uuid] = idx
+        used_by_idx[idx] = used_mib
+        pids_by_idx[idx] = set()
+
+    for line in apps_csv.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        uuid = parts[0]
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        idx = uuid_to_idx.get(uuid)
+        if idx is not None:
+            pids_by_idx[idx].add(pid)
+
+    return [GpuStatus(index=i, used_mib=used_by_idx[i], pids=pids_by_idx[i]) for i in sorted(used_by_idx)]
+
+
+def query_gpus() -> list[GpuStatus]:
+    gpu_csv = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits"],
+        text=True,
+    )
+    apps_csv = subprocess.check_output(
+        ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits"],
+        text=True,
+    )
+    return parse_nvidia_smi_outputs(gpu_csv, apps_csv)
+
+
+def select_idle_gpus(gpus: list[GpuStatus], count: int, max_vram_mib: int = 1024) -> list[int]:
+    """Select `count` strictly idle GPUs (low VRAM AND zero running compute PIDs)."""
+    idle = [g.index for g in gpus if g.used_mib < max_vram_mib and len(g.pids) == 0]
+    if len(idle) < count:
+        raise RuntimeError(
+            f"Requested {count} idle GPUs (<{max_vram_mib} MiB, 0 PIDs), but only {len(idle)} available: {idle}"
+        )
+    return idle[:count]
+
+
+def detect_foreign_collision(
+    gpus: list[GpuStatus],
+    owned_gpu_ids: list[int],
+    owned_pids: set[int],
+) -> list[tuple[int, int]]:
+    """Return list of (gpu_index, foreign_pid) for any external process found on our GPUs."""
+    owned_set = set(owned_gpu_ids)
+    collisions: list[tuple[int, int]] = []
+    for g in gpus:
+        if g.index not in owned_set:
+            continue
+        for pid in sorted(g.pids):
+            if pid not in owned_pids:
+                collisions.append((g.index, pid))
+    return collisions
+
+
+def validate_cpu_budget(n_gpus: int, threads_per_gpu: int, max_total: int = 112) -> None:
+    total = int(n_gpus) * int(threads_per_gpu)
+    if total > max_total:
+        raise ValueError(
+            f"CPU budget exceeded: {n_gpus} GPUs * {threads_per_gpu} threads = {total} > max_total ({max_total})"
+        )
+
+
+def build_cpu_affinity_range(n_gpus: int, threads_per_gpu: int, start_core: int = 0) -> str:
+    total = int(n_gpus) * int(threads_per_gpu)
+    return f"{start_core}-{start_core + total - 1}"
+
+
+def _descendant_pids(root_pid: int) -> set[int]:
+    """Collect root_pid and all descendant PIDs on Linux via /proc (falls back to {root_pid})."""
+    owned = {root_pid}
+    proc = Path("/proc")
+    if not proc.exists():
+        return owned
+    children_map: dict[int, list[int]] = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8")
+            rparen = stat.rfind(")")
+            fields = stat[rparen + 2 :].split()
+            ppid = int(fields[1])
+            children_map.setdefault(ppid, []).append(int(entry.name))
+        except OSError:
+            continue
+    stack = [root_pid]
+    while stack:
+        curr = stack.pop()
+        for ch in children_map.get(curr, ()):
+            if ch not in owned:
+                owned.add(ch)
+                stack.append(ch)
+    return owned
+
+
+def launch_guarded_stage(
+    n_gpus: int,
+    model_cfg: str,
+    train_cfg: str,
+    run_dir: Path,
+    guard_cfg_path: Path,
+    gpu_ids: list[int] | None = None,
+    resume: bool = False,
+    text_emb_cache: str | None = None,
+) -> int:
+    guard_cfg = yaml.safe_load(guard_cfg_path.read_text(encoding="utf-8"))
+    threads_per_gpu = int(guard_cfg.get("threads_per_gpu", 16))
+    max_total_cpu = int(guard_cfg.get("max_total_cpu_threads", 112))
+    max_vram = int(guard_cfg.get("max_free_vram_mib", 1024))
+    poll_s = int(guard_cfg.get("poll_interval_s", 30))
+
+    validate_cpu_budget(n_gpus, threads_per_gpu, max_total_cpu)
+
+    # Pre-flight disk check before reserving GPUs
+    ckpt_mgr = CheckpointManager(
+        run_dir=run_dir,
+        max_runs_gb=float(guard_cfg.get("max_runs_gb", 15.0)),
+        min_free_gb=float(guard_cfg.get("min_partition_free_gb", 20.0)),
+        keep_full=int(guard_cfg.get("keep_full_checkpoints", 2)),
+    )
+    ckpt_mgr.check_disk_quota()
+
+    gpus = query_gpus()
+    if gpu_ids is not None:
+        if len(gpu_ids) != n_gpus:
+            raise ValueError(f"--gpu-ids count ({len(gpu_ids)}) != --n-gpus ({n_gpus})")
+        selected = list(gpu_ids)
+        collisions = detect_foreign_collision(gpus, selected, set())
+        if collisions:
+            raise RuntimeError(f"Requested GPUs are not idle; foreign processes found: {collisions}")
+    else:
+        selected = select_idle_gpus(gpus, count=n_gpus, max_vram_mib=max_vram)
+
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected)
+    env["OMP_NUM_THREADS"] = str(threads_per_gpu)
+    env["RAYON_NUM_THREADS"] = str(threads_per_gpu)
+    if guard_cfg.get("nccl_p2p_disable", False):
+        env["NCCL_P2P_DISABLE"] = "1"
+
+    torchrun_cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        f"--nproc_per_node={n_gpus}",
+        "--standalone",
+        "-m",
+        "autotavern_rl.ppo_train",
+        "--model-cfg",
+        model_cfg,
+        "--train-cfg",
+        train_cfg,
+        "--run-dir",
+        str(run_dir),
+    ]
+    if resume:
+        torchrun_cmd.append("--resume")
+    if text_emb_cache:
+        torchrun_cmd.extend(["--text-emb-cache", text_emb_cache])
+
+    if shutil.which("taskset"):
+        affinity = build_cpu_affinity_range(n_gpus, threads_per_gpu)
+        cmd = ["taskset", "-c", affinity] + torchrun_cmd
+    else:
+        cmd = torchrun_cmd
+
+    print(f"[lab_guard] Launching on GPUs {selected}: {' '.join(cmd)}", flush=True)
+    proc = subprocess.Popen(cmd, env=env)
+    signaled = False
+
+    while proc.poll() is None:
+        time.sleep(poll_s)
+        if proc.poll() is not None:
+            break
+        try:
+            ckpt_mgr.check_disk_quota()
+        except DiskGuardError as exc:
+            print(f"[lab_guard] DISK GUARD TRIGGERED: {exc}. Sending SIGUSR1...", flush=True)
+            if not signaled:
+                _signal_process_tree(proc, _stop_signal())
+                signaled = True
+            continue
+
+        try:
+            curr_gpus = query_gpus()
+            owned = _descendant_pids(proc.pid)
+            collisions = detect_foreign_collision(curr_gpus, selected, owned)
+            if collisions and not signaled:
+                print(
+                    f"[lab_guard] FOREIGN GPU COLLISION DETECTED: {collisions}. Sending graceful stop...",
+                    flush=True,
+                )
+                _signal_process_tree(proc, _stop_signal())
+                signaled = True
+        except Exception as exc:
+            print(f"[lab_guard] Warning: nvidia-smi poll failed: {exc}", flush=True)
+
+    return int(proc.returncode or 0)
+
+
+def _stop_signal() -> int:
+    return int(getattr(signal, "SIGUSR1", signal.SIGTERM))
+
+
+def _signal_process_tree(proc: subprocess.Popen, sig: int) -> None:
+    for pid in _descendant_pids(proc.pid):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Safe fixed-GPU lab launcher with collision & disk guard")
+    ap.add_argument("--n-gpus", type=int, required=True)
+    ap.add_argument("--gpu-ids", default=None, help="Optional comma-separated explicit GPU IDs")
+    ap.add_argument("--model-cfg", required=True)
+    ap.add_argument("--train-cfg", required=True)
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--guard-cfg", default="configs/lab_guard.yaml")
+    ap.add_argument("--text-emb-cache", default=None)
+    ap.add_argument("--resume", action="store_true")
+    args = ap.parse_args()
+
+    gpu_ids = [int(x) for x in args.gpu_ids.split(",") if x.strip()] if args.gpu_ids else None
+    code = launch_guarded_stage(
+        n_gpus=args.n_gpus,
+        model_cfg=args.model_cfg,
+        train_cfg=args.train_cfg,
+        run_dir=Path(args.run_dir),
+        guard_cfg_path=Path(args.guard_cfg),
+        gpu_ids=gpu_ids,
+        resume=args.resume,
+        text_emb_cache=args.text_emb_cache,
+    )
+    raise SystemExit(code)
+
+
+if __name__ == "__main__":
+    main()
