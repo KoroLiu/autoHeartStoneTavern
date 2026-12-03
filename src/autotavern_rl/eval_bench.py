@@ -147,19 +147,12 @@ def _answer_state_task(
         ans = max(("win", "tie", "loss"), key=lambda k: pv[k])
         return {"answer": ans}
     if sc == "B4":
-        return {"answer": round(pv["dmg_dealt"], 3)}
+        return {"answer": round(pv["dmg_taken"], 3)}
     if sc == "B5":
-        # Approximate lethal probability via repeated single-combat previews against health
-        hp = int(st_row.get("health", 10))
-        cap = int(st_row.get("cap", 15))
-        lethal = 0
-        n_sim = min(combat_rollouts, 128)
-        for s in range(n_sim):
-            r = tb_engine.dbg(tb_engine.reseeded(g, s + 1), cmd="combat_preview", a=0, b=1, n=1)
-            dmg = min(cap, r["avg_damage_by_b"]) if r["win_b"] > 0.5 else 0.0
-            if dmg >= hp:
-                lethal += 1
-        return {"answer": round(lethal / max(1, n_sim), 4)}
+        r = tb_engine.dbg(g, cmd="combat_preview", a=0, b=1, n=combat_rollouts, details=True)
+        trials = r.get("trials") or []
+        lethal_rate = sum(1 for t in trials if t.get("lethal_loss")) / max(1, len(trials))
+        return {"answer": round(lethal_rate, 4)}
 
     raise ValueError(f"Unsupported TavernBench scenario: {sc}")
 
@@ -194,6 +187,8 @@ def evaluate_tavernbench(
     raw_model.eval()
 
     sc_counts: dict[str, int] = defaultdict(int)
+    sc_correct: dict[str, int] = defaultdict(int)
+    sc_graded: dict[str, float] = defaultdict(float)
     rows: list[dict] = []
     decision_correct = 0
     decision_graded = 0.0
@@ -223,6 +218,8 @@ def evaluate_tavernbench(
             rows.append(row)
 
             ok, graded = tb_score.score_answer(labels[tid], row)
+            sc_correct[sc] += ok
+            sc_graded[sc] += graded
             if sc in _COMBAT_SCENARIOS:
                 combat_correct += ok
                 combat_graded += graded
@@ -241,16 +238,23 @@ def evaluate_tavernbench(
             for r in rows:
                 f.write(json.dumps(r) + "\n")
 
+    by_scenario = {sc: sc_correct[sc] / sc_counts[sc] for sc in sorted(sc_counts)}
+    by_scenario_graded = {sc: sc_graded[sc] / sc_counts[sc] for sc in sorted(sc_counts)}
+    dec_scs = [sc for sc in by_scenario if sc not in _COMBAT_SCENARIOS]
+    cmb_scs = [sc for sc in by_scenario if sc in _COMBAT_SCENARIOS]
     total_n = max(1, decision_n + combat_n)
+
     return {
-        "decision_accuracy": decision_correct / max(1, decision_n),
-        "decision_graded": decision_graded / max(1, decision_n),
+        "decision_accuracy": sum(by_scenario[sc] for sc in dec_scs) / max(1, len(dec_scs)),
+        "decision_graded": sum(by_scenario_graded[sc] for sc in dec_scs) / max(1, len(dec_scs)),
         "decision_tasks": float(decision_n),
-        "combat_accuracy": combat_correct / max(1, combat_n),
-        "combat_graded": combat_graded / max(1, combat_n),
+        "combat_accuracy": sum(by_scenario[sc] for sc in cmb_scs) / max(1, len(cmb_scs)),
+        "combat_graded": sum(by_scenario_graded[sc] for sc in cmb_scs) / max(1, len(cmb_scs)),
         "combat_tasks": float(combat_n),
-        "full_play_accuracy": (decision_correct + combat_correct) / total_n,
-        "full_play_graded": (decision_graded + combat_graded) / total_n,
+        "full_play_accuracy": sum(by_scenario.values()) / max(1, len(by_scenario)),
+        "full_play_graded": sum(by_scenario_graded.values()) / max(1, len(by_scenario_graded)),
+        "micro_full_play_accuracy": (decision_correct + combat_correct) / total_n,
+        "by_scenario": by_scenario,
     }
 
 

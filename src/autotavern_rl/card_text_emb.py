@@ -4,24 +4,38 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
 import taverngym
 
-_KINDS = ("minion", "spell", "hero", "hero_power", "trinket", "quest", "reward", "secret", "anomaly", "other")
+_KINDS = (
+    "dark_gift",
+    "hero",
+    "hero_power",
+    "minion",
+    "quest",
+    "quest_reward",
+    "spell",
+    "tavern_spell",
+    "trinket_greater",
+    "trinket_lesser",
+    "other",
+)
 _RACES = (
+    "aberration",
+    "all",
     "beast",
     "demon",
     "dragon",
     "elemental",
-    "mech",
+    "mechanical",
     "murloc",
     "naga",
     "pirate",
     "quilboar",
     "undead",
-    "all",
 )
 
 
@@ -83,28 +97,39 @@ def load_or_build_card_tables(
             loaded[0] = 0.0
             return static_meta, loaded
 
-    # Encode card rule texts offline via sentence-transformers
-    from sentence_transformers import SentenceTransformer
+    # Encode card rule texts offline via sentence-transformers (graceful zero-matrix fallback)
+    try:
+        from sentence_transformers import SentenceTransformer
 
-    catalog = json.loads(taverngym.catalog_json())
-    texts = [""] * n_cards
-    for entry in catalog:
-        idx = int(entry["cid"]) + 1
-        if 1 <= idx < n_cards:
-            name = entry.get("name") or ""
-            kind = entry.get("kind") or ""
-            text = entry.get("text") or ""
-            texts[idx] = f"{name} ({kind}): {text}".strip()
+        catalog = json.loads(taverngym.catalog_json())
+        texts = [""] * n_cards
+        for entry in catalog:
+            idx = int(entry["cid"]) + 1
+            if 1 <= idx < n_cards:
+                name = entry.get("name") or ""
+                kind = entry.get("kind") or ""
+                text = entry.get("text") or ""
+                texts[idx] = f"{name} ({kind}): {text}".strip()
 
-    encoder = SentenceTransformer(model_name)
-    encoded = encoder.encode(texts[1:], batch_size=256, normalize_embeddings=True, convert_to_numpy=True)
-    emb = np.zeros((n_cards, encoded.shape[1]), dtype=np.float32)
-    emb[1:] = encoded.astype(np.float32)
+        encoder = SentenceTransformer(model_name)
+        encoded = encoder.encode(texts[1:], batch_size=256, normalize_embeddings=True, convert_to_numpy=True)
+        emb = np.zeros((n_cards, encoded.shape[1]), dtype=np.float32)
+        emb[1:] = encoded.astype(np.float32)
 
-    if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp.npy")
-        np.save(tmp, emb)
-        os.replace(tmp, path)
-
-    return static_meta, emb
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp.npy")
+            try:
+                np.save(tmp, emb)
+                os.replace(tmp, path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        return static_meta, emb
+    except Exception as exc:
+        warnings.warn(
+            f"Falling back to zero card text embeddings (use_text_emb=True failed: {exc})",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return static_meta, np.zeros((n_cards, text_emb_dim), dtype=np.float32)

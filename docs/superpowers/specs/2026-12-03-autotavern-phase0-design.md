@@ -2,7 +2,7 @@
 
 > 状态：**已通过本机 `claude` CLI 独立盲审并完成 v2.1 修订，待 Koro 批准后进入 `writing-plans` 分步实现计划**
 > 统一 Conda 环境名：`autoHeartStoneTavern`
-> 本地工作目录：`d:\Gemini proejct\HeartStone`
+> 本地工作目录：`<REPO_ROOT>`
 > 训练服务器：`node01`（Ubuntu 22.04 LTS，8 × RTX 4090 48 GB，192 核 Xeon Platinum 8457C，503 GiB RAM）
 
 ---
@@ -21,7 +21,7 @@
 ## 2. Phase 0 范围与验收边界
 
 ### 2.1 Phase 0 目标（Goals，聚焦 Rung 0～1）
-1. **干净可复现的代码库**：在 `d:\Gemini proejct\HeartStone` 建仓，支持本地 Windows 调试与 `node01` Linux 多卡训练。
+1. **干净可复现的代码库**：在 `<REPO_ROOT>` 建仓，支持本地 Windows 调试与 `node01` Linux 多卡训练。
 2. **对齐论文的 `Entity Transformer`**：动态调用 `taverngym.layout()` 构建 1 全局 + 56 实体静态张量、卡牌三合一表示（身份 Embedding + 静态特征 + 离线规则文本 Embedding）、Pointer Head（精确覆盖 245 动作）+ Value Head + 8 类 Placement Head；提供 `small`（~3～4M）与 `paper`（~18M，`d=384, L=8, H=8`）两档。
 3. **严格 On-Policy、无死锁的同步多卡 DDP PPO 主线**：
    - 每轮用当前冻结策略打满指定数量完整对局（不跨轮携带未完对局），消除 off-policy 滞后与截断偏差；

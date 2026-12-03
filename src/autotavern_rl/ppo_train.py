@@ -23,7 +23,7 @@ import taverngym
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from autotavern_rl.card_text_emb import load_or_build_card_tables
-from autotavern_rl.checkpoint import CheckpointManager
+from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
 from autotavern_rl.env_runner import EnvRunner
 from autotavern_rl.episode_buffer import RolloutBatch, collect_complete_episodes
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
@@ -289,13 +289,14 @@ def ppo_update_step(
                     pi_loss = -torch.min(surr1, surr2).mean()
                     v_loss = 0.5 * F.mse_loss(value_pred.float(), mb_ret.float())
 
+                    # Always keep placement_head in autograd graph (prevents DDP unused-parameter hang
+                    # even if an entire micro-batch consists of engine-truncated games).
+                    pl_per_item = F.cross_entropy(pl_logits.float(), mb_pl, reduction="none")
+                    pl_mask_f = mb_has_pl.float()
+                    pl_loss = (pl_per_item * pl_mask_f).sum() / pl_mask_f.sum().clamp_min(1.0)
                     if mb_has_pl.any():
-                        valid_pl_logits = pl_logits.float()[mb_has_pl]
-                        valid_pl_targets = mb_pl[mb_has_pl]
-                        pl_loss = F.cross_entropy(valid_pl_logits, valid_pl_targets)
-                        pl_acc = (valid_pl_logits.argmax(dim=-1) == valid_pl_targets).float().mean()
+                        pl_acc = (pl_logits.float()[mb_has_pl].argmax(dim=-1) == mb_pl[mb_has_pl]).float().mean()
                     else:
-                        pl_loss = torch.zeros((), dtype=torch.float32, device=device)
                         pl_acc = torch.zeros((), dtype=torch.float32, device=device)
 
                     loss = (
@@ -414,11 +415,27 @@ def run_training(
 
     _seed_everything(train_cfg.seed + rank * 1009)
     adapter = ObsAdapter(taverngym.layout())
-    static_meta, text_emb = load_or_build_card_tables(
-        cache_path=text_emb_cache,
-        use_text_emb=model_cfg.use_text_emb,
-        text_emb_dim=model_cfg.text_emb_dim,
-    )
+    # Build/cache text embeddings on rank 0 first to prevent multi-rank cache races
+    if _is_distributed(world_size):
+        if rank == 0:
+            static_meta, text_emb = load_or_build_card_tables(
+                cache_path=text_emb_cache,
+                use_text_emb=model_cfg.use_text_emb,
+                text_emb_dim=model_cfg.text_emb_dim,
+            )
+        dist.barrier()
+        if rank != 0:
+            static_meta, text_emb = load_or_build_card_tables(
+                cache_path=text_emb_cache,
+                use_text_emb=model_cfg.use_text_emb,
+                text_emb_dim=model_cfg.text_emb_dim,
+            )
+    else:
+        static_meta, text_emb = load_or_build_card_tables(
+            cache_path=text_emb_cache,
+            use_text_emb=model_cfg.use_text_emb,
+            text_emb_dim=model_cfg.text_emb_dim,
+        )
     base_model = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(device)
     optimizer = torch.optim.AdamW(base_model.parameters(), lr=train_cfg.lr)
 
@@ -451,13 +468,32 @@ def run_training(
 
     model: torch.nn.Module = base_model
     if train_cfg.compile and device.type == "cuda":
-        model = torch.compile(model, mode="reduce-overhead")
+        model = torch.compile(model, dynamic=True)
     if world_size > 1:
         model = DDP(model, device_ids=[local_rank] if device.type == "cuda" else None)
 
     amp_dt = _amp_dtype(train_cfg.precision, device)
     metrics_path = run_dir / "metrics.jsonl"
     per_rank_target = math.ceil(train_cfg.target_decisions_per_iter / max(1, world_size))
+
+    def _safe_save_rank0(step_iter: int) -> None:
+        if rank != 0:
+            return
+        try:
+            ckpt_mgr.save_full(
+                step_iter,
+                {
+                    "iteration": step_iter,
+                    "total_decisions": total_decisions,
+                    "model": base_model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "runner_waves": runner.state_dict()["wave_counter"],
+                    "model_cfg": asdict(model_cfg),
+                    "train_cfg": asdict(train_cfg),
+                },
+            )
+        except DiskGuardError as exc:
+            print(f"[ppo_train] DiskGuardError on rank 0 while saving step {step_iter}: {exc}", flush=True)
 
     try:
         for it in range(start_iter + 1, train_cfg.total_iterations + 1):
@@ -476,19 +512,7 @@ def run_training(
 
             # Lockstep check before update
             if _sync_stop_flag(lambda: stop_requested["flag"], device, world_size):
-                if rank == 0:
-                    ckpt_mgr.save_full(
-                        it - 1,
-                        {
-                            "iteration": it - 1,
-                            "total_decisions": total_decisions,
-                            "model": base_model.state_dict(),
-                            "optimizer": optimizer.state_dict(),
-                            "runner_waves": runner.state_dict()["wave_counter"],
-                            "model_cfg": asdict(model_cfg),
-                            "train_cfg": asdict(train_cfg),
-                        },
-                    )
+                _safe_save_rank0(it - 1)
                 break
 
             upd = ppo_update_step(
@@ -502,6 +526,12 @@ def run_training(
                 world_size=world_size,
                 stop_flag_fn=lambda: stop_requested["flag"],
             )
+
+            # If stopped before any optimizer step ran, do not log zeroed metrics or advance iteration
+            if upd["opt_steps"] == 0.0:
+                _safe_save_rank0(it - 1)
+                break
+
             dt = max(1e-6, time.perf_counter() - t0)
             iter_decisions = int(upd["aligned_samples_per_rank"]) * world_size
             total_decisions += iter_decisions
@@ -546,18 +576,7 @@ def run_training(
                     or upd["stopped_early"] > 0.5
                 )
                 if should_ckpt:
-                    ckpt_mgr.save_full(
-                        it,
-                        {
-                            "iteration": it,
-                            "total_decisions": total_decisions,
-                            "model": base_model.state_dict(),
-                            "optimizer": optimizer.state_dict(),
-                            "runner_waves": runner.state_dict()["wave_counter"],
-                            "model_cfg": asdict(model_cfg),
-                            "train_cfg": asdict(train_cfg),
-                        },
-                    )
+                    _safe_save_rank0(it)
 
             if upd["stopped_early"] > 0.5:
                 break

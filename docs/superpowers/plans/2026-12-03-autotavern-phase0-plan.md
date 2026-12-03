@@ -8,11 +8,11 @@
 
 **Tech Stack:** Python 3.11 (Conda env `autoHeartStoneTavern`), PyTorch 2.x (CUDA + `gloo`/`nccl` DDP), NumPy, PyYAML, Pytest, Rust 1.98 (`rustup` user-space) for building upstream `MCG-NJU/AutoTavern` (`taverngym`, `tavernbench`).
 
-**Spec:** [autotavern_phase0_design.md](file:///C:/Users/11507/.gemini/antigravity/brain/4040925f-b00c-4674-843f-d436ad7f9517/autotavern_phase0_design.md) (copied to `docs/superpowers/specs/2026-12-03-autotavern-phase0-design.md` in Task 1).
+**Spec:** [autotavern_phase0_design.md](../specs/2026-12-03-autotavern-phase0-design.md) (copied to `docs/superpowers/specs/2026-12-03-autotavern-phase0-design.md` in Task 1).
 
 ## Global Constraints
 
-- Unified Conda env name: `autoHeartStoneTavern` (Python 3.11); on Windows use `D:\Anaconda\Scripts\conda.exe` only (no venv/uv/system pip); store toolchains & large caches on `D:\tools\` (C drive is small).
+- Unified Conda env name: `autoHeartStoneTavern` (Python 3.11); on Windows use `conda` only (no venv/uv/system pip); store toolchains & large caches on `<TOOLS_DIR>/` (C drive is small).
 - Upstream simulator: `MCG-NJU/AutoTavern` (`main` = v1.1.0 / patch 37.0.2; optional `--autotavern-ref v1.0.0` for 36.6.3); 3,227 floats, 124 card indices, 245 actions, 3,983 card IDs.
 - Zero hardcoded observation offsets: always derive slice indices from `taverngym.layout()`.
 - Strict legal action masking in `fp32` (`-1e9` on `~action_mask`); logits and `log_prob` always computed in `fp32`; rollout and update share identical precision and explicit `allow_tf32` setting.
@@ -61,7 +61,7 @@
 - Produces: Installed `taverngym` (37.0.2) and `autotavern_rl` editable package inside Conda env `autoHeartStoneTavern`; YAML config schemas consumed by Tasks 3, 6, 7, 8, 9.
 
 - [ ] **Step 1: Initialize git repository and copy spec/plan**
-  Initialize git in `d:\Gemini proejct\HeartStone` (branch `main`), create `.gitignore` (ignoring `runs/`, `cache/`, `*.pt`, `*.npy`, `__pycache__/`, `.pytest_cache/`, `*.egg-info/`), and copy the approved v2.1 design doc and this plan into `docs/superpowers/`.
+  Initialize git in `<REPO_ROOT>` (branch `main`), create `.gitignore` (ignoring `runs/`, `cache/`, `*.pt`, `*.npy`, `__pycache__/`, `.pytest_cache/`, `*.egg-info/`), and copy the approved v2.1 design doc and this plan into `docs/superpowers/`.
 
 - [ ] **Step 2: Create `pyproject.toml`, package stub, and 4 YAML configs**
   Pin exact values from the spec:
@@ -71,7 +71,7 @@
   - `configs/lab_guard.yaml`: `max_free_vram_mib: 1024, poll_interval_s: 30, max_total_cpu_threads: 112, threads_per_gpu: 16, max_runs_gb: 15.0, min_partition_free_gb: 20.0, keep_full_checkpoints: 2`
 
 - [ ] **Step 3: Provision local Conda env `autoHeartStoneTavern` and D-drive Rust toolchain**
-  Install `rustup` with `RUSTUP_HOME=D:\tools\rustup` and `CARGO_HOME=D:\tools\cargo`; create Conda env `autoHeartStoneTavern` (`python=3.11`) via `D:\Anaconda\Scripts\conda.exe`; install PyTorch CUDA, `numpy`, `pyyaml`, `pytest`; clone `MCG-NJU/AutoTavern` to `D:\tools\AutoTavern`; run `pip install D:\tools\AutoTavern` and `pip install -e .` inside `autoHeartStoneTavern`.
+  Install `rustup` with `RUSTUP_HOME=<TOOLS_DIR>/rustup` and `CARGO_HOME=<TOOLS_DIR>/cargo`; create Conda env `autoHeartStoneTavern` (`python=3.11`) via `conda`; install PyTorch CUDA, `numpy`, `pyyaml`, `pytest`; clone `MCG-NJU/AutoTavern` to `<AUTOTAVERN_UPSTREAM_DIR>`; run `pip install <AUTOTAVERN_UPSTREAM_DIR>` and `pip install -e .` inside `autoHeartStoneTavern`.
 
 - [ ] **Step 4: Write & run smoke test `tests/test_env_smoke.py`**
 
@@ -468,13 +468,13 @@ git commit -m "feat: implement deadlock-free DDP PPO trainer with toy-env and gl
 - Test: `tests/test_eval_bench.py`
 
 **Interfaces:**
-- Consumes: `D:\tools\AutoTavern\tavernbench` (`data/eval/prompts.jsonl`, `labels.jsonl`, `states.jsonl.gz`, `tavernbench.score`), `ObsAdapter`, `EntityTransformerPolicy`.
+- Consumes: `<AUTOTAVERN_UPSTREAM_DIR>\tavernbench` (`data/eval/prompts.jsonl`, `labels.jsonl`, `states.jsonl.gz`, `tavernbench.score`), `ObsAdapter`, `EntityTransformerPolicy`.
 - Produces:
   - `evaluate_tavernbench(model, adapter, bench_dir: Path, out_answers: Path, device, max_tasks: int | None = None) -> dict[str, float]` returning overall play accuracy, graded score, and per-category scores computed via official `tavernbench.score.score_answer`.
   - `evaluate_vs_bots(model, adapter, n_games: int, seed: int, threads: int, device) -> dict[str, float]` returning `avg_placement`, `top1_rate`, `top4_rate`, `truncated_game_rate`.
 
 - [ ] **Step 1: Execute `TavernBench` Bridge Spike**
-  Inspect `data/eval/states.jsonl.gz`, `data/eval/labels.jsonl`, and `results/eval/tavernagent/answers.jsonl` in `D:\tools\AutoTavern\tavernbench` to map all 30 play scenario IDs to exact answer formats (`states.jsonl.gz` option action lists vs single-step policy logits vs Value Head `V(s')` comparison), and record the exact verified mapping table in `docs/superpowers/notes/tavernbench-bridge-spike.md`.
+  Inspect `data/eval/states.jsonl.gz`, `data/eval/labels.jsonl`, and `results/eval/tavernagent/answers.jsonl` in `<AUTOTAVERN_UPSTREAM_DIR>\tavernbench` to map all 30 play scenario IDs to exact answer formats (`states.jsonl.gz` option action lists vs single-step policy logits vs Value Head `V(s')` comparison), and record the exact verified mapping table in `docs/superpowers/notes/tavernbench-bridge-spike.md`.
 
 - [ ] **Step 2: Write failing test `tests/test_eval_bench.py`**
 
@@ -491,7 +491,7 @@ def test_eval_tavernbench_and_vs_bots_outputs_valid_scores(tmp_path):
     static_meta, text_emb = load_or_build_card_tables(None, use_text_emb=False)
     model = EntityTransformerPolicy(ModelConfig.from_yaml("configs/model_small.yaml"), adapter.dims, static_meta, text_emb)
     out = tmp_path / "answers.jsonl"
-    bench_metrics = evaluate_tavernbench(model, adapter, Path("D:/tools/AutoTavern/tavernbench/data/eval"), out, torch.device("cpu"), max_tasks=30)
+    bench_metrics = evaluate_tavernbench(model, adapter, Path("<AUTOTAVERN_UPSTREAM_DIR>/tavernbench/data/eval"), out, torch.device("cpu"), max_tasks=30)
     assert out.exists() and len(out.read_text(encoding="utf-8").splitlines()) == 30
     assert 0.0 <= bench_metrics["play_accuracy"] <= 1.0
     bot_metrics = evaluate_vs_bots(model, adapter, n_games=8, seed=99, threads=2, device=torch.device("cpu"))
@@ -588,7 +588,7 @@ def test_detect_foreign_collision_and_cpu_cap():
 
 - [ ] **Step 3: Run full test suite and public-repo hygiene check**
   Run: `conda run -n autoHeartStoneTavern pytest -v`
-  Verify: 100% PASS, zero personal paths (`11507`, `wanghan`, `apikey.fan`, local IPs) in tracked files.
+  Verify: 100% PASS, zero personal paths (`<USER_ID>`, `<LAB_USER>`, `<PRIVATE_PROXY>`, local IPs) in tracked files.
 
 - [ ] **Step 4: Commit**
 

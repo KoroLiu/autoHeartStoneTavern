@@ -227,8 +227,7 @@ def launch_guarded_stage(
         except DiskGuardError as exc:
             print(f"[lab_guard] DISK GUARD TRIGGERED: {exc}. Sending SIGUSR1...", flush=True)
             if not signaled:
-                _signal_process_tree(proc, _stop_signal())
-                signaled = True
+                signaled = _signal_process_tree(proc, _stop_signal())
             continue
 
         try:
@@ -240,8 +239,7 @@ def launch_guarded_stage(
                     f"[lab_guard] FOREIGN GPU COLLISION DETECTED: {collisions}. Sending graceful stop...",
                     flush=True,
                 )
-                _signal_process_tree(proc, _stop_signal())
-                signaled = True
+                signaled = _signal_process_tree(proc, _stop_signal())
         except Exception as exc:
             print(f"[lab_guard] Warning: nvidia-smi poll failed: {exc}", flush=True)
 
@@ -252,12 +250,19 @@ def _stop_signal() -> int:
     return int(getattr(signal, "SIGUSR1", signal.SIGTERM))
 
 
-def _signal_process_tree(proc: subprocess.Popen, sig: int) -> None:
-    for pid in _descendant_pids(proc.pid):
+def _signal_process_tree(proc: subprocess.Popen, sig: int) -> bool:
+    """Signal ONLY worker descendants (never torchrun itself, which dies immediately on SIGUSR1)."""
+    workers = _descendant_pids(proc.pid) - {proc.pid}
+    if not workers:
+        return False
+    sent = False
+    for pid in sorted(workers):
         try:
             os.kill(pid, sig)
+            sent = True
         except OSError:
             pass
+    return sent
 
 
 def main() -> None:

@@ -22,22 +22,21 @@ _STAGE_DECISIONS = 310_000_000.0  # Paper Table 7: 300 iterations * ~1.05M decis
 
 
 def _measure_logit_drift_vs_fp32(
-    model: EntityTransformerPolicy,
+    base_model: EntityTransformerPolicy,
+    cand_model: torch.nn.Module,
     adapter: ObsAdapter,
     device: torch.device,
     amp_dtype: torch.dtype | None,
-    use_compile: bool,
 ) -> float:
-    if amp_dtype is None and not use_compile:
+    if amp_dtype is None and cand_model is base_model:
         return 0.0
     env = taverngym.BatchEnv(n_games=8, seed=42, controlled=(0,), threads=2)
     obs = env.observe()
     batch = adapter.encode_batch(obs["features"], obs["cards"], device=device)
     mask = torch.from_numpy(obs["action_mask"]).to(device)
-    model.eval()
+    base_model.eval()
     with torch.no_grad():
-        ref_logits, _, _ = model(batch, mask)
-        cand_model = torch.compile(model, mode="reduce-overhead") if (use_compile and device.type == "cuda") else model
+        ref_logits, _, _ = base_model(batch, mask)
         ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if (amp_dtype is not None and device.type == "cuda") else nullcontext()
         with ctx:
             cand_logits, _, _ = cand_model(batch, mask)
@@ -67,11 +66,12 @@ def benchmark_config(
     base_model = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(dev)
     amp_dt = torch.bfloat16 if (precision == "amp_bf16" and dev.type == "cuda") else None
 
-    max_logit_diff = _measure_logit_drift_vs_fp32(base_model, adapter, dev, amp_dt, use_compile)
-
     model: torch.nn.Module = base_model
     if use_compile and dev.type == "cuda":
-        model = torch.compile(model, mode="reduce-overhead")
+        model = torch.compile(base_model, dynamic=True)
+
+    # Single compile + warmup pass before timing
+    max_logit_diff = _measure_logit_drift_vs_fp32(base_model, model, adapter, dev, amp_dt)
     opt = torch.optim.AdamW(base_model.parameters(), lr=3e-4)
     runner = EnvRunner(n_games=n_games, seed=101, threads=threads, controlled=(0,))
     tcfg = TrainConfig(

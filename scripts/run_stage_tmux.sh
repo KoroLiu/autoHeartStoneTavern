@@ -21,7 +21,7 @@ N_GPUS="$2"
 MODEL_CFG="$3"
 TRAIN_CFG="$4"
 RUN_NAME="$5"
-EXTRA_ARGS="${*:6}"
+shift 5
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$AUTOTAVERN_ROOT/env_node01.sh"
@@ -33,7 +33,24 @@ if [[ ! -f "$ENV_FILE" ]]; then
   exit 1
 fi
 
-CMD="source '$ENV_FILE' && cd '$REPO_DIR' && '$PY' -m autotavern_rl.lab_guard --n-gpus '$N_GPUS' --model-cfg '$MODEL_CFG' --train-cfg '$TRAIN_CFG' --run-dir '$RUN_DIR' --guard-cfg configs/lab_guard.yaml $EXTRA_ARGS"
+CMD_ARR=(
+  "$PY" -m autotavern_rl.lab_guard
+  --n-gpus "$N_GPUS"
+  --model-cfg "$MODEL_CFG"
+  --train-cfg "$TRAIN_CFG"
+  --run-dir "$RUN_DIR"
+  --guard-cfg configs/lab_guard.yaml
+  "$@"
+)
 
-tmux new-session -d -s "$SESSION" "bash -lc \"$CMD\""
+printf -v Q_ENV '%q' "$ENV_FILE"
+printf -v Q_REPO '%q' "$REPO_DIR"
+Q_CMD=""
+for arg in "${CMD_ARR[@]}"; do
+  printf -v q_arg '%q' "$arg"
+  Q_CMD+=" $q_arg"
+done
+
+FULL_CMD="source $Q_ENV && cd $Q_REPO && exec$Q_CMD"
+tmux new-session -d -s "$SESSION" bash -c "$FULL_CMD"
 echo "Started tmux session '$SESSION'. Attach with: tmux attach -t $SESSION"

@@ -99,7 +99,9 @@ except Exception:
 
 if [[ -n "$IDLE_PAIR" ]]; then
   echo "Testing 2-GPU NCCL all_reduce on idle GPUs: $IDLE_PAIR"
-  NCCL_PROBE='
+  PROBE_FILE="$AUTOTAVERN_ROOT/cache/tmp/nccl_probe.py"
+  trap 'rm -f "$PROBE_FILE"' EXIT
+  cat > "$PROBE_FILE" <<'PYEOF'
 import os, time, torch, torch.distributed as dist
 dist.init_process_group("nccl")
 r = int(os.environ["LOCAL_RANK"])
@@ -113,18 +115,19 @@ torch.cuda.synchronize()
 if r == 0:
     print(f"NCCL OK: avg 9MB all_reduce = {(time.perf_counter()-t0)/20*1000:.2f} ms")
 dist.destroy_process_group()
-'
-  if timeout 45 env CUDA_VISIBLE_DEVICES="$IDLE_PAIR" "$PY" -m torch.distributed.run --standalone --nproc_per_node=2 -c "$NCCL_PROBE"; then
+PYEOF
+  if timeout 45 env CUDA_VISIBLE_DEVICES="$IDLE_PAIR" "$PY" -m torch.distributed.run --standalone --nproc_per_node=2 "$PROBE_FILE"; then
     echo "Default NCCL P2P succeeded."
   else
     echo "Default NCCL timed out or failed; retrying with NCCL_P2P_DISABLE=1 ..."
-    if timeout 45 env CUDA_VISIBLE_DEVICES="$IDLE_PAIR" NCCL_P2P_DISABLE=1 "$PY" -m torch.distributed.run --standalone --nproc_per_node=2 -c "$NCCL_PROBE"; then
+    if timeout 45 env CUDA_VISIBLE_DEVICES="$IDLE_PAIR" NCCL_P2P_DISABLE=1 "$PY" -m torch.distributed.run --standalone --nproc_per_node=2 "$PROBE_FILE"; then
       echo 'export NCCL_P2P_DISABLE=1' >> "$ENV_FILE"
       echo "Appended NCCL_P2P_DISABLE=1 to $ENV_FILE"
     else
       echo "WARNING: NCCL probe failed even with NCCL_P2P_DISABLE=1; inspect driver/PCIe setup." >&2
     fi
   fi
+  rm -f "$PROBE_FILE"
 else
   echo "Skipped 2-GPU NCCL probe (fewer than 2 idle GPUs right now)."
 fi
