@@ -5,6 +5,8 @@ n_games_per_rank: 128
 threads_per_rank: 16
 target_decisions_per_iter: 32768
 total_iterations: 1500
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 5
 
 gamma: 1.0
 gae_lambda: 0.995

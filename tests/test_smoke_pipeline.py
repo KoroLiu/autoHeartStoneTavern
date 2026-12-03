@@ -31,15 +31,22 @@ def test_end_to_end_rung1_train_resume_and_benchmark(tmp_path, capsys):
 
     metrics_path = run_training(model_cfg, train_cfg, run_dir, resume=False, device_override="cpu")
     out1 = capsys.readouterr().out
-    assert "[iter=   1/2]" in out1
-    assert "[iter=   2/2]" in out1
+    assert "[iter=   1/2 |" in out1
+    assert "[iter=   2/2 |" in out1
     assert "Saved checkpoint: ckpt_step_00000002.pt" in out1
+    assert (run_dir / "dashboard.html").exists()
     rows = [json.loads(l) for l in metrics_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     assert len(rows) == 2
     for key in (
         "iteration",
+        "wall_time_s",
+        "elapsed_s",
+        "iter_s",
+        "rollout_s",
+        "update_s",
         "total_decisions",
         "decisions_per_sec",
+        "decisions_per_game",
         "avg_placement",
         "top1_rate",
         "top4_rate",
@@ -59,7 +66,7 @@ def test_end_to_end_rung1_train_resume_and_benchmark(tmp_path, capsys):
     run_training(model_cfg, train_cfg, run_dir, resume=True, device_override="cpu")
     out2 = capsys.readouterr().out
     assert "Resumed from iteration 2" in out2
-    assert "[iter=   3/3]" in out2
+    assert "[iter=   3/3 |" in out2
     rows2 = [json.loads(l) for l in metrics_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     assert len(rows2) == 3
     assert rows2[-1]["iteration"] == 3

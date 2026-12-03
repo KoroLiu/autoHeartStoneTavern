@@ -1,0 +1,443 @@
+"""Zero-dependency single-file HTML training dashboard and optional HTTP push hook."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+_BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def _format_ts_cn(epoch_s: float | None) -> str:
+    if not epoch_s:
+        return "-"
+    return datetime.fromtimestamp(float(epoch_s), tz=_BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+
+
+def load_metrics(metrics_path: Path) -> list[dict[str, Any]]:
+    if not metrics_path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in metrics_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
+def read_log_tail(log_path: Path, max_lines: int = 60) -> str:
+    if not log_path.exists():
+        return "(train.log not created yet)"
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-max_lines:]) if lines else "(train.log is empty)"
+
+
+def _svg_line_chart(
+    title: str,
+    xs: list[float],
+    series: list[tuple[str, list[float], str]],
+    *,
+    y_min: float | None = None,
+    y_max: float | None = None,
+    target_y: float | None = None,
+    target_label: str = "",
+    unit: str = "",
+) -> str:
+    width, height = 560, 220
+    pad_l, pad_r, pad_t, pad_b = 52, 16, 20, 30
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - pad_b
+
+    all_ys = [v for _, ys, _ in series for v in ys if v == v]
+    if target_y is not None:
+        all_ys.append(target_y)
+    if not xs or not all_ys:
+        return (
+            f'<div class="card"><h3>{html.escape(title)}</h3>'
+            f'<div class="empty">Waiting for training iterations...</div></div>'
+        )
+
+    lo = min(all_ys) if y_min is None else y_min
+    hi = max(all_ys) if y_max is None else y_max
+    if hi <= lo:
+        hi = lo + 1.0
+    margin = (hi - lo) * 0.08
+    if y_min is None:
+        lo -= margin
+    if y_max is None:
+        hi += margin
+
+    x_lo, x_hi = min(xs), max(xs)
+    if x_hi <= x_lo:
+        x_hi = x_lo + 1.0
+
+    def px(x: float) -> float:
+        return pad_l + (x - x_lo) / (x_hi - x_lo) * plot_w
+
+    def py(y: float) -> float:
+        clamped = min(max(y, lo), hi)
+        return pad_t + (1.0 - (clamped - lo) / (hi - lo)) * plot_h
+
+    grid_svg: list[str] = []
+    for k in range(5):
+        frac = k / 4.0
+        yv = lo + (hi - lo) * (1.0 - frac)
+        gy = pad_t + frac * plot_h
+        grid_svg.append(
+            f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{width - pad_r}" y2="{gy:.1f}" '
+            f'stroke="#2a3140" stroke-width="1"/>'
+            f'<text x="{pad_l - 6}" y="{gy + 4:.1f}" text-anchor="end" '
+            f'fill="#9aa4b2" font-size="10">{yv:.2f}{html.escape(unit)}</text>'
+        )
+
+    x_ticks = [x_lo, (x_lo + x_hi) * 0.5, x_hi]
+    for xv in x_ticks:
+        gx = px(xv)
+        grid_svg.append(
+            f'<text x="{gx:.1f}" y="{height - 8}" text-anchor="middle" '
+            f'fill="#9aa4b2" font-size="10">iter {int(round(xv))}</text>'
+        )
+
+    target_svg = ""
+    if target_y is not None and lo <= target_y <= hi:
+        ty = py(target_y)
+        lbl = html.escape(target_label or f"target {target_y}")
+        target_svg = (
+            f'<line x1="{pad_l}" y1="{ty:.1f}" x2="{width - pad_r}" y2="{ty:.1f}" '
+            f'stroke="#22c55e" stroke-width="1.2" stroke-dasharray="5,4"/>'
+            f'<text x="{width - pad_r - 4}" y="{ty - 4:.1f}" text-anchor="end" '
+            f'fill="#4ade80" font-size="10">{lbl}</text>'
+        )
+
+    paths_svg: list[str] = []
+    legend_parts: list[str] = []
+    for name, ys, color in series:
+        pts = [f"{px(x):.1f},{py(y):.1f}" for x, y in zip(xs, ys) if y == y]
+        if len(pts) == 1:
+            cx, cy = pts[0].split(",")
+            paths_svg.append(f'<circle cx="{cx}" cy="{cy}" r="3.5" fill="{color}"/>')
+        elif len(pts) > 1:
+            paths_svg.append(
+                f'<polyline fill="none" stroke="{color}" stroke-width="2" '
+                f'stroke-linejoin="round" points="{" ".join(pts)}"/>'
+            )
+            lx, ly = pts[-1].split(",")
+            paths_svg.append(f'<circle cx="{lx}" cy="{ly}" r="3" fill="{color}"/>')
+        last_val = f"{ys[-1]:.3f}{unit}" if ys else "-"
+        legend_parts.append(
+            f'<span class="leg"><i style="background:{color}"></i>'
+            f'{html.escape(name)}: <b>{html.escape(last_val)}</b></span>'
+        )
+
+    svg = (
+        f'<svg viewBox="0 0 {width} {height}" class="chart" role="img" aria-label="{html.escape(title)}">'
+        f'{"".join(grid_svg)}{target_svg}{"".join(paths_svg)}</svg>'
+    )
+    return (
+        f'<div class="card"><div class="card-hd"><h3>{html.escape(title)}</h3>'
+        f'<div class="legend">{"".join(legend_parts)}</div></div>{svg}</div>'
+    )
+
+
+def build_summary(run_dir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    now = time.time()
+    if not rows:
+        return {
+            "run_name": run_dir.name,
+            "iteration": 0,
+            "total_decisions": 0,
+            "elapsed_s": 0.0,
+            "avg_placement": None,
+            "best_placement": None,
+            "top1_rate": None,
+            "top4_rate": None,
+            "decisions_per_sec": None,
+            "decisions_per_game": None,
+            "explained_variance": None,
+            "entropy": None,
+            "updated_at": now,
+            "updated_at_cn": _format_ts_cn(now),
+        }
+    last = rows[-1]
+    placements = [float(r["avg_placement"]) for r in rows if "avg_placement" in r]
+    # Estimate cumulative elapsed_s even for older logs without elapsed_s
+    if "elapsed_s" in last:
+        elapsed_s = float(last["elapsed_s"])
+    else:
+        elapsed_s = sum(
+            float(r.get("iter_s", 0.0))
+            if "iter_s" in r
+            else (
+                float(r.get("aligned_samples_per_rank", 0.0))
+                * float(r.get("world_size", 1.0))
+                / max(1.0, float(r.get("decisions_per_sec", 1.0)))
+            )
+            for r in rows
+        )
+    games = max(1.0, float(last.get("completed_games", 1.0)))
+    iter_dec = float(last.get("aligned_samples_per_rank", 0.0)) * float(last.get("world_size", 1.0))
+    dec_per_game = float(last.get("decisions_per_game", iter_dec / games))
+    ts = float(last.get("wall_time_s", now))
+    return {
+        "run_name": run_dir.name,
+        "iteration": int(last.get("iteration", len(rows))),
+        "total_decisions": int(last.get("total_decisions", 0)),
+        "elapsed_s": round(elapsed_s, 1),
+        "avg_placement": round(float(last.get("avg_placement", 0.0)), 3),
+        "best_placement": round(min(placements), 3) if placements else None,
+        "top1_rate": round(float(last.get("top1_rate", 0.0)), 4),
+        "top4_rate": round(float(last.get("top4_rate", 0.0)), 4),
+        "decisions_per_sec": round(float(last.get("decisions_per_sec", 0.0)), 1),
+        "decisions_per_game": round(dec_per_game, 1),
+        "explained_variance": round(float(last.get("explained_variance", 0.0)), 4),
+        "entropy": round(float(last.get("entropy", 0.0)), 3),
+        "precision": str(last.get("precision", "fp32")),
+        "world_size": int(last.get("world_size", 1)),
+        "updated_at": ts,
+        "updated_at_cn": _format_ts_cn(ts),
+    }
+
+
+def render_dashboard_html(
+    run_dir: Path,
+    title: str | None = None,
+    log_tail_lines: int = 60,
+) -> tuple[str, dict[str, Any]]:
+    rows = load_metrics(run_dir / "metrics.jsonl")
+    summary = build_summary(run_dir, rows)
+    page_title = title or f"AutoTavern RL - {run_dir.name}"
+
+    xs = [float(r.get("iteration", idx + 1)) for idx, r in enumerate(rows)]
+    places = [float(r.get("avg_placement", 0.0)) for r in rows]
+    top1s = [float(r.get("top1_rate", 0.0)) * 100.0 for r in rows]
+    top4s = [float(r.get("top4_rate", 0.0)) * 100.0 for r in rows]
+    evs = [float(r.get("explained_variance", 0.0)) for r in rows]
+    paccs = [float(r.get("placement_acc", 0.0)) for r in rows]
+    ents = [float(r.get("entropy", 0.0)) for r in rows]
+    kls = [float(r.get("approx_kl", 0.0)) for r in rows]
+    fps_list = [float(r.get("decisions_per_sec", 0.0)) for r in rows]
+    dec_per_game_list = [
+        float(
+            r.get(
+                "decisions_per_game",
+                (float(r.get("aligned_samples_per_rank", 0.0)) * float(r.get("world_size", 1.0)))
+                / max(1.0, float(r.get("completed_games", 1.0))),
+            )
+        )
+        for r in rows
+    ]
+    iter_s_list = [float(r.get("iter_s", 0.0)) for r in rows]
+    roll_s_list = [float(r.get("rollout_s", 0.0)) for r in rows]
+    upd_s_list = [float(r.get("update_s", 0.0)) for r in rows]
+
+    charts = [
+        _svg_line_chart(
+            "Avg Placement (1v7 Bots, Lower is Better)",
+            xs,
+            [("avg_placement", places, "#38bdf8")],
+            y_min=1.0,
+            y_max=8.0,
+            target_y=3.5,
+            target_label="Rung 1 Gate (3.5)",
+        ),
+        _svg_line_chart(
+            "Top-4 & Top-1 Rates (%)",
+            xs,
+            [("top4 %", top4s, "#4ade80"), ("top1 %", top1s, "#facc15")],
+            y_min=0.0,
+            y_max=100.0,
+            unit="%",
+        ),
+        _svg_line_chart(
+            "Value Explained Variance & Placement Acc",
+            xs,
+            [("EV", evs, "#a78bfa"), ("p_acc", paccs, "#fb923c")],
+            y_min=-0.2,
+            y_max=1.05,
+        ),
+        _svg_line_chart(
+            "Policy Entropy & Approx KL",
+            xs,
+            [("entropy", ents, "#f472b6"), ("approx_kl x100", [k * 100.0 for k in kls], "#2dd4bf")],
+        ),
+        _svg_line_chart(
+            "Decisions / Game (Action-Loop Health Monitor)",
+            xs,
+            [("dec/game", dec_per_game_list, "#fbbf24")],
+            y_min=0.0,
+            target_y=600.0,
+            target_label="Loop Warning (600)",
+        ),
+        _svg_line_chart(
+            "Throughput (dec/s) & Iteration Timing",
+            xs,
+            [("dec/s", fps_list, "#60a5fa")],
+            y_min=0.0,
+        ),
+    ]
+    if any(v > 0 for v in iter_s_list):
+        charts.append(
+            _svg_line_chart(
+                "Iteration Duration Breakdown (seconds)",
+                xs,
+                [("total_s", iter_s_list, "#e2e8f0"), ("rollout_s", roll_s_list, "#38bdf8"), ("update_s", upd_s_list, "#f87171")],
+                y_min=0.0,
+                unit="s",
+            )
+        )
+
+    dpg = summary["decisions_per_game"]
+    dpg_cls = "warn" if (dpg is not None and dpg > 600.0) else ""
+    place_str = f"{summary['avg_placement']:.2f}" if summary["avg_placement"] is not None else "-"
+    best_str = f"best {summary['best_placement']:.2f}" if summary["best_placement"] is not None else "-"
+    top4_str = f"{summary['top4_rate'] * 100:.1f}%" if summary["top4_rate"] is not None else "-"
+    top1_str = f"top1 {summary['top1_rate'] * 100:.1f}%" if summary["top1_rate"] is not None else "-"
+    ev_str = f"{summary['explained_variance']:.3f}" if summary["explained_variance"] is not None else "-"
+    fps_str = f"{summary['decisions_per_sec']:.0f}/s" if summary["decisions_per_sec"] is not None else "-"
+    dpg_str = f"{dpg:.0f}/g" if dpg is not None else "-"
+
+    log_tail = html.escape(read_log_tail(run_dir / "train.log", max_lines=log_tail_lines))
+
+    doc = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>{html.escape(page_title)}</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin:0; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f141e; color:#e5e7eb; }}
+  .wrap {{ max-width:1240px; margin:0 auto; padding:16px; }}
+  header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:14px; border-bottom:1px solid #242c3c; padding-bottom:10px; }}
+  h1 {{ font-size:20px; margin:0; color:#f8fafc; }}
+  .meta {{ font-size:12px; color:#94a3b8; }}
+  .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-bottom:16px; }}
+  .kpi {{ background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:12px; }}
+  .kpi .lbl {{ font-size:11px; color:#94a3b8; text-transform:uppercase; }}
+  .kpi .val {{ font-size:22px; font-weight:700; margin-top:4px; color:#f8fafc; }}
+  .kpi .sub {{ font-size:11px; color:#94a3b8; margin-top:2px; }}
+  .kpi.warn {{ border-color:#f59e0b; }}
+  .kpi.warn .val {{ color:#fbbf24; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:12px; }}
+  .card {{ background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:12px; }}
+  .card-hd {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; }}
+  .card h3 {{ font-size:13px; margin:0; color:#cbd5e1; }}
+  .legend {{ display:flex; flex-wrap:wrap; gap:10px; font-size:11px; color:#cbd5e1; }}
+  .leg i {{ display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:4px; vertical-align:middle; }}
+  svg.chart {{ width:100%; height:auto; display:block; }}
+  .empty {{ padding:36px 12px; text-align:center; color:#64748b; font-size:13px; }}
+  .logbox {{ margin-top:14px; background:#0b0f17; border:1px solid #242c3c; border-radius:10px; padding:12px; }}
+  .logbox h3 {{ font-size:13px; margin:0 0 8px 0; color:#cbd5e1; }}
+  pre {{ margin:0; font-size:11px; line-height:1.45; color:#cbd5e1; overflow-x:auto; max-height:360px; white-space:pre-wrap; word-break:break-word; }}
+  a {{ color:#38bdf8; text-decoration:none; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>{html.escape(page_title)}</h1>
+    <div class="meta">Updated: {html.escape(summary['updated_at_cn'])} | Auto-refresh 30s | <a href="/" onclick="location.href='/'+location.search;return false;">All Runs</a></div>
+  </header>
+  <section class="kpis">
+    <div class="kpi"><div class="lbl">Iteration</div><div class="val">{summary['iteration']}</div><div class="sub">{summary['total_decisions']:,} dec</div></div>
+    <div class="kpi"><div class="lbl">Elapsed</div><div class="val">{format_duration(summary['elapsed_s'])}</div><div class="sub">{summary.get('world_size', 1)} GPU ({html.escape(str(summary.get('precision', 'fp32')))})</div></div>
+    <div class="kpi"><div class="lbl">Avg Placement</div><div class="val">{place_str}</div><div class="sub">{best_str} (goal &le; 3.5)</div></div>
+    <div class="kpi"><div class="lbl">Top-4 Rate</div><div class="val">{top4_str}</div><div class="sub">{top1_str}</div></div>
+    <div class="kpi"><div class="lbl">Explained Var</div><div class="val">{ev_str}</div><div class="sub">ent {summary['entropy'] if summary['entropy'] is not None else '-'}</div></div>
+    <div class="kpi {dpg_cls}"><div class="lbl">Dec / Game</div><div class="val">{dpg_str}</div><div class="sub">fps {fps_str}</div></div>
+  </section>
+  <section class="grid">
+    {"".join(charts)}
+  </section>
+  <section class="logbox">
+    <h3>Recent train.log (last {log_tail_lines} lines)</h3>
+    <pre>{log_tail}</pre>
+  </section>
+</div>
+</body>
+</html>
+"""
+    return doc, summary
+
+
+def write_dashboard(run_dir: Path, title: str | None = None) -> tuple[Path, str, dict[str, Any]]:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    doc, summary = render_dashboard_html(run_dir, title=title)
+    target = run_dir / "dashboard.html"
+    tmp = run_dir / f".dashboard.{os.getpid()}.tmp.html"
+    tmp.write_text(doc, encoding="utf-8")
+    os.replace(tmp, target)
+    return target, doc, summary
+
+
+def push_dashboard_if_configured(
+    run_dir: Path,
+    html_content: str,
+    summary: dict[str, Any],
+    timeout_s: float = 5.0,
+) -> bool:
+    """Best-effort HTTP POST push to a private dashboard receiver; never raises."""
+    url = os.environ.get("AUTOTAVERN_DASHBOARD_PUSH_URL", "").strip()
+    if not url:
+        return False
+    token = os.environ.get("AUTOTAVERN_DASHBOARD_TOKEN", "").strip()
+    payload = json.dumps(
+        {"run_name": run_dir.name, "html": html_content, "summary": summary},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if token:
+        headers["X-Auth-Token"] = token
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    # Default to direct connection (bypass local/campus proxies for private VPS or localhost)
+    no_proxy = os.environ.get("AUTOTAVERN_DASHBOARD_NO_PROXY", "1").strip().lower() not in ("0", "false", "no")
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if no_proxy
+        else urllib.request.build_opener()
+    )
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            return 200 <= int(resp.status) < 300
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"[dashboard] Push failed (non-fatal): {exc}", flush=True)
+        return False
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Generate (and optionally push) training dashboard HTML")
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--title", default=None)
+    ap.add_argument("--push", action="store_true")
+    args = ap.parse_args()
+
+    run_dir = Path(args.run_dir)
+    path, doc, summary = write_dashboard(run_dir, title=args.title)
+    print(f"Wrote dashboard: {path}")
+    if args.push:
+        ok = push_dashboard_if_configured(run_dir, doc, summary)
+        print(f"Push status: {'OK' if ok else 'SKIPPED_OR_FAILED'}")
+
+
+if __name__ == "__main__":
+    main()
