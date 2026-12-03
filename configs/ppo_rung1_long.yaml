@@ -27,7 +27,11 @@ allow_tf32: false
 compile: false
 
 checkpoint_every_iters: 25
-eval_every_iters: 50
+eval_every_iters: 100
+eval_bot_games: 32
+eval_bench_max_per_scenario: 1
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
 max_runs_gb: 15.0
 min_partition_free_gb: 20.0
 keep_full_checkpoints: 2

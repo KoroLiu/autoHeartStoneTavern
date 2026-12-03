@@ -12,7 +12,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -24,11 +24,29 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from autotavern_rl.card_text_emb import load_or_build_card_tables
 from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
-from autotavern_rl.dashboard import format_duration, push_dashboard_if_configured, write_dashboard
+from autotavern_rl.dashboard import (
+    format_duration,
+    push_dashboard_if_configured,
+    read_run_status,
+    write_dashboard,
+    write_run_status,
+)
 from autotavern_rl.env_runner import DEFAULT_TURN_ACTION_CAPS, EnvRunner
 from autotavern_rl.episode_buffer import RolloutBatch, collect_complete_episodes
+from autotavern_rl.eval_bench import evaluate_tavernbench, evaluate_vs_bots
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
+from autotavern_rl.watchdog import (
+    PPOWatchdog,
+    WatchdogConfig,
+    WatchdogReport,
+    action_counts_to_fracs,
+    build_dashboard_url,
+    compute_normalized_entropy,
+    count_action_groups,
+    format_watchdog_notification,
+    send_wechat_notification,
+)
 
 
 @dataclass
@@ -61,7 +79,13 @@ class TrainConfig:
     compile: bool = False
 
     checkpoint_every_iters: int = 10
-    eval_every_iters: int = 10
+    eval_every_iters: int = 100
+    eval_bot_games: int = 32
+    eval_bench_max_per_scenario: int = 1
+    eval_combat_rollouts: int = 128
+    eval_bench_root: str | None = None
+    watchdog_enabled: bool = True
+    watchdog_cooldown_s: float = 1800.0
     max_runs_gb: float = 15.0
     min_partition_free_gb: float = 20.0
     keep_full_checkpoints: int = 2
@@ -101,6 +125,16 @@ def _sync_stop_flag(
     t = torch.tensor([local_stop], dtype=torch.int64, device=device)
     dist.all_reduce(t, op=dist.ReduceOp.MAX)
     return bool(t.item())
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {k: _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(v) for v in val]
+    return val
 
 
 def _global_normalize_advantages(
@@ -174,8 +208,7 @@ def ppo_update_step(
     world_size: int = 1,
     stop_flag_fn: Callable[[], bool] | None = None,
 ) -> dict[str, float]:
-    """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL checks."""
-    raw_model = model.module if hasattr(model, "module") else model
+    """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL/NaN checks."""
     amp_dt = _amp_dtype(cfg.precision, device)
 
     micro_bs = int(cfg.micro_batch_size)
@@ -225,6 +258,8 @@ def ppo_update_step(
     tot_pl_loss = 0.0
     tot_pl_acc = 0.0
     tot_ent = 0.0
+    tot_norm_ent_sum = 0.0
+    tot_norm_ent_cnt = 0
     tot_clip = 0.0
     tot_kl = 0.0
     tot_gnorm = 0.0
@@ -232,6 +267,7 @@ def ppo_update_step(
     first_mb_ratio_max_err = -1.0
     stopped_early = False
     kl_aborted = False
+    nan_detected = False
 
     is_ddp = isinstance(model, DDP)
 
@@ -251,6 +287,7 @@ def ppo_update_step(
             step_pl_acc_sum = 0.0
             step_ent_sum = 0.0
             step_clip_sum = 0.0
+            step_nonfinite = False
 
             for acc_i in range(grad_accum):
                 mb_start = start + acc_i * micro_bs
@@ -275,9 +312,26 @@ def ppo_update_step(
                     with _amp_context(device, amp_dt):
                         # Call model via __call__ (DDP hooks fire properly) using forward, then fp32 Categorical
                         logits, value_pred, pl_logits = model(mb_obs, mb_mask)
+                    if not (
+                        torch.isfinite(logits).all()
+                        and torch.isfinite(value_pred).all()
+                        and torch.isfinite(pl_logits).all()
+                    ):
+                        step_nonfinite = True
+                        # Keep collective sync safe by skipping backward only if not DDP;
+                        # for DDP, avoid hanging by still computing a zero-gradient loss on last accum step
+                        if is_ddp and acc_i == grad_accum - 1:
+                            dummy = sum(p.sum() for p in model.parameters() if p.requires_grad) * 0.0
+                            dummy.backward()
+                        continue
+
                     dist_pi = torch.distributions.Categorical(logits=logits.float())
                     new_lp = dist_pi.log_prob(mb_act).float()
-                    entropy = dist_pi.entropy().float().mean()
+                    ent_per_item = dist_pi.entropy().float()
+                    entropy = ent_per_item.mean()
+                    mb_ne_sum, mb_ne_cnt = compute_normalized_entropy(ent_per_item.detach(), mb_mask)
+                    tot_norm_ent_sum += mb_ne_sum
+                    tot_norm_ent_cnt += mb_ne_cnt
 
                     log_ratio = new_lp - mb_old_lp
                     ratio = torch.exp(log_ratio)
@@ -319,6 +373,23 @@ def ppo_update_step(
                 step_clip_sum += float(clip_frac.detach().item())
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_norm_clip).item())
+            local_bad = step_nonfinite or not all(
+                math.isfinite(x)
+                for x in (grad_norm, step_pi_sum, step_v_sum, step_pl_sum, step_ent_sum, step_kl_sum)
+            )
+            if _is_distributed(world_size):
+                bad_t = torch.tensor([1 if local_bad else 0], dtype=torch.int64, device=device)
+                dist.all_reduce(bad_t, op=dist.ReduceOp.MAX)
+                any_bad = bool(bad_t.item())
+            else:
+                any_bad = local_bad
+
+            if any_bad:
+                # Preserve existing weights: never apply non-finite gradients!
+                optimizer.zero_grad(set_to_none=True)
+                nan_detected = True
+                break
+
             optimizer.step()
             opt_steps += 1
 
@@ -344,27 +415,39 @@ def ppo_update_step(
                 kl_aborted = True
                 break
 
-        if stopped_early or kl_aborted:
+        if stopped_early or kl_aborted or nan_detected:
             break
+
+    # Cross-rank exact aggregation for normalized entropy
+    if _is_distributed(world_size):
+        ne_vec = torch.tensor([tot_norm_ent_sum, float(tot_norm_ent_cnt)], dtype=torch.float64, device=device)
+        dist.all_reduce(ne_vec, op=dist.ReduceOp.SUM)
+        g_ne_sum, g_ne_cnt = float(ne_vec[0].item()), float(ne_vec[1].item())
+    else:
+        g_ne_sum, g_ne_cnt = tot_norm_ent_sum, float(tot_norm_ent_cnt)
+    norm_entropy = (g_ne_sum / g_ne_cnt) if g_ne_cnt > 0.0 else 0.0
 
     denom = max(1, opt_steps)
     return {
         "aligned_samples_per_rank": float(aligned_len),
         "opt_steps": float(opt_steps),
-        "policy_loss": tot_pi_loss / denom,
-        "value_loss": tot_v_loss / denom,
-        "placement_loss": tot_pl_loss / denom,
+        "policy_loss": float("nan") if (nan_detected and opt_steps == 0) else (tot_pi_loss / denom),
+        "value_loss": float("nan") if (nan_detected and opt_steps == 0) else (tot_v_loss / denom),
+        "placement_loss": float("nan") if (nan_detected and opt_steps == 0) else (tot_pl_loss / denom),
         "placement_acc": tot_pl_acc / denom,
         "explained_variance": explained_var,
         "entropy": tot_ent / denom,
+        "norm_entropy": norm_entropy,
+        "norm_entropy_samples": g_ne_cnt,
         "clip_frac": tot_clip / denom,
         "approx_kl": tot_kl / denom,
-        "grad_norm": tot_gnorm / denom,
+        "grad_norm": float("nan") if (nan_detected and opt_steps == 0) else (tot_gnorm / denom),
         "first_mb_ratio_max_err": max(0.0, first_mb_ratio_max_err),
         "global_adv_norm_mean": g_adv_mean,
         "global_adv_norm_std": g_adv_std,
         "stopped_early": 1.0 if stopped_early else 0.0,
         "kl_aborted": 1.0 if kl_aborted else 0.0,
+        "nan_detected": 1.0 if nan_detected else 0.0,
     }
 
 
@@ -376,6 +459,56 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _run_periodic_eval_rank0(
+    base_model: EntityTransformerPolicy,
+    adapter: ObsAdapter,
+    train_cfg: TrainConfig,
+    device: torch.device,
+) -> dict[str, float]:
+    """Run deterministic 1v7 bot eval and optional 30-task TavernBench eval on rank 0."""
+    out: dict[str, float] = {}
+    t0 = time.perf_counter()
+    try:
+        bot_res = evaluate_vs_bots(
+            model=base_model,
+            adapter=adapter,
+            n_games=max(1, int(train_cfg.eval_bot_games)),
+            seed=10_000,
+            threads=max(1, int(train_cfg.threads_per_rank)),
+            device=device,
+            deterministic=True,
+        )
+        out["eval_avg_placement"] = float(bot_res["avg_placement"])
+        out["eval_top1_rate"] = float(bot_res["top1_rate"])
+        out["eval_top4_rate"] = float(bot_res["top4_rate"])
+        out["eval_truncated_rate"] = float(bot_res["truncated_game_rate"])
+    except Exception as exc:
+        print(f"[eval] evaluate_vs_bots failed (non-fatal): {exc}", flush=True)
+
+    bench_root_str = (train_cfg.eval_bench_root or os.environ.get("AUTOTAVERN_BENCH_ROOT", "")).strip()
+    if bench_root_str:
+        bench_root = Path(bench_root_str)
+        if (bench_root / "data" / "eval" / "labels.jsonl").exists():
+            try:
+                tb_res = evaluate_tavernbench(
+                    model=base_model,
+                    adapter=adapter,
+                    bench_root=bench_root,
+                    split="eval",
+                    device=device,
+                    max_per_scenario=max(1, int(train_cfg.eval_bench_max_per_scenario)),
+                    combat_rollouts=max(16, int(train_cfg.eval_combat_rollouts)),
+                )
+                out["tb_decision_acc"] = float(tb_res["decision_accuracy"])
+                out["tb_full_acc"] = float(tb_res["full_play_accuracy"])
+                out["tb_combat_acc"] = float(tb_res["combat_accuracy"])
+            except Exception as exc:
+                print(f"[eval] evaluate_tavernbench failed (non-fatal): {exc}", flush=True)
+
+    out["eval_s"] = round(time.perf_counter() - t0, 2)
+    return out
+
+
 def run_training(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
@@ -384,7 +517,7 @@ def run_training(
     resume: bool = False,
     device_override: str | None = None,
 ) -> Path:
-    """Main single-process or torchrun DDP training loop."""
+    """Main single-process or torchrun DDP training loop with PPO watchdog and periodic eval."""
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -450,6 +583,8 @@ def run_training(
         keep_full=train_cfg.keep_full_checkpoints,
     )
 
+    watchdog = PPOWatchdog(WatchdogConfig(cooldown_s=train_cfg.watchdog_cooldown_s))
+
     start_iter = 0
     total_decisions = 0
     elapsed_s = 0.0
@@ -471,6 +606,8 @@ def run_training(
             elapsed_s = float(ckpt.get("elapsed_s", 0.0))
             if "runner_waves" in ckpt:
                 runner.load_state_dict({"wave_counter": int(ckpt["runner_waves"])})
+            if rank == 0 and "watchdog_state" in ckpt:
+                watchdog.load_state_dict(ckpt["watchdog_state"])
             if rank == 0:
                 print(
                     f"[ppo_train] Resumed from iteration {start_iter} "
@@ -501,6 +638,7 @@ def run_training(
                     "model": base_model.state_dict(),
                     "optimizer": optimizer.state_dict(),
                     "runner_waves": runner.state_dict()["wave_counter"],
+                    "watchdog_state": watchdog.state_dict(),
                     "model_cfg": asdict(model_cfg),
                     "train_cfg": asdict(train_cfg),
                 },
@@ -517,6 +655,18 @@ def run_training(
             push_dashboard_if_configured(run_dir, doc, summary)
         except Exception as exc:
             print(f"[dashboard] Render failed (non-fatal): {exc}", flush=True)
+
+    if rank == 0:
+        write_run_status(
+            run_dir,
+            "running",
+            reason=f"训练启动 ({world_size} GPU, {train_cfg.precision})",
+            health="HEALTHY",
+            alerts=[],
+        )
+
+    stopped_by_signal = False
+    halted_by_watchdog = False
 
     try:
         for it in range(start_iter + 1, train_cfg.total_iterations + 1):
@@ -536,6 +686,7 @@ def run_training(
 
             # Lockstep check before update
             if _sync_stop_flag(lambda: stop_requested["flag"], device, world_size):
+                stopped_by_signal = True
                 _safe_save_rank0(it - 1)
                 _refresh_dashboard_rank0()
                 break
@@ -554,18 +705,20 @@ def run_training(
             )
             t_upd = time.perf_counter() - t_upd0
 
-            # If stopped before any optimizer step ran, do not log zeroed metrics or advance iteration
-            if upd["opt_steps"] == 0.0:
+            # If stopped cleanly by signal before any optimizer step ran, do not log zeroed metrics or advance iter
+            if upd["opt_steps"] == 0.0 and upd.get("nan_detected", 0.0) < 0.5:
+                stopped_by_signal = True
                 _safe_save_rank0(it - 1)
                 _refresh_dashboard_rank0()
                 break
 
             dt = max(1e-6, time.perf_counter() - t0)
             elapsed_s += dt
-            iter_decisions = int(upd["aligned_samples_per_rank"]) * world_size
+            aligned_n = int(upd["aligned_samples_per_rank"])
+            iter_decisions = aligned_n * world_size
             total_decisions += iter_decisions
 
-            # Aggregate rollout stats across ranks for clean rank-0 logging
+            # Aggregate rollout stats & 245-action group counts across ranks
             roll_vec = torch.tensor(
                 [
                     batch.stats["completed_games"],
@@ -577,11 +730,20 @@ def run_training(
                 dtype=torch.float64,
                 device=device,
             )
+            act_counts_t = torch.from_numpy(count_action_groups(batch.actions[:aligned_n])).to(
+                device=device, dtype=torch.int64
+            )
             if _is_distributed(world_size):
                 dist.all_reduce(roll_vec, op=dist.ReduceOp.SUM)
+                dist.all_reduce(act_counts_t, op=dist.ReduceOp.SUM)
             g_games = max(1.0, roll_vec[0].item())
             dec_per_game = iter_decisions / g_games
+            action_fracs = action_counts_to_fracs(act_counts_t.cpu().numpy())
 
+            # Watchdog evaluation on rank 0, then broadcast halt flag to all ranks in lockstep
+            rec: dict[str, Any] = {}
+            wd_report = WatchdogReport(health="HEALTHY", should_halt=False)
+            halt_int = 0
             if rank == 0:
                 rec = {
                     "iteration": it,
@@ -601,39 +763,158 @@ def run_training(
                     "top1_rate": roll_vec[2].item() / g_games,
                     "top4_rate": roll_vec[3].item() / g_games,
                     "truncated_game_rate": roll_vec[4].item() / g_games,
+                    "action_fracs": action_fracs,
                     **upd,
                 }
+                if train_cfg.watchdog_enabled:
+                    wd_report = watchdog.evaluate(rec)
+                    halt_int = 1 if wd_report.should_halt else 0
+
+            if _is_distributed(world_size):
+                halt_t = torch.tensor([halt_int], dtype=torch.int64, device=device)
+                dist.broadcast(halt_t, src=0)
+                halted_now = bool(halt_t.item())
+            else:
+                halted_now = bool(halt_int)
+
+            # Periodic anti-cheat eval (rank 0 runs eval while other ranks wait at dist.barrier())
+            did_eval = (
+                not halted_now
+                and upd["stopped_early"] < 0.5
+                and train_cfg.eval_every_iters > 0
+                and it % train_cfg.eval_every_iters == 0
+            )
+            if did_eval:
+                if rank == 0:
+                    eval_metrics = _run_periodic_eval_rank0(base_model, adapter, train_cfg, device)
+                    rec.update(eval_metrics)
+                    tb_txt = (
+                        f" tb_dec={eval_metrics['tb_decision_acc'] * 100:.1f}%"
+                        if "tb_decision_acc" in eval_metrics
+                        else ""
+                    )
+                    ev_pl_txt = (
+                        f" eval_place={eval_metrics['eval_avg_placement']:.2f}"
+                        if "eval_avg_placement" in eval_metrics
+                        else ""
+                    )
+                    print(
+                        f"[eval iter={it:4d} | {eval_metrics.get('eval_s', 0.0):.1f}s]"
+                        f"{ev_pl_txt}{tb_txt}",
+                        flush=True,
+                    )
+                if _is_distributed(world_size):
+                    dist.barrier()
+
+            if rank == 0:
+                safe_rec = _sanitize_json_value(rec)
                 with open(metrics_path, "a", encoding="utf-8") as mf:
-                    mf.write(json.dumps(rec) + "\n")
+                    mf.write(json.dumps(safe_rec, allow_nan=False) + "\n")
+                mv_fr = (action_fracs.get("move", 0.0) + action_fracs.get("freeze", 0.0)) * 100.0
                 print(
                     f"[iter={it:4d}/{train_cfg.total_iterations} | {format_duration(elapsed_s)} | "
                     f"{dt:.1f}s (r={t_roll:.1f} u={t_upd:.1f})] "
                     f"dec={total_decisions:,} ({dec_per_game:.0f}/g) fps={rec['decisions_per_sec']:.0f} "
                     f"place={rec['avg_placement']:.2f} top1={rec['top1_rate']:.2f} "
                     f"top4={rec['top4_rate']:.2f} ev={rec['explained_variance']:.3f} "
-                    f"ent={rec['entropy']:.2f} kl={rec['approx_kl']:.4f} "
-                    f"p_acc={rec['placement_acc']:.2f}",
+                    f"ent={rec['entropy']:.2f} n_ent={rec['norm_entropy']:.2f} "
+                    f"kl={rec['approx_kl']:.4f} p_acc={rec['placement_acc']:.2f} mf={mv_fr:.0f}%",
                     flush=True,
                 )
 
-                should_ckpt = (
-                    it % max(1, train_cfg.checkpoint_every_iters) == 0
-                    or it == train_cfg.total_iterations
-                    or upd["stopped_early"] > 0.5
-                )
-                if should_ckpt:
-                    _safe_save_rank0(it)
-
-                should_dash = (
-                    should_ckpt
-                    or it == start_iter + 1
-                    or (train_cfg.dashboard_every_iters > 0 and it % train_cfg.dashboard_every_iters == 0)
-                )
-                if should_dash:
+                alert_dicts = [a.to_dict() for a in wd_report.alerts]
+                if halted_now:
+                    halted_by_watchdog = True
+                    halt_reason = wd_report.alerts[0].message if wd_report.alerts else "Watchdog red-line halt"
+                    print(f"[watchdog] RED-LINE HALT at iter {it}: {halt_reason}", flush=True)
+                    # Preserve previous safe checkpoint: DO NOT save anomalous weights!
+                    write_run_status(
+                        run_dir,
+                        "halted_anomaly",
+                        reason=halt_reason,
+                        health="HALTED",
+                        alerts=alert_dicts,
+                    )
                     _refresh_dashboard_rank0()
+                    dash_url = build_dashboard_url(run_dir.name)
+                    n_title, n_md = format_watchdog_notification(run_dir.name, rec, wd_report.alerts, dash_url)
+                    send_wechat_notification(n_title, n_md, dashboard_url=dash_url)
+                else:
+                    if upd["stopped_early"] < 0.5:
+                        write_run_status(
+                            run_dir,
+                            "running",
+                            reason=f"iter {it}/{train_cfg.total_iterations} | place={rec['avg_placement']:.2f}",
+                            health=wd_report.health,
+                            alerts=alert_dicts,
+                        )
+                    if wd_report.alerts_to_notify:
+                        dash_url = build_dashboard_url(run_dir.name)
+                        n_title, n_md = format_watchdog_notification(
+                            run_dir.name, rec, wd_report.alerts_to_notify, dash_url
+                        )
+                        send_wechat_notification(n_title, n_md, dashboard_url=dash_url)
 
-            if upd["stopped_early"] > 0.5:
+                    should_ckpt = (
+                        it % max(1, train_cfg.checkpoint_every_iters) == 0
+                        or it == train_cfg.total_iterations
+                        or upd["stopped_early"] > 0.5
+                    )
+                    if should_ckpt:
+                        _safe_save_rank0(it)
+
+                    should_dash = (
+                        should_ckpt
+                        or did_eval
+                        or bool(wd_report.alerts_to_notify)
+                        or it == start_iter + 1
+                        or (train_cfg.dashboard_every_iters > 0 and it % train_cfg.dashboard_every_iters == 0)
+                    )
+                    if should_dash:
+                        _refresh_dashboard_rank0()
+
+            if halted_now:
+                halted_by_watchdog = True
                 break
+            if upd["stopped_early"] > 0.5:
+                stopped_by_signal = True
+                break
+
+        if rank == 0 and not stopped_by_signal and not halted_by_watchdog:
+            write_run_status(
+                run_dir,
+                "completed",
+                reason=f"完成全部 {train_cfg.total_iterations} 轮训练 ({total_decisions:,} decisions)",
+                health="HEALTHY",
+            )
+            _refresh_dashboard_rank0()
+            dash_url = build_dashboard_url(run_dir.name)
+            send_wechat_notification(
+                f"[训练完成] {run_dir.name}: {train_cfg.total_iterations} 轮结束",
+                (
+                    f"### [训练完成] {run_dir.name}\n"
+                    f"- **总轮次**: `{train_cfg.total_iterations}`\n"
+                    f"- **总决策步**: `{total_decisions:,}`\n"
+                    f"- **累计耗时**: `{format_duration(elapsed_s)}`"
+                ),
+                dashboard_url=dash_url,
+            )
+    except Exception as exc:
+        if rank == 0:
+            write_run_status(
+                run_dir,
+                "failed",
+                reason=f"训练异常崩溃: {type(exc).__name__}: {exc}",
+                health="HALTED",
+            )
+            _refresh_dashboard_rank0()
+            dash_url = build_dashboard_url(run_dir.name)
+            send_wechat_notification(
+                f"[训练崩溃] {run_dir.name}: {type(exc).__name__}",
+                f"### [训练崩溃] {run_dir.name}\n- **异常**: `{type(exc).__name__}: {exc}`",
+                dashboard_url=dash_url,
+            )
+        raise
     finally:
         if did_init_dist and dist.is_initialized():
             dist.destroy_process_group()
@@ -651,14 +932,18 @@ def main() -> None:
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
 
+    run_dir = Path(args.run_dir)
     run_training(
         model_cfg=ModelConfig.from_yaml(args.model_cfg),
         train_cfg=TrainConfig.from_yaml(args.train_cfg),
-        run_dir=Path(args.run_dir),
+        run_dir=run_dir,
         text_emb_cache=Path(args.text_emb_cache) if args.text_emb_cache else None,
         resume=args.resume,
         device_override=args.device,
     )
+    rank = int(os.environ.get("RANK", "0"))
+    if rank == 0 and read_run_status(run_dir).get("status") == "halted_anomaly":
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
