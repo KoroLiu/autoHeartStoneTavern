@@ -10,7 +10,7 @@ import random
 import signal
 import time
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -24,7 +24,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from autotavern_rl.card_text_emb import load_or_build_card_tables
 from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
-from autotavern_rl.env_runner import EnvRunner
+from autotavern_rl.dashboard import format_duration, push_dashboard_if_configured, write_dashboard
+from autotavern_rl.env_runner import DEFAULT_TURN_ACTION_CAPS, EnvRunner
 from autotavern_rl.episode_buffer import RolloutBatch, collect_complete_episodes
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
@@ -38,6 +39,8 @@ class TrainConfig:
     threads_per_rank: int = 8
     target_decisions_per_iter: int = 16384
     total_iterations: int = 100
+    turn_action_caps: list[int] | None = field(default_factory=lambda: list(DEFAULT_TURN_ACTION_CAPS))
+    dashboard_every_iters: int = 5
 
     gamma: float = 1.0
     gae_lambda: float = 0.995
@@ -449,11 +452,13 @@ def run_training(
 
     start_iter = 0
     total_decisions = 0
+    elapsed_s = 0.0
     runner = EnvRunner(
         n_games=train_cfg.n_games_per_rank,
         seed=train_cfg.seed + rank * 100_003,
         threads=train_cfg.threads_per_rank,
         controlled=(0,),
+        turn_action_caps=train_cfg.turn_action_caps,
     )
 
     if resume:
@@ -463,11 +468,13 @@ def run_training(
             optimizer.load_state_dict(ckpt["optimizer"])
             start_iter = int(ckpt["iteration"])
             total_decisions = int(ckpt["total_decisions"])
+            elapsed_s = float(ckpt.get("elapsed_s", 0.0))
             if "runner_waves" in ckpt:
                 runner.load_state_dict({"wave_counter": int(ckpt["runner_waves"])})
             if rank == 0:
                 print(
-                    f"[ppo_train] Resumed from iteration {start_iter} ({total_decisions:,} decisions)",
+                    f"[ppo_train] Resumed from iteration {start_iter} "
+                    f"({total_decisions:,} decisions, elapsed {format_duration(elapsed_s)})",
                     flush=True,
                 )
 
@@ -490,6 +497,7 @@ def run_training(
                 {
                     "iteration": step_iter,
                     "total_decisions": total_decisions,
+                    "elapsed_s": elapsed_s,
                     "model": base_model.state_dict(),
                     "optimizer": optimizer.state_dict(),
                     "runner_waves": runner.state_dict()["wave_counter"],
@@ -500,6 +508,15 @@ def run_training(
             print(f"[ppo_train] Saved checkpoint: {saved.name}", flush=True)
         except DiskGuardError as exc:
             print(f"[ppo_train] DiskGuardError on rank 0 while saving step {step_iter}: {exc}", flush=True)
+
+    def _refresh_dashboard_rank0() -> None:
+        if rank != 0:
+            return
+        try:
+            _, doc, summary = write_dashboard(run_dir)
+            push_dashboard_if_configured(run_dir, doc, summary)
+        except Exception as exc:
+            print(f"[dashboard] Render failed (non-fatal): {exc}", flush=True)
 
     try:
         for it in range(start_iter + 1, train_cfg.total_iterations + 1):
@@ -515,12 +532,15 @@ def run_training(
                 amp_dtype=amp_dt,
             )
             assert batch is not None
+            t_roll = time.perf_counter() - t0
 
             # Lockstep check before update
             if _sync_stop_flag(lambda: stop_requested["flag"], device, world_size):
                 _safe_save_rank0(it - 1)
+                _refresh_dashboard_rank0()
                 break
 
+            t_upd0 = time.perf_counter()
             upd = ppo_update_step(
                 model=model,
                 optimizer=optimizer,
@@ -532,13 +552,16 @@ def run_training(
                 world_size=world_size,
                 stop_flag_fn=lambda: stop_requested["flag"],
             )
+            t_upd = time.perf_counter() - t_upd0
 
             # If stopped before any optimizer step ran, do not log zeroed metrics or advance iteration
             if upd["opt_steps"] == 0.0:
                 _safe_save_rank0(it - 1)
+                _refresh_dashboard_rank0()
                 break
 
             dt = max(1e-6, time.perf_counter() - t0)
+            elapsed_s += dt
             iter_decisions = int(upd["aligned_samples_per_rank"]) * world_size
             total_decisions += iter_decisions
 
@@ -557,12 +580,19 @@ def run_training(
             if _is_distributed(world_size):
                 dist.all_reduce(roll_vec, op=dist.ReduceOp.SUM)
             g_games = max(1.0, roll_vec[0].item())
+            dec_per_game = iter_decisions / g_games
 
             if rank == 0:
                 rec = {
                     "iteration": it,
+                    "wall_time_s": time.time(),
+                    "elapsed_s": round(elapsed_s, 2),
+                    "iter_s": round(dt, 2),
+                    "rollout_s": round(t_roll, 2),
+                    "update_s": round(t_upd, 2),
                     "total_decisions": total_decisions,
                     "decisions_per_sec": iter_decisions / dt,
+                    "decisions_per_game": dec_per_game,
                     "world_size": world_size,
                     "precision": train_cfg.precision,
                     "allow_tf32": train_cfg.allow_tf32,
@@ -576,8 +606,9 @@ def run_training(
                 with open(metrics_path, "a", encoding="utf-8") as mf:
                     mf.write(json.dumps(rec) + "\n")
                 print(
-                    f"[iter={it:4d}/{train_cfg.total_iterations}] "
-                    f"dec={total_decisions:,} fps={rec['decisions_per_sec']:.0f} "
+                    f"[iter={it:4d}/{train_cfg.total_iterations} | {format_duration(elapsed_s)} | "
+                    f"{dt:.1f}s (r={t_roll:.1f} u={t_upd:.1f})] "
+                    f"dec={total_decisions:,} ({dec_per_game:.0f}/g) fps={rec['decisions_per_sec']:.0f} "
                     f"place={rec['avg_placement']:.2f} top1={rec['top1_rate']:.2f} "
                     f"top4={rec['top4_rate']:.2f} ev={rec['explained_variance']:.3f} "
                     f"ent={rec['entropy']:.2f} kl={rec['approx_kl']:.4f} "
@@ -592,6 +623,14 @@ def run_training(
                 )
                 if should_ckpt:
                     _safe_save_rank0(it)
+
+                should_dash = (
+                    should_ckpt
+                    or it == start_iter + 1
+                    or (train_cfg.dashboard_every_iters > 0 and it % train_cfg.dashboard_every_iters == 0)
+                )
+                if should_dash:
+                    _refresh_dashboard_rank0()
 
             if upd["stopped_early"] > 0.5:
                 break
