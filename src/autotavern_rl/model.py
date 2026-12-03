@@ -1,0 +1,296 @@
+"""Entity Transformer policy and 245-action Pointer Head for Hearthstone Battlegrounds (TavernGym)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Mapping
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import yaml
+
+
+@dataclass
+class ModelConfig:
+    d_model: int = 384
+    n_layers: int = 8
+    n_heads: int = 8
+    d_ff: int = 1536
+    dropout: float = 0.0
+    text_emb_dim: int = 384
+    use_text_emb: bool = True
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> "ModelConfig":
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        return cls(**data)
+
+
+class _TransformerBlock(nn.Module):
+    """Pre-LN Transformer block backed by `F.scaled_dot_product_attention` (compile-safe)."""
+
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0) -> None:
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.dropout = dropout
+
+        self.norm1 = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.proj = nn.Linear(d_model, d_model)
+
+        self.norm2 = nn.LayerNorm(d_model)
+        self.ff1 = nn.Linear(d_model, d_ff)
+        self.ff2 = nn.Linear(d_ff, d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, seqlen, dim = x.shape
+        h = self.norm1(x)
+        qkv = self.qkv(h).reshape(bsz, seqlen, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        attn = F.scaled_dot_product_attention(
+            q, k, v, dropout_p=self.dropout if self.training else 0.0
+        )
+        attn = attn.transpose(1, 2).reshape(bsz, seqlen, dim)
+        x = x + self.proj(attn)
+
+        h2 = self.norm2(x)
+        x = x + self.ff2(F.gelu(self.ff1(h2)))
+        return x
+
+
+class _CardEncoder(nn.Module):
+    """Three-part card representation: IdentityEmb + StaticMeta projection + FrozenRuleText projection."""
+
+    def __init__(self, d_model: int, static_meta: np.ndarray, text_emb: np.ndarray) -> None:
+        super().__init__()
+        n_cards, static_dim = static_meta.shape
+        text_dim = text_emb.shape[1]
+        self.id_emb = nn.Embedding(n_cards, d_model, padding_idx=0)
+        self.register_buffer("static_meta", torch.from_numpy(np.asarray(static_meta, dtype=np.float32)))
+        self.register_buffer("text_emb", torch.from_numpy(np.asarray(text_emb, dtype=np.float32)))
+        self.static_proj = nn.Linear(static_dim, d_model, bias=False)
+        self.text_proj = nn.Linear(text_dim, d_model, bias=False)
+
+    def forward(self, card_ids: torch.Tensor) -> torch.Tensor:
+        valid = (card_ids > 0).unsqueeze(-1)
+        out = (
+            self.id_emb(card_ids)
+            + self.static_proj(self.static_meta[card_ids])
+            + self.text_proj(self.text_emb[card_ids])
+        )
+        return out * valid.to(out.dtype)
+
+
+class EntityTransformerPolicy(nn.Module):
+    """Entity Transformer with 245-action Pointer Head, Value Head, and 8-class Placement Head."""
+
+    N_ACTIONS = 245
+    N_POS = 8
+    MASK_FILL = -1e9
+
+    def __init__(
+        self,
+        cfg: ModelConfig,
+        obs_dims: Mapping[str, int],
+        static_meta: np.ndarray,
+        text_emb: np.ndarray,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.obs_dims = dict(obs_dims)
+        d = cfg.d_model
+
+        self.n_board = self.obs_dims["n_board"]  # 7
+        self.n_hand = self.obs_dims["n_hand"]  # 10
+        self.n_shop = self.obs_dims["n_shop"]  # 8
+        self.n_choice = self.obs_dims["n_choice"]  # 16
+        self.n_opp = self.obs_dims["n_opp"]  # 7
+        self.n_trinkets = self.obs_dims["n_trinkets"]  # 8
+
+        self.card_enc = _CardEncoder(d, static_meta, text_emb)
+
+        # Token 0 (global)
+        self.global_float_proj = nn.Sequential(
+            nn.Linear(self.obs_dims["global_floats"], d),
+            nn.GELU(),
+            nn.Linear(d, d),
+        )
+        self.global_token_bias = nn.Parameter(torch.zeros(1, 1, d))
+
+        # Tokens 1..56 (entities)
+        self.entity_float_proj = nn.Sequential(
+            nn.Linear(self.obs_dims["entity_floats"], d),
+            nn.GELU(),
+            nn.Linear(d, d),
+        )
+        self.entity_type_emb = nn.Embedding(6, d)
+        self.entity_slot_emb = nn.Embedding(16, d)
+
+        # Opponent known-board minion encoder pooled into opponent tokens
+        self.opp_minion_proj = nn.Linear(self.obs_dims["minion_f"], d)
+
+        # Transformer trunk (57 tokens)
+        self.blocks = nn.ModuleList(
+            [_TransformerBlock(d, cfg.n_heads, cfg.d_ff, cfg.dropout) for _ in range(cfg.n_layers)]
+        )
+        self.final_norm = nn.LayerNorm(d)
+
+        # --- 245-Action Pointer Head (exact match to crates/taverngym/src/actions.rs) ---
+        # 0..7: EndTurn, Refresh, Freeze, Upgrade, HeroPower(0..1), DarkGift, Cancel
+        self.global_action_head = nn.Linear(d, 8)
+        # 8..15: Buy(shop 0..7)
+        self.buy_head = nn.Linear(d, 1)
+        # 16..22: Sell(board 0..6)
+        self.sell_head = nn.Linear(d, 1)
+        # 23..29: Activate(board 0..6)
+        self.activate_head = nn.Linear(d, 1)
+        # 30..45: Choose(option 0..15)
+        self.choose_head = nn.Linear(d, 1)
+
+        # 46..125: Play(hand 0..9, pos 0..7) -> 80 logits via hand-to-position bilinear dot product
+        self.play_hand_q = nn.Linear(d, d, bias=False)
+        self.play_pos_keys = nn.Parameter(torch.randn(self.N_POS, d) * (1.0 / math.sqrt(d)))
+        self.play_global_bias = nn.Linear(d, self.N_POS)
+
+        # 126..195: Magnetize(hand 0..9, board 0..6) -> 70 logits
+        self.mag_hand_q = nn.Linear(d, d, bias=False)
+        self.mag_board_k = nn.Linear(d, d, bias=False)
+
+        # 196..244: Move(board from 0..6, to 0..6) -> 49 logits (asymmetric Q/K)
+        self.move_from_q = nn.Linear(d, d, bias=False)
+        self.move_to_k = nn.Linear(d, d, bias=False)
+
+        # Value & 8-class Placement auxiliary heads
+        self.value_head = nn.Sequential(
+            nn.Linear(d, d // 2),
+            nn.GELU(),
+            nn.Linear(d // 2, 1),
+        )
+        self.placement_head = nn.Sequential(
+            nn.Linear(d, d // 2),
+            nn.GELU(),
+            nn.Linear(d // 2, 8),
+        )
+
+        self._inv_sqrt_d = 1.0 / math.sqrt(d)
+
+    def _encode_tokens(self, batch: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        # Global token [B, 1, d]
+        g_float = self.global_float_proj(batch["global_floats"])
+        g_card_ids = batch["global_cards"]
+        g_card_emb = self.card_enc(g_card_ids)
+        g_valid = (g_card_ids > 0).to(g_card_emb.dtype).unsqueeze(-1)
+        g_card_pool = g_card_emb.sum(dim=1) / g_valid.sum(dim=1).clamp_min(1.0)
+        global_tok = (g_float + g_card_pool).unsqueeze(1) + self.global_token_bias
+
+        # 56 Entity tokens [B, 56, d]
+        ent = (
+            self.entity_float_proj(batch["entity_floats"])
+            + self.card_enc(batch["entity_cards"])
+            + self.entity_type_emb(batch["entity_type_ids"])
+            + self.entity_slot_emb(batch["entity_slot_ids"])
+        )
+
+        # Pool opponents' last-seen 7-minion boards into opponent tokens (indices 41..47)
+        opp_b_f = batch["opp_board_floats"]  # [B, 7, 7, minion_f]
+        opp_b_c = batch["opp_board_cards"]  # [B, 7, 7]
+        opp_m_emb = self.opp_minion_proj(opp_b_f) + self.card_enc(opp_b_c)
+        opp_m_valid = (opp_b_f[..., 0] > 0.5).to(opp_m_emb.dtype).unsqueeze(-1)
+        opp_b_pool = (opp_m_emb * opp_m_valid).sum(dim=2) / opp_m_valid.sum(dim=2).clamp_min(1.0)
+
+        opp_start = self.n_board + self.n_hand + self.n_shop + self.n_choice
+        opp_end = opp_start + self.n_opp
+        # Out-of-place slice addition for clean autograd and torch.compile
+        ent = torch.cat(
+            [ent[:, :opp_start], ent[:, opp_start:opp_end] + opp_b_pool, ent[:, opp_end:]],
+            dim=1,
+        )
+
+        return torch.cat([global_tok, ent], dim=1)
+
+    def forward(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        action_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = self._encode_tokens(batch)
+        for blk in self.blocks:
+            x = blk(x)
+        x = self.final_norm(x)
+
+        g_tok = x[:, 0]  # [B, d]
+        p = 1
+        board_tok = x[:, p : p + self.n_board]
+        p += self.n_board
+        hand_tok = x[:, p : p + self.n_hand]
+        p += self.n_hand
+        shop_tok = x[:, p : p + self.n_shop]
+        p += self.n_shop
+        choice_tok = x[:, p : p + self.n_choice]
+
+        # Build 245 raw logits
+        l_global = self.global_action_head(g_tok)  # [B, 8]
+        l_buy = self.buy_head(shop_tok).squeeze(-1)  # [B, 8]
+        l_sell = self.sell_head(board_tok).squeeze(-1)  # [B, 7]
+        l_activate = self.activate_head(board_tok).squeeze(-1)  # [B, 7]
+        l_choose = self.choose_head(choice_tok).squeeze(-1)  # [B, 16]
+
+        play_q = self.play_hand_q(hand_tok)  # [B, 10, d]
+        l_play = (
+            torch.einsum("bhd,pd->bhp", play_q, self.play_pos_keys) * self._inv_sqrt_d
+            + self.play_global_bias(g_tok).unsqueeze(1)
+        ).reshape(-1, self.n_hand * self.N_POS)  # [B, 80]
+
+        l_mag = (
+            torch.einsum("bhd,bmd->bhm", self.mag_hand_q(hand_tok), self.mag_board_k(board_tok))
+            * self._inv_sqrt_d
+        ).reshape(-1, self.n_hand * self.n_board)  # [B, 70]
+
+        l_move = (
+            torch.einsum("bid,bjd->bij", self.move_from_q(board_tok), self.move_to_k(board_tok))
+            * self._inv_sqrt_d
+        ).reshape(-1, self.n_board * self.n_board)  # [B, 49]
+
+        raw_logits = torch.cat(
+            [l_global, l_buy, l_sell, l_activate, l_choose, l_play, l_mag, l_move], dim=-1
+        ).float()
+
+        masked_logits = raw_logits.masked_fill(~action_mask.bool(), self.MASK_FILL)
+        value = self.value_head(g_tok).squeeze(-1).float()
+        placement_logits = self.placement_head(g_tok).float()
+        return masked_logits, value, placement_logits
+
+    def act(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        action_mask: torch.Tensor,
+        deterministic: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits, value, _ = self.forward(batch, action_mask)
+        # Always construct distribution in fp32
+        dist = torch.distributions.Categorical(logits=logits.float())
+        action = logits.argmax(dim=-1) if deterministic else dist.sample()
+        log_prob = dist.log_prob(action).float()
+        return action, log_prob, value
+
+    def evaluate_actions(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        action_mask: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits, value, placement_logits = self.forward(batch, action_mask)
+        dist = torch.distributions.Categorical(logits=logits.float())
+        log_prob = dist.log_prob(actions).float()
+        entropy = dist.entropy().float()
+        return log_prob, entropy, value, placement_logits
