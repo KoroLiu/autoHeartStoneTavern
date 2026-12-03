@@ -1,0 +1,9 @@
+# Lab node01 safety guard defaults (fixed GPU count per stage, collision-first brake)
+max_free_vram_mib: 1024
+poll_interval_s: 30
+max_total_cpu_threads: 112
+threads_per_gpu: 16
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+keep_full_checkpoints: 2
+nccl_p2p_disable: false

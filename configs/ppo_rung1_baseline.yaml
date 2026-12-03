@@ -1,0 +1,31 @@
+# Rung 1 pure synchronous on-policy 1v7 baseline (quality-first FP32 golden config)
+seed: 42
+mode: "bots"
+n_games_per_rank: 64
+threads_per_rank: 8
+target_decisions_per_iter: 16384
+total_iterations: 100
+
+gamma: 1.0
+gae_lambda: 0.995
+clip_eps: 0.2
+target_kl: 0.05
+kl_abort_mult: 3.0
+entropy_coef: 0.01
+value_coef: 0.5
+aux_coef: 0.1
+lr: 3.0e-4
+grad_norm_clip: 1.0
+minibatch_size: 8192
+micro_batch_size: 512
+epochs: 1
+
+precision: "fp32"
+allow_tf32: false
+compile: false
+
+checkpoint_every_iters: 10
+eval_every_iters: 10
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+keep_full_checkpoints: 2
