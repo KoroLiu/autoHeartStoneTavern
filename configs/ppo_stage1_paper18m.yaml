@@ -16,7 +16,7 @@ kl_abort_mult: 3.0
 entropy_coef: 0.002
 value_coef: 0.5
 aux_coef: 0.1
-lr: 3.0e-4
+lr: 1.5e-4
 grad_norm_clip: 1.0
 minibatch_size: 8192
 micro_batch_size: 512
