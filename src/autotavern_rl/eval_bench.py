@@ -15,6 +15,7 @@ import numpy as np
 import torch
 import taverngym
 
+from autotavern_rl.action_filter import ActionFilter
 from autotavern_rl.card_text_emb import load_or_build_card_tables
 from autotavern_rl.env_runner import EnvRunner
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
@@ -283,6 +284,7 @@ def evaluate_vs_bots(
 
     runner = EnvRunner(n_games=n_games, seed=seed, threads=threads, controlled=(0,))
     env = runner.make_wave_env()
+    action_filter = ActionFilter.from_model(env.n_slots, raw_model)
     slot_done = np.zeros(env.n_slots, dtype=bool)
     turn_action_count = np.zeros(env.n_slots, dtype=np.int64)
     placements_out: list[int] = []
@@ -299,8 +301,9 @@ def evaluate_vs_bots(
             if len(tail) > 0:
                 acts[tail] = obs["action_mask"][tail].argmax(axis=1)
             if len(active) > 0:
-                m_act = obs["action_mask"][active]
-                batch_t = adapter.encode_batch(obs["features"][active], obs["cards"][active], device=device)
+                f_act = obs["features"][active]
+                m_act = action_filter.apply(f_act, obs["action_mask"][active], active)
+                batch_t = adapter.encode_batch(f_act, obs["cards"][active], device=device)
                 mask_t = torch.from_numpy(m_act).to(device, non_blocking=True)
                 act_t, _, _ = raw_model.act(batch_t, mask_t, deterministic=deterministic)
                 act_np = act_t.cpu().numpy()
@@ -315,6 +318,7 @@ def evaluate_vs_bots(
                                 a = 0
                                 turn_action_count[s] = 0
                         act_np[k] = a
+                action_filter.record(active, act_np)
                 acts[active] = act_np
                 actions_taken.append(act_np.copy())
             _, dones, info = env.step(acts)

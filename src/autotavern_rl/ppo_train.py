@@ -55,7 +55,8 @@ from autotavern_rl.watchdog import (
 @dataclass
 class TrainConfig:
     seed: int = 42
-    mode: str = "bots"
+    mode: str = "bots"  # "bots" (1v7), "mixed" (4 learners + 4 bots), or "selfplay" (8 learners)
+    learner_seats: list[int] | None = None
     n_games_per_rank: int = 64
     threads_per_rank: int = 8
     target_decisions_per_iter: int = 16384
@@ -100,6 +101,22 @@ class TrainConfig:
     def from_yaml(cls, path: str | Path) -> "TrainConfig":
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         return cls(**data)
+
+
+def _resolve_controlled_seats(mode: str, learner_seats: list[int] | None) -> tuple[int, ...]:
+    """Resolve controlled seat indices for bots (1v7), mixed (4v4), or selfplay (8-seat) modes."""
+    if learner_seats is not None and len(learner_seats) > 0:
+        seats = tuple(int(s) for s in learner_seats)
+        if any(s < 0 or s >= 8 for s in seats) or len(set(seats)) != len(seats):
+            raise ValueError(f"Invalid learner_seats={learner_seats}; must be distinct ints in 0..7")
+        return seats
+    if mode == "bots":
+        return (0,)
+    if mode == "mixed":
+        return (0, 1, 2, 3)
+    if mode == "selfplay":
+        return (0, 1, 2, 3, 4, 5, 6, 7)
+    raise ValueError(f"Unsupported mode: {mode!r} (expected 'bots', 'mixed', or 'selfplay')")
 
 
 def _amp_dtype(precision: str, device: torch.device) -> torch.dtype | None:
@@ -594,11 +611,12 @@ def run_training(
     start_iter = 0
     total_decisions = 0
     elapsed_s = 0.0
+    controlled_seats = _resolve_controlled_seats(train_cfg.mode, train_cfg.learner_seats)
     runner = EnvRunner(
         n_games=train_cfg.n_games_per_rank,
         seed=train_cfg.seed + rank * 100_003,
         threads=train_cfg.threads_per_rank,
-        controlled=(0,),
+        controlled=controlled_seats,
         turn_action_caps=train_cfg.turn_action_caps,
     )
 
@@ -666,7 +684,7 @@ def run_training(
         write_run_status(
             run_dir,
             "running",
-            reason=f"训练启动 ({world_size} GPU, {train_cfg.precision})",
+            reason=f"训练启动 ({world_size} GPU, {train_cfg.precision}, mode={train_cfg.mode})",
             health="HEALTHY",
             alerts=[],
         )

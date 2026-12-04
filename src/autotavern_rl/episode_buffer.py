@@ -9,6 +9,7 @@ from typing import Callable
 import numpy as np
 import torch
 
+from autotavern_rl.action_filter import ActionFilter
 from autotavern_rl.env_runner import EnvRunner
 from autotavern_rl.obs_adapter import ObsAdapter
 
@@ -190,6 +191,7 @@ def collect_complete_episodes(
             wave_idx = runner.state_dict().get("wave_counter", 0)
             env = runner.make_wave_env()
             n_slots = env.n_slots
+            action_filter = ActionFilter.from_model(n_slots, raw_model)
             slot_done = np.zeros(n_slots, dtype=bool)
             consec_rejected = np.zeros(n_slots, dtype=np.int64)
             wave_steps = 0
@@ -257,7 +259,7 @@ def collect_complete_episodes(
                 if len(active_idx) > 0:
                     f_act = obs["features"][active_idx]
                     c_act = obs["cards"][active_idx]
-                    m_act = obs["action_mask"][active_idx]
+                    m_act = action_filter.apply(f_act, obs["action_mask"][active_idx], active_idx)
                     batch_t = adapter.encode_batch(f_act, c_act, device=device)
                     mask_t = torch.from_numpy(m_act).to(device, non_blocking=True)
 
@@ -267,6 +269,7 @@ def collect_complete_episodes(
                     act_np = act_t.cpu().numpy()
                     lp_np = lp_t.cpu().numpy()
                     val_np = val_t.cpu().numpy()
+                    action_filter.record(active_idx, act_np)
                     actions_arr[active_idx] = act_np
 
                     for k, slot_i in enumerate(active_idx):
