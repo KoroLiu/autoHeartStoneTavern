@@ -862,6 +862,7 @@ def run_training(
                     "raw_iter_decisions": g_raw_dec,
                     "decisions_per_sec": iter_decisions / dt,
                     "decisions_per_game": dec_per_game,
+                    "mode": train_cfg.mode,
                     "world_size": world_size,
                     "precision": train_cfg.precision,
                     "allow_tf32": train_cfg.allow_tf32,

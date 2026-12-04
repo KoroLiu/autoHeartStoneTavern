@@ -474,13 +474,29 @@ def render_dashboard_html(
         ]
         action_series.append((label, ys, color))
 
-    place_series: list[tuple[str, Sequence[float | None], str]] = [("train_place", places, "#38bdf8")]
+    run_mode = str(rows[-1].get("mode", "bots")) if rows else "bots"
+    if run_mode == "mixed":
+        place_title = "Avg Placement (4v4 Train vs 1v7 Greedy Eval, Lower is Better)"
+        train_place_label = "train_4v4_place"
+    elif run_mode == "selfplay":
+        place_title = "Avg Placement (8-Seat Self-Play vs 1v7 Eval, Lower is Better)"
+        train_place_label = "train_selfplay_place"
+    else:
+        place_title = "Avg Placement (1v7 Bots, Lower is Better)"
+        train_place_label = "train_place"
+
+    eval_hier_places = [
+        float(r["eval_hier_avg_placement"]) if _is_finite(r.get("eval_hier_avg_placement")) else None for r in rows
+    ]
+    place_series: list[tuple[str, Sequence[float | None], str]] = [(train_place_label, places, "#38bdf8")]
     if any(v is not None for v in eval_places):
         place_series.append(("eval_1v7_place", eval_places, "#4ade80"))
+    if any(v is not None for v in eval_hier_places):
+        place_series.append(("eval_hier_place", eval_hier_places, "#22d3ee"))
 
     charts = [
         _svg_line_chart(
-            "Avg Placement (1v7 Bots, Lower is Better)",
+            place_title,
             xs,
             place_series,
             y_min=1.0,

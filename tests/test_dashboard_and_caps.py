@@ -44,10 +44,48 @@ def test_env_runner_enforces_turn_action_caps():
 
 
 def test_default_configs_include_turn_action_caps():
-    for cfg_path in ("configs/ppo_rung1_baseline.yaml", "configs/ppo_rung1_long.yaml"):
+    for cfg_path in ("configs/ppo_rung1_baseline.yaml", "configs/ppo_rung1_long.yaml", "configs/ppo_stage1_paper18m.yaml"):
         cfg = TrainConfig.from_yaml(cfg_path)
         assert cfg.turn_action_caps == list(DEFAULT_TURN_ACTION_CAPS)
         assert cfg.turn_action_caps[-1] == 60
+    p18 = TrainConfig.from_yaml("configs/ppo_stage1_paper18m.yaml")
+    assert p18.mode == "mixed"
+    assert p18.n_games_per_rank == 64
+    assert p18.eval_every_iters == 25
+
+
+def test_dashboard_mixed_mode_chart_title_and_hier_series(tmp_path):
+    run_dir = tmp_path / "runs" / "paper18m_mixed"
+    run_dir.mkdir(parents=True)
+    rec = {
+        "iteration": 25,
+        "mode": "mixed",
+        "wall_time_s": 1700000100.0,
+        "elapsed_s": 300.0,
+        "iter_s": 12.0,
+        "rollout_s": 8.0,
+        "update_s": 4.0,
+        "total_decisions": 1_600_000,
+        "decisions_per_sec": 5300.0,
+        "decisions_per_game": 240.0,
+        "world_size": 2,
+        "precision": "fp32",
+        "completed_games": 512.0,
+        "avg_placement": 3.4,
+        "eval_avg_placement": 2.6,
+        "eval_hier_avg_placement": 2.7,
+        "top1_rate": 0.16,
+        "top4_rate": 0.72,
+        "explained_variance": 0.55,
+        "placement_acc": 0.36,
+        "entropy": 1.5,
+        "approx_kl": 0.002,
+    }
+    (run_dir / "metrics.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    _, doc, _ = write_dashboard(run_dir)
+    assert "4v4 Train vs 1v7 Greedy Eval" in doc
+    assert "train_4v4_place" in doc
+    assert "eval_hier_place" in doc
 
 
 def test_dashboard_render_and_receiver_roundtrip(tmp_path, monkeypatch):
