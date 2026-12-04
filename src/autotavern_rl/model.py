@@ -347,16 +347,80 @@ class EntityTransformerPolicy(nn.Module):
             parts.append(torch.where(g_mask, g_logits, fill))
         return torch.cat(parts, dim=-1)
 
+    @classmethod
+    def decompose_entropy(
+        cls,
+        logits: torch.Tensor,
+        mask_bool: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decompose joint policy entropy into H(type) + sum_g P(type=g) * H(target | type=g).
+
+        Both outputs are `[B]` fp32 tensors whose sum equals `Categorical(logits).entropy()`.
+        """
+        mask_b = mask_bool.bool()
+        safe_logits = logits.float().masked_fill(~mask_b, cls.MASK_FILL)
+        log_p_all = F.log_softmax(safe_logits, dim=-1)
+        p_all = log_p_all.exp().masked_fill(~mask_b, 0.0)
+
+        type_probs_list: list[torch.Tensor] = []
+        cond_ent = torch.zeros(logits.shape[0], dtype=torch.float32, device=logits.device)
+        for start, end in cls.ACTION_GROUPS:
+            g_mask = mask_b[:, start:end]
+            p_g = p_all[:, start:end]
+            p_type = p_g.sum(dim=-1)  # [B]
+            type_probs_list.append(p_type)
+
+            # Conditional entropy H(target | type=g) = -sum_{a in g} (p_a / p_type) log(p_a / p_type)
+            p_cond = p_g / p_type.unsqueeze(-1).clamp_min(1e-12)
+            log_p_cond = torch.where(g_mask & (p_cond > 0.0), p_cond.clamp_min(1e-12).log(), torch.zeros_like(p_cond))
+            h_g = -(p_cond * log_p_cond).sum(dim=-1)
+            cond_ent = cond_ent + p_type * h_g
+
+        type_probs = torch.stack(type_probs_list, dim=-1)  # [B, 14]
+        log_type_probs = torch.where(type_probs > 0.0, type_probs.clamp_min(1e-12).log(), torch.zeros_like(type_probs))
+        type_ent = -(type_probs * log_type_probs).sum(dim=-1)
+        return type_ent, cond_ent
+
+    @classmethod
+    def hierarchical_argmax(cls, logits: torch.Tensor, mask_bool: torch.Tensor) -> torch.Tensor:
+        """Select action type with highest total probability, then argmax legal target within that type."""
+        mask_b = mask_bool.bool()
+        safe_logits = logits.float().masked_fill(~mask_b, cls.MASK_FILL)
+        probs = torch.softmax(safe_logits, dim=-1).masked_fill(~mask_b, 0.0)
+        bsz = safe_logits.shape[0]
+
+        group_probs = torch.stack(
+            [probs[:, start:end].sum(dim=-1) for start, end in cls.ACTION_GROUPS],
+            dim=-1,
+        )  # [B, 14]
+        best_group = group_probs.argmax(dim=-1)  # [B]
+
+        # Build [B, 14] per-group argmax indices (global action id)
+        group_best_actions = torch.stack(
+            [safe_logits[:, start:end].argmax(dim=-1) + start for start, end in cls.ACTION_GROUPS],
+            dim=-1,
+        )  # [B, 14]
+        return group_best_actions[torch.arange(bsz, device=logits.device), best_group]
+
     def act(
         self,
         batch: Mapping[str, torch.Tensor],
         action_mask: torch.Tensor,
         deterministic: bool = False,
+        greedy_mode: str = "joint",
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         logits, value, _ = self.forward(batch, action_mask)
         # Always construct distribution in fp32
         dist = torch.distributions.Categorical(logits=logits.float())
-        action = logits.argmax(dim=-1) if deterministic else dist.sample()
+        if deterministic:
+            if greedy_mode == "hierarchical":
+                action = self.hierarchical_argmax(logits, action_mask)
+            elif greedy_mode == "joint":
+                action = logits.argmax(dim=-1)
+            else:
+                raise ValueError(f"Unsupported greedy_mode: {greedy_mode!r} (expected 'joint' or 'hierarchical')")
+        else:
+            action = dist.sample()
         log_prob = dist.log_prob(action).float()
         return action, log_prob, value
 

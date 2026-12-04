@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import taverngym
 
-from autotavern_rl.action_filter import ActionFilter
+from autotavern_rl.action_filter import F_TURN, ActionFilter
 from autotavern_rl.card_text_emb import load_or_build_card_tables
 from autotavern_rl.env_runner import EnvRunner
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
@@ -271,12 +271,17 @@ def evaluate_vs_bots(
     device: torch.device = torch.device("cpu"),
     deterministic: bool = True,
     max_actions_per_turn: int = 60,
+    greedy_mode: str = "joint",
+    max_wave_steps: int = 4000,
+    max_consecutive_rejected: int = 10,
 ) -> dict[str, Any]:
     """Evaluate greedy/stochastic policy against 7 scripted bots over `n_games` complete games.
 
-    Includes a per-turn action cap for greedy evaluation: if a deterministic policy executes
-    `max_actions_per_turn` actions without ending its turn (e.g., an untrained model oscillating
-    between Move(0,1)/Move(1,0) or Freeze), it forces EndTurn (action 0) when legal.
+    Includes:
+      - Per-turn action cap reset on true turn changes (`features[:, F_TURN]`) and `EndTurn`
+        so a deterministic loop forces EndTurn cleanly and counts `forced_end_turns`.
+      - Rollout safety fuses matching `episode_buffer.py` (all-zero legal mask, consecutive
+        rejected actions, and `max_wave_steps`) so rank-0 periodic eval can never hang DDP.
     """
     raw_model = model.module if hasattr(model, "module") else model
     was_training = raw_model.training
@@ -287,28 +292,73 @@ def evaluate_vs_bots(
     action_filter = ActionFilter.from_model(env.n_slots, raw_model)
     slot_done = np.zeros(env.n_slots, dtype=bool)
     turn_action_count = np.zeros(env.n_slots, dtype=np.int64)
+    last_turn = np.full(env.n_slots, -1.0, dtype=np.float32)
+    consec_rejected = np.zeros(env.n_slots, dtype=np.int64)
     placements_out: list[int] = []
     actions_taken: list[np.ndarray] = []
     truncated = 0
+    forced_end_turns = 0
+    fuse_triggered = 0
+    wave_steps = 0
 
     try:
         obs = env.observe()
         while not slot_done.all():
+            wave_steps += 1
+            if max_wave_steps > 0 and wave_steps > max_wave_steps:
+                stuck_slots = np.flatnonzero(~slot_done)
+                print(
+                    f"[eval_bench] WARNING: Eval exceeded max_wave_steps={max_wave_steps}; "
+                    f"force-truncating {len(stuck_slots)} stuck slot(s): {stuck_slots.tolist()}",
+                    flush=True,
+                )
+                for s in stuck_slots:
+                    slot_done[s] = True
+                    truncated += 1
+                    fuse_triggered += 1
+                break
+
             ready = obs["ready"]
             active = np.flatnonzero(ready & ~slot_done)
             acts = np.zeros(env.n_slots, dtype=np.int64)
             tail = np.flatnonzero(ready & slot_done)
             if len(tail) > 0:
                 acts[tail] = obs["action_mask"][tail].argmax(axis=1)
+
+            # Guard 1: detect all-zero legal mask on active slots before calling the policy
+            if len(active) > 0:
+                m_raw = obs["action_mask"][active]
+                has_legal = m_raw.any(axis=1)
+                if not bool(has_legal.all()):
+                    bad_slots = active[~has_legal]
+                    print(
+                        f"[eval_bench] WARNING: Eval step {wave_steps} hit all-zero action_mask "
+                        f"on slot(s) {bad_slots.tolist()}; force-truncating.",
+                        flush=True,
+                    )
+                    for s in bad_slots:
+                        slot_done[s] = True
+                        truncated += 1
+                        fuse_triggered += 1
+                    active = active[has_legal]
+                    if slot_done.all():
+                        break
+
             if len(active) > 0:
                 f_act = obs["features"][active]
                 m_act = action_filter.apply(f_act, obs["action_mask"][active], active)
                 batch_t = adapter.encode_batch(f_act, obs["cards"][active], device=device)
                 mask_t = torch.from_numpy(m_act).to(device, non_blocking=True)
-                act_t, _, _ = raw_model.act(batch_t, mask_t, deterministic=deterministic)
+                act_t, _, _ = raw_model.act(
+                    batch_t, mask_t, deterministic=deterministic, greedy_mode=greedy_mode
+                )
                 act_np = act_t.cpu().numpy()
                 if deterministic:
+                    turns_now = f_act[:, F_TURN]
                     for k, s in enumerate(active):
+                        if turns_now[k] != last_turn[s]:
+                            turn_action_count[s] = 0
+                            last_turn[s] = turns_now[k]
                         a = int(act_np[k])
                         if a == 0:
                             turn_action_count[s] = 0
@@ -317,11 +367,23 @@ def evaluate_vs_bots(
                             if turn_action_count[s] >= max_actions_per_turn and m_act[k, 0]:
                                 a = 0
                                 turn_action_count[s] = 0
+                                forced_end_turns += 1
                         act_np[k] = a
-                action_filter.record(active, act_np)
                 acts[active] = act_np
                 actions_taken.append(act_np.copy())
+
             _, dones, info = env.step(acts)
+            rejected = info.get("rejected")
+
+            # Record Move/Cancel quotas ONLY for accepted actions
+            if len(active) > 0:
+                if rejected is not None:
+                    accepted = ~np.asarray(rejected[active], dtype=bool)
+                    if bool(accepted.any()):
+                        action_filter.record(active[accepted], acts[active[accepted]])
+                else:
+                    action_filter.record(active, acts[active])
+
             newly_done = np.flatnonzero(dones & ~slot_done)
             for s in newly_done:
                 slot_done[s] = True
@@ -330,7 +392,28 @@ def evaluate_vs_bots(
                     truncated += 1
                 else:
                     placements_out.append(pl)
-            obs = env.observe()
+
+            # Guard 2: detect consecutive rejected actions on unfinished active slots
+            if rejected is not None and max_consecutive_rejected > 0 and len(active) > 0:
+                for s in active:
+                    if slot_done[s]:
+                        continue
+                    if bool(rejected[s]):
+                        consec_rejected[s] += 1
+                        if consec_rejected[s] >= max_consecutive_rejected:
+                            print(
+                                f"[eval_bench] WARNING: Eval slot {int(s)} had {int(consec_rejected[s])} "
+                                f"consecutive rejected actions; force-truncating.",
+                                flush=True,
+                            )
+                            slot_done[s] = True
+                            truncated += 1
+                            fuse_triggered += 1
+                    else:
+                        consec_rejected[s] = 0
+
+            if not slot_done.all():
+                obs = env.observe()
     finally:
         if was_training:
             raw_model.train()
@@ -345,8 +428,48 @@ def evaluate_vs_bots(
         "top4_rate": float(sum(p <= 4 for p in placements_out)) / valid,
         "truncated_game_rate": float(truncated) / total_games,
         "decisions_per_game": float(len(all_acts)) / total_games,
+        "forced_end_turns": float(forced_end_turns),
+        "fuse_triggered": float(fuse_triggered),
         "action_fracs": compute_action_fracs(all_acts),
     }
+
+
+def _resolve_model_cfg_for_ckpt(model_cfg: ModelConfig, state: dict[str, Any]) -> ModelConfig:
+    """Ensure legacy flat checkpoints load cleanly even when YAML defaults have `factored: true`."""
+    model_state = state["model"] if "model" in state else state
+    ckpt_cfg = state.get("model_cfg") if isinstance(state, dict) else None
+    has_type_head = isinstance(model_state, dict) and "action_type_head.weight" in model_state
+    if isinstance(ckpt_cfg, dict):
+        ckpt_factored = bool(ckpt_cfg.get("factored", has_type_head))
+        if ckpt_factored != model_cfg.factored or (not ckpt_factored and (model_cfg.move_cap or model_cfg.no_refreeze or model_cfg.cancel_cap)):
+            return ModelConfig(
+                d_model=int(ckpt_cfg.get("d_model", model_cfg.d_model)),
+                n_layers=int(ckpt_cfg.get("n_layers", model_cfg.n_layers)),
+                n_heads=int(ckpt_cfg.get("n_heads", model_cfg.n_heads)),
+                d_ff=int(ckpt_cfg.get("d_ff", model_cfg.d_ff)),
+                dropout=float(ckpt_cfg.get("dropout", model_cfg.dropout)),
+                text_emb_dim=int(ckpt_cfg.get("text_emb_dim", model_cfg.text_emb_dim)),
+                use_text_emb=bool(ckpt_cfg.get("use_text_emb", model_cfg.use_text_emb)),
+                factored=ckpt_factored,
+                move_cap=int(ckpt_cfg.get("move_cap", 6 if ckpt_factored else 0)),
+                no_refreeze=bool(ckpt_cfg.get("no_refreeze", ckpt_factored)),
+                cancel_cap=int(ckpt_cfg.get("cancel_cap", 2 if ckpt_factored else 0)),
+            )
+    elif model_cfg.factored and not has_type_head:
+        return ModelConfig(
+            d_model=model_cfg.d_model,
+            n_layers=model_cfg.n_layers,
+            n_heads=model_cfg.n_heads,
+            d_ff=model_cfg.d_ff,
+            dropout=model_cfg.dropout,
+            text_emb_dim=model_cfg.text_emb_dim,
+            use_text_emb=model_cfg.use_text_emb,
+            factored=False,
+            move_cap=0,
+            no_refreeze=False,
+            cancel_cap=0,
+        )
+    return model_cfg
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -359,12 +482,20 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--bot-games", type=int, default=200)
     ap.add_argument("--threads", type=int, default=8)
-    ap.add_argument("--compare-stochastic", action="store_true", help="Also evaluate stochastic sampling vs bots")
+    ap.add_argument(
+        "--compare-stochastic",
+        action="store_true",
+        help="Also evaluate hierarchical greedy and stochastic sampling vs bots on the same seed",
+    )
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
 
     device = torch.device(args.device)
     model_cfg = ModelConfig.from_yaml(args.model_cfg)
+    state = torch.load(args.ckpt, map_location=device, weights_only=False) if args.ckpt else None
+    if state is not None:
+        model_cfg = _resolve_model_cfg_for_ckpt(model_cfg, state)
+
     adapter = ObsAdapter(taverngym.layout())
     static_meta, text_emb = load_or_build_card_tables(
         Path(args.text_emb_cache) if args.text_emb_cache else None,
@@ -372,18 +503,37 @@ def main(argv: list[str] | None = None) -> None:
         text_emb_dim=model_cfg.text_emb_dim,
     )
     model = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(device)
-    if args.ckpt:
-        state = torch.load(args.ckpt, map_location=device, weights_only=False)
+    if state is not None:
         model.load_state_dict(state["model"] if "model" in state else state)
 
     res: dict[str, Any] = {
         "vs_bots": evaluate_vs_bots(
-            model, adapter, n_games=args.bot_games, threads=args.threads, device=device, deterministic=True
+            model,
+            adapter,
+            n_games=args.bot_games,
+            threads=args.threads,
+            device=device,
+            deterministic=True,
+            greedy_mode="joint",
         )
     }
     if args.compare_stochastic:
+        res["vs_bots_hierarchical"] = evaluate_vs_bots(
+            model,
+            adapter,
+            n_games=args.bot_games,
+            threads=args.threads,
+            device=device,
+            deterministic=True,
+            greedy_mode="hierarchical",
+        )
         res["vs_bots_stochastic"] = evaluate_vs_bots(
-            model, adapter, n_games=args.bot_games, threads=args.threads, device=device, deterministic=False
+            model,
+            adapter,
+            n_games=args.bot_games,
+            threads=args.threads,
+            device=device,
+            deterministic=False,
         )
     if args.bench_root:
         out_ans = Path(args.out_json).with_suffix(".answers.jsonl") if args.out_json else None

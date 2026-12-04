@@ -191,3 +191,164 @@ def test_mixed_4v4_rollout_and_ppo_ratio_unity():
     upd = ppo_update_step(model, opt, batch, adapter, cfg, device=torch.device("cpu"))
     assert upd["nan_detected"] == 0.0
     assert upd["first_mb_ratio_max_err"] < 1e-4
+
+
+def test_p0_1_uniform_trimming_preserves_late_finishing_winners():
+    """Verify PPO sample alignment does NOT drop late-finishing 1st-place episodes at tail."""
+    from autotavern_rl.episode_buffer import RolloutBatch
+
+    adapter = ObsAdapter(taverngym.layout())
+    sm, te = load_or_build_card_tables(None, use_text_emb=False)
+    model = EntityTransformerPolicy(_tiny_cfg(factored=True), adapter.dims, sm, te)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+
+    n_total = 256
+    # First 128 samples = early-eliminated 8th place (label 7), last 128 = late-finishing 1st place (label 0)
+    feats = np.zeros((n_total, taverngym.OBS_FLOATS), dtype=np.float32)
+    feats[:128, 0] = 0.0  # tag early losers in global float[0]
+    feats[128:, 0] = 1.0  # tag late winners in global float[0]
+    cards = np.zeros((n_total, taverngym.OBS_CARDS), dtype=np.int32)
+    masks = np.zeros((n_total, 245), dtype=bool)
+    masks[:, [0, 8, 9]] = True
+    actions = np.zeros(n_total, dtype=np.int64)
+    old_lp = np.full(n_total, -1.0, dtype=np.float32)
+    vals = np.zeros(n_total, dtype=np.float32)
+    rets = np.concatenate([np.full(128, -1.0, dtype=np.float32), np.full(128, 1.0, dtype=np.float32)])
+    advs = rets.copy()
+    pls = np.concatenate([np.full(128, 7, dtype=np.int64), np.full(128, 0, dtype=np.int64)])
+    has_pl = np.ones(n_total, dtype=bool)
+
+    batch = RolloutBatch(
+        features=feats,
+        cards=cards,
+        action_mask=masks,
+        actions=actions,
+        old_log_probs=old_lp,
+        values=vals,
+        returns=rets,
+        advantages=advs,
+        placements=pls,
+        has_placement=has_pl,
+        stats={"completed_games": 2.0},
+    )
+
+    seen_winner_flags: list[np.ndarray] = []
+    orig_forward = model.forward
+
+    def _spy_forward(b, m):
+        seen_winner_flags.append((b["global_floats"][:, 0].detach().cpu().numpy() > 0.5))
+        return orig_forward(b, m)
+
+    model.forward = _spy_forward  # type: ignore[method-assign]
+    # minibatch_size=192 forces aligned_len=192 < n_total=256 (25% trimmed)
+    cfg = TrainConfig(minibatch_size=192, micro_batch_size=64, epochs=1, entropy_mode="type_only")
+    upd = ppo_update_step(model, opt, batch, adapter, cfg, device=torch.device("cpu"))
+    assert upd["aligned_samples_per_rank"] == 192.0
+    assert "type_entropy" in upd and "target_entropy" in upd
+    kept_winners = float(np.concatenate(seen_winner_flags).mean())
+    # Prefix slicing would keep only 64/192 = 33.3% (or 0% when aligned_len=128); uniform subsampling stays near 50%
+    assert 0.38 <= kept_winners <= 0.62, f"Expected ~50% winners after uniform trim, got {kept_winners:.3f}"
+
+
+def test_p0_2_evaluate_vs_bots_fuses_exit_on_zero_mask_and_rejected(monkeypatch):
+    """Verify evaluate_vs_bots never hangs on all-zero mask or consecutive rejected actions."""
+    from autotavern_rl import eval_bench
+
+    adapter = ObsAdapter(taverngym.layout())
+    sm, te = load_or_build_card_tables(None, use_text_emb=False)
+    model = EntityTransformerPolicy(_tiny_cfg(factored=True), adapter.dims, sm, te)
+
+    class _FakeBadEnv:
+        def __init__(self, mode: str) -> None:
+            self.n_slots = 2
+            self.mode = mode
+
+        def observe(self):
+            mask = np.zeros((2, 245), dtype=bool)
+            if self.mode == "zero_mask":
+                mask[0, :] = False  # slot 0 pathological empty mask
+                mask[1, 0] = True
+            else:
+                mask[:, 0] = True
+            return {
+                "ready": np.array([True, True], dtype=bool),
+                "features": np.zeros((2, taverngym.OBS_FLOATS), dtype=np.float32),
+                "cards": np.zeros((2, taverngym.OBS_CARDS), dtype=np.int32),
+                "action_mask": mask,
+            }
+
+        def step(self, _acts):
+            if self.mode == "zero_mask":
+                return (
+                    np.zeros(2, dtype=np.float32),
+                    np.array([False, True], dtype=bool),
+                    {"placement": np.array([0, 3], dtype=np.int64), "rejected": np.array([False, False])},
+                )
+            return (
+                np.zeros(2, dtype=np.float32),
+                np.array([False, False], dtype=bool),
+                {"placement": np.array([0, 0], dtype=np.int64), "rejected": np.array([True, True])},
+            )
+
+    for mode in ("zero_mask", "rejected"):
+        monkeypatch.setattr(eval_bench.EnvRunner, "make_wave_env", lambda self, _m=mode: _FakeBadEnv(_m))
+        res = eval_bench.evaluate_vs_bots(
+            model,
+            adapter,
+            n_games=2,
+            threads=1,
+            device=torch.device("cpu"),
+            max_consecutive_rejected=3,
+            max_wave_steps=50,
+        )
+        assert res["fuse_triggered"] >= 1.0
+        assert res["truncated_game_rate"] > 0.0
+
+
+def test_p1_hierarchical_greedy_entropy_decomposition_and_flat_ckpt_compat(tmp_path):
+    """Verify hierarchical argmax beats joint argmax split-mass trap, entropy decomposes exactly, and flat ckpts load."""
+    from autotavern_rl import eval_bench
+
+    # Construct logits where Buy (5 slots) totals P=0.60 (0.12 each) while EndTurn (1 slot) has P=0.20
+    mask = torch.zeros((1, 245), dtype=torch.bool)
+    mask[0, 0] = True  # EndTurn
+    mask[0, 8:13] = True  # 5 Buy slots
+    mask[0, 1] = True  # Refresh (P=0.20)
+    probs = torch.zeros((1, 245), dtype=torch.float32)
+    probs[0, 0] = 0.20
+    probs[0, 1] = 0.20
+    probs[0, 8:13] = 0.12  # sum = 0.60 > 0.20
+    logits = torch.where(mask, probs.clamp_min(1e-12).log(), torch.full_like(probs, -1e9))
+
+    assert int(logits.argmax(dim=-1).item()) in (0, 1)  # joint argmax picks EndTurn/Refresh (0.20 > 0.12)
+    hier_a = int(EntityTransformerPolicy.hierarchical_argmax(logits, mask).item())
+    assert 8 <= hier_a < 13, f"Expected hierarchical argmax to pick Buy (8..12), got {hier_a}"
+
+    # Verify exact entropy decomposition: H(type) + sum_g P(g) H(target | g) == H(joint)
+    joint_ent = torch.distributions.Categorical(logits=logits).entropy()
+    type_ent, cond_ent = EntityTransformerPolicy.decompose_entropy(logits, mask)
+    assert torch.allclose(type_ent + cond_ent, joint_ent, atol=1e-5)
+    assert float(cond_ent.item()) > 0.5  # Buy has 5 equal targets -> 0.60 * ln(5) ~= 0.966
+
+    # Verify legacy flat checkpoint compatibility through _resolve_model_cfg_for_ckpt
+    adapter = ObsAdapter(taverngym.layout())
+    sm, te = load_or_build_card_tables(None, use_text_emb=False)
+    flat_cfg = _tiny_cfg(factored=False)
+    flat_model = EntityTransformerPolicy(flat_cfg, adapter.dims, sm, te)
+    legacy_ckpt = {
+        "model": flat_model.state_dict(),
+        "model_cfg": {
+            "d_model": 64,
+            "n_layers": 1,
+            "n_heads": 4,
+            "d_ff": 128,
+            "dropout": 0.0,
+            "text_emb_dim": 384,
+            "use_text_emb": False,
+        },
+    }
+    resolved = eval_bench._resolve_model_cfg_for_ckpt(_tiny_cfg(factored=True), legacy_ckpt)
+    assert resolved.factored is False
+    assert resolved.move_cap == 0 and resolved.no_refreeze is False and resolved.cancel_cap == 0
+    reloaded = EntityTransformerPolicy(resolved, adapter.dims, sm, te)
+    reloaded.load_state_dict(legacy_ckpt["model"])

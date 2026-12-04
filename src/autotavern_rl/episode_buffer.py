@@ -269,7 +269,6 @@ def collect_complete_episodes(
                     act_np = act_t.cpu().numpy()
                     lp_np = lp_t.cpu().numpy()
                     val_np = val_t.cpu().numpy()
-                    action_filter.record(active_idx, act_np)
                     actions_arr[active_idx] = act_np
 
                     for k, slot_i in enumerate(active_idx):
@@ -285,6 +284,15 @@ def collect_complete_episodes(
                 rewards, dones, info = env.step(actions_arr)
                 placements = info["placement"]
                 rejected = info.get("rejected")
+
+                # Record Move/Cancel quotas ONLY for actions accepted by the engine
+                if len(active_idx) > 0:
+                    if rejected is not None:
+                        accepted = ~np.asarray(rejected[active_idx], dtype=bool)
+                        if bool(accepted.any()):
+                            action_filter.record(active_idx[accepted], actions_arr[active_idx[accepted]])
+                    else:
+                        action_filter.record(active_idx, actions_arr[active_idx])
 
                 for slot_i, (fi, ci, mi, ai, lpi, vi) in step_meta.items():
                     sb = slot_buf[slot_i]
@@ -336,6 +344,11 @@ def collect_complete_episodes(
 
     stats = {
         "completed_games": float(completed_games),
+        "valid_placement_games": float(valid_placement_games),
+        "truncated_games": float(truncated_games),
+        "placement_sum": float(placement_sum),
+        "top1_count": float(top1_count),
+        "top4_count": float(top4_count),
         "truncated_game_rate": float(truncated_games) / max(1, completed_games),
         "avg_placement": placement_sum / max(1, valid_placement_games) if valid_placement_games > 0 else 4.5,
         "top1_rate": float(top1_count) / max(1, valid_placement_games),

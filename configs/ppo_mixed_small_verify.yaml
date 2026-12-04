@@ -1,7 +1,7 @@
 # Fast ~15-30 min from-scratch small validation (Factored Head + ActionFilter + 4v4 mixed bots)
 seed: 42
 mode: "mixed"
-n_games_per_rank: 64
+n_games_per_rank: 32
 threads_per_rank: 16
 target_decisions_per_iter: 32768
 total_iterations: 200
@@ -27,7 +27,7 @@ allow_tf32: false
 compile: false
 
 checkpoint_every_iters: 25
-eval_every_iters: 25
+eval_every_iters: 10
 eval_bot_games: 64
 eval_bench_max_per_scenario: 1
 watchdog_enabled: true
