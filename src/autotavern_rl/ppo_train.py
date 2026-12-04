@@ -68,7 +68,7 @@ class TrainConfig:
     clip_eps: float = 0.2
     target_kl: float = 0.05
     kl_abort_mult: float = 3.0
-    entropy_coef: float = 0.01
+    entropy_coef: float = 0.002
     value_coef: float = 0.5
     aux_coef: float = 0.1
     lr: float = 3.0e-4

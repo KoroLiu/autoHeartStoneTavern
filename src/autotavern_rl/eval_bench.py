@@ -9,6 +9,7 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -18,6 +19,7 @@ from autotavern_rl.card_text_emb import load_or_build_card_tables
 from autotavern_rl.env_runner import EnvRunner
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
+from autotavern_rl.watchdog import compute_action_fracs
 
 _COMBAT_SCENARIOS = frozenset({"B1", "B2", "B3", "B4", "B5", "B6", "R2"})
 
@@ -268,7 +270,7 @@ def evaluate_vs_bots(
     device: torch.device = torch.device("cpu"),
     deterministic: bool = True,
     max_actions_per_turn: int = 60,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     """Evaluate greedy/stochastic policy against 7 scripted bots over `n_games` complete games.
 
     Includes a per-turn action cap for greedy evaluation: if a deterministic policy executes
@@ -284,6 +286,7 @@ def evaluate_vs_bots(
     slot_done = np.zeros(env.n_slots, dtype=bool)
     turn_action_count = np.zeros(env.n_slots, dtype=np.int64)
     placements_out: list[int] = []
+    actions_taken: list[np.ndarray] = []
     truncated = 0
 
     try:
@@ -313,6 +316,7 @@ def evaluate_vs_bots(
                                 turn_action_count[s] = 0
                         act_np[k] = a
                 acts[active] = act_np
+                actions_taken.append(act_np.copy())
             _, dones, info = env.step(acts)
             newly_done = np.flatnonzero(dones & ~slot_done)
             for s in newly_done:
@@ -328,37 +332,55 @@ def evaluate_vs_bots(
             raw_model.train()
 
     valid = max(1, len(placements_out))
+    total_games = max(1, len(placements_out) + truncated)
+    all_acts = np.concatenate(actions_taken) if actions_taken else np.zeros(0, dtype=np.int64)
     return {
         "completed_games": float(len(placements_out) + truncated),
         "avg_placement": float(np.mean(placements_out)) if placements_out else 4.5,
         "top1_rate": float(sum(p == 1 for p in placements_out)) / valid,
         "top4_rate": float(sum(p <= 4 for p in placements_out)) / valid,
-        "truncated_game_rate": float(truncated) / max(1, len(placements_out) + truncated),
+        "truncated_game_rate": float(truncated) / total_games,
+        "decisions_per_game": float(len(all_acts)) / total_games,
+        "action_fracs": compute_action_fracs(all_acts),
     }
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Evaluate a checkpoint on TavernBench and 1v7 bots")
     ap.add_argument("--model-cfg", required=True)
     ap.add_argument("--ckpt", default=None)
+    ap.add_argument("--text-emb-cache", default=None)
     ap.add_argument("--bench-root", default=None)
     ap.add_argument("--split", default="eval")
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--bot-games", type=int, default=200)
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--compare-stochastic", action="store_true", help="Also evaluate stochastic sampling vs bots")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     device = torch.device(args.device)
     model_cfg = ModelConfig.from_yaml(args.model_cfg)
     adapter = ObsAdapter(taverngym.layout())
-    static_meta, text_emb = load_or_build_card_tables(None, use_text_emb=False, text_emb_dim=model_cfg.text_emb_dim)
+    static_meta, text_emb = load_or_build_card_tables(
+        Path(args.text_emb_cache) if args.text_emb_cache else None,
+        use_text_emb=model_cfg.use_text_emb,
+        text_emb_dim=model_cfg.text_emb_dim,
+    )
     model = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(device)
     if args.ckpt:
         state = torch.load(args.ckpt, map_location=device, weights_only=False)
         model.load_state_dict(state["model"] if "model" in state else state)
 
-    res = {"vs_bots": evaluate_vs_bots(model, adapter, n_games=args.bot_games, threads=args.threads, device=device)}
+    res: dict[str, Any] = {
+        "vs_bots": evaluate_vs_bots(
+            model, adapter, n_games=args.bot_games, threads=args.threads, device=device, deterministic=True
+        )
+    }
+    if args.compare_stochastic:
+        res["vs_bots_stochastic"] = evaluate_vs_bots(
+            model, adapter, n_games=args.bot_games, threads=args.threads, device=device, deterministic=False
+        )
     if args.bench_root:
         out_ans = Path(args.out_json).with_suffix(".answers.jsonl") if args.out_json else None
         res["tavernbench"] = evaluate_tavernbench(
