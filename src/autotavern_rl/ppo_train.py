@@ -55,7 +55,8 @@ from autotavern_rl.watchdog import (
 @dataclass
 class TrainConfig:
     seed: int = 42
-    mode: str = "bots"
+    mode: str = "bots"  # "bots" (1v7), "mixed" (4 learners + 4 bots), or "selfplay" (8 learners)
+    learner_seats: list[int] | None = None
     n_games_per_rank: int = 64
     threads_per_rank: int = 8
     target_decisions_per_iter: int = 16384
@@ -69,6 +70,7 @@ class TrainConfig:
     target_kl: float = 0.05
     kl_abort_mult: float = 3.0
     entropy_coef: float = 0.002
+    entropy_mode: str = "joint"  # "joint" (H(a)) or "type_only" (H(type), removes cardinality bias)
     value_coef: float = 0.5
     aux_coef: float = 0.1
     lr: float = 3.0e-4
@@ -100,6 +102,22 @@ class TrainConfig:
     def from_yaml(cls, path: str | Path) -> "TrainConfig":
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         return cls(**data)
+
+
+def _resolve_controlled_seats(mode: str, learner_seats: list[int] | None) -> tuple[int, ...]:
+    """Resolve controlled seat indices for bots (1v7), mixed (4v4), or selfplay (8-seat) modes."""
+    if learner_seats is not None and len(learner_seats) > 0:
+        seats = tuple(int(s) for s in learner_seats)
+        if any(s < 0 or s >= 8 for s in seats) or len(set(seats)) != len(seats):
+            raise ValueError(f"Invalid learner_seats={learner_seats}; must be distinct ints in 0..7")
+        return seats
+    if mode == "bots":
+        return (0,)
+    if mode == "mixed":
+        return (0, 1, 2, 3)
+    if mode == "selfplay":
+        return (0, 1, 2, 3, 4, 5, 6, 7)
+    raise ValueError(f"Unsupported mode: {mode!r} (expected 'bots', 'mixed', or 'selfplay')")
 
 
 def _amp_dtype(precision: str, device: torch.device) -> torch.dtype | None:
@@ -213,6 +231,7 @@ def ppo_update_step(
     rank: int = 0,
     world_size: int = 1,
     stop_flag_fn: Callable[[], bool] | None = None,
+    iteration: int = 0,
 ) -> dict[str, float]:
     """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL/NaN checks."""
     amp_dt = _amp_dtype(cfg.precision, device)
@@ -238,32 +257,54 @@ def ppo_update_step(
         step_chunk = micro_bs
         aligned_len = (min_len // step_chunk) * step_chunk
 
-    # Trim tail cleanly after GAE was already computed per episode
-    features = batch.features[:aligned_len]
-    cards = batch.cards[:aligned_len]
-    masks = batch.action_mask[:aligned_len]
-    actions_t = torch.from_numpy(batch.actions[:aligned_len]).to(device)
-    old_lp_t = torch.from_numpy(batch.old_log_probs[:aligned_len]).to(device)
-    values_t = torch.from_numpy(batch.values[:aligned_len]).to(device)
-    returns_t = torch.from_numpy(batch.returns[:aligned_len]).to(device)
-    raw_adv_t = torch.from_numpy(batch.advantages[:aligned_len]).to(device)
-    placements_t = torch.from_numpy(batch.placements[:aligned_len]).to(device)
-    has_pl_t = torch.from_numpy(batch.has_placement[:aligned_len]).to(device)
+    if cfg.entropy_mode not in ("joint", "type_only"):
+        raise ValueError(f"Unsupported entropy_mode: {cfg.entropy_mode!r} (expected 'joint' or 'type_only')")
+
+    # Uniformly subsample before cross-rank/chunk trimming so late-finishing (1st/2nd place)
+    # trajectories are NEVER systematically dropped by episode-completion-order prefix slicing.
+    # Include `iteration` in seed so identical `local_len` across iterations never reuses the same rows.
+    if aligned_len < local_len:
+        trim_gen = torch.Generator(device="cpu")
+        trim_gen.manual_seed(cfg.seed + rank * 19937 + int(iteration) * 1_000_003 + local_len)
+        keep_idx = torch.randperm(local_len, generator=trim_gen).numpy()[:aligned_len]
+        features = batch.features[keep_idx]
+        cards = batch.cards[keep_idx]
+        masks = batch.action_mask[keep_idx]
+        actions_t = torch.from_numpy(batch.actions[keep_idx]).to(device)
+        old_lp_t = torch.from_numpy(batch.old_log_probs[keep_idx]).to(device)
+        values_t = torch.from_numpy(batch.values[keep_idx]).to(device)
+        returns_t = torch.from_numpy(batch.returns[keep_idx]).to(device)
+        raw_adv_t = torch.from_numpy(batch.advantages[keep_idx]).to(device)
+        placements_t = torch.from_numpy(batch.placements[keep_idx]).to(device)
+        has_pl_t = torch.from_numpy(batch.has_placement[keep_idx]).to(device)
+    else:
+        features = batch.features
+        cards = batch.cards
+        masks = batch.action_mask
+        actions_t = torch.from_numpy(batch.actions).to(device)
+        old_lp_t = torch.from_numpy(batch.old_log_probs).to(device)
+        values_t = torch.from_numpy(batch.values).to(device)
+        returns_t = torch.from_numpy(batch.returns).to(device)
+        raw_adv_t = torch.from_numpy(batch.advantages).to(device)
+        placements_t = torch.from_numpy(batch.placements).to(device)
+        has_pl_t = torch.from_numpy(batch.has_placement).to(device)
 
     # 2. Global cross-rank advantage normalization & explained variance
     adv_t, g_adv_mean, g_adv_std = _global_normalize_advantages(raw_adv_t, device, world_size)
     explained_var = _compute_explained_variance(returns_t, values_t, device, world_size)
 
     model.train()
-    # Deterministic per-rank permutation seed
+    # Deterministic per-rank, per-iteration permutation seed
     perm_gen = torch.Generator(device="cpu")
-    perm_gen.manual_seed(cfg.seed + rank * 9973 + aligned_len)
+    perm_gen.manual_seed(cfg.seed + rank * 9973 + int(iteration) * 1_000_033 + aligned_len)
 
     tot_pi_loss = 0.0
     tot_v_loss = 0.0
     tot_pl_loss = 0.0
     tot_pl_acc = 0.0
     tot_ent = 0.0
+    tot_type_ent = 0.0
+    tot_target_ent = 0.0
     tot_norm_ent_sum = 0.0
     tot_norm_ent_cnt = 0
     tot_clip = 0.0
@@ -292,6 +333,8 @@ def ppo_update_step(
             step_pl_sum = 0.0
             step_pl_acc_sum = 0.0
             step_ent_sum = 0.0
+            step_type_ent_sum = 0.0
+            step_target_ent_sum = 0.0
             step_clip_sum = 0.0
             step_nonfinite = False
 
@@ -335,6 +378,10 @@ def ppo_update_step(
                     new_lp = dist_pi.log_prob(mb_act).float()
                     ent_per_item = dist_pi.entropy().float()
                     entropy = ent_per_item.mean()
+                    type_ent_item, target_ent_item = EntityTransformerPolicy.decompose_entropy(logits.float(), mb_mask)
+                    type_entropy = type_ent_item.mean()
+                    target_entropy = target_ent_item.mean()
+                    ent_bonus_term = type_entropy if cfg.entropy_mode == "type_only" else entropy
                     mb_ne_sum, mb_ne_cnt = compute_normalized_entropy(ent_per_item.detach(), mb_mask)
                     tot_norm_ent_sum += mb_ne_sum
                     tot_norm_ent_cnt += mb_ne_cnt
@@ -366,7 +413,7 @@ def ppo_update_step(
                         pi_loss
                         + cfg.value_coef * v_loss
                         + cfg.aux_coef * pl_loss
-                        - cfg.entropy_coef * entropy
+                        - cfg.entropy_coef * ent_bonus_term
                     ) / float(grad_accum)
                     loss.backward()
 
@@ -376,6 +423,8 @@ def ppo_update_step(
                 step_pl_sum += float(pl_loss.detach().item())
                 step_pl_acc_sum += float(pl_acc.detach().item())
                 step_ent_sum += float(entropy.detach().item())
+                step_type_ent_sum += float(type_entropy.detach().item())
+                step_target_ent_sum += float(target_entropy.detach().item())
                 step_clip_sum += float(clip_frac.detach().item())
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_norm_clip).item())
@@ -412,6 +461,8 @@ def ppo_update_step(
             tot_pl_loss += step_pl_sum / grad_accum
             tot_pl_acc += step_pl_acc_sum / grad_accum
             tot_ent += step_ent_sum / grad_accum
+            tot_type_ent += step_type_ent_sum / grad_accum
+            tot_target_ent += step_target_ent_sum / grad_accum
             tot_clip += step_clip_sum / grad_accum
             tot_kl += global_step_kl
             tot_gnorm += grad_norm
@@ -443,6 +494,8 @@ def ppo_update_step(
         "placement_acc": tot_pl_acc / denom,
         "explained_variance": explained_var,
         "entropy": tot_ent / denom,
+        "type_entropy": tot_type_ent / denom,
+        "target_entropy": tot_target_ent / denom,
         "norm_entropy": norm_entropy,
         "norm_entropy_samples": g_ne_cnt,
         "clip_frac": tot_clip / denom,
@@ -471,7 +524,7 @@ def _run_periodic_eval_rank0(
     train_cfg: TrainConfig,
     device: torch.device,
 ) -> dict[str, float]:
-    """Run deterministic 1v7 bot eval and optional 30-task TavernBench eval on rank 0."""
+    """Run deterministic joint & hierarchical 1v7 bot eval plus optional 30-task TavernBench on rank 0."""
     out: dict[str, float] = {}
     t0 = time.perf_counter()
     try:
@@ -483,11 +536,34 @@ def _run_periodic_eval_rank0(
             threads=max(1, int(train_cfg.threads_per_rank)),
             device=device,
             deterministic=True,
+            greedy_mode="joint",
+            max_wave_steps=train_cfg.rollout_max_wave_steps,
+            max_consecutive_rejected=train_cfg.rollout_max_consecutive_rejected,
         )
         out["eval_avg_placement"] = float(bot_res["avg_placement"])
         out["eval_top1_rate"] = float(bot_res["top1_rate"])
         out["eval_top4_rate"] = float(bot_res["top4_rate"])
         out["eval_truncated_rate"] = float(bot_res["truncated_game_rate"])
+        out["eval_forced_end_turns"] = float(bot_res.get("forced_end_turns", 0.0))
+        out["eval_fuse_triggered"] = float(bot_res.get("fuse_triggered", 0.0))
+
+        if getattr(base_model.cfg, "factored", False):
+            hier_res = evaluate_vs_bots(
+                model=base_model,
+                adapter=adapter,
+                n_games=max(1, int(train_cfg.eval_bot_games)),
+                seed=10_000,
+                threads=max(1, int(train_cfg.threads_per_rank)),
+                device=device,
+                deterministic=True,
+                greedy_mode="hierarchical",
+                max_wave_steps=train_cfg.rollout_max_wave_steps,
+                max_consecutive_rejected=train_cfg.rollout_max_consecutive_rejected,
+            )
+            out["eval_hier_avg_placement"] = float(hier_res["avg_placement"])
+            out["eval_hier_top1_rate"] = float(hier_res["top1_rate"])
+            out["eval_hier_top4_rate"] = float(hier_res["top4_rate"])
+            out["eval_hier_forced_end_turns"] = float(hier_res.get("forced_end_turns", 0.0))
     except Exception as exc:
         print(f"[eval] evaluate_vs_bots failed (non-fatal): {exc}", flush=True)
 
@@ -594,11 +670,12 @@ def run_training(
     start_iter = 0
     total_decisions = 0
     elapsed_s = 0.0
+    controlled_seats = _resolve_controlled_seats(train_cfg.mode, train_cfg.learner_seats)
     runner = EnvRunner(
         n_games=train_cfg.n_games_per_rank,
         seed=train_cfg.seed + rank * 100_003,
         threads=train_cfg.threads_per_rank,
-        controlled=(0,),
+        controlled=controlled_seats,
         turn_action_caps=train_cfg.turn_action_caps,
     )
 
@@ -666,7 +743,7 @@ def run_training(
         write_run_status(
             run_dir,
             "running",
-            reason=f"训练启动 ({world_size} GPU, {train_cfg.precision})",
+            reason=f"训练启动 ({world_size} GPU, {train_cfg.precision}, mode={train_cfg.mode})",
             health="HEALTHY",
             alerts=[],
         )
@@ -724,6 +801,7 @@ def run_training(
                 rank=rank,
                 world_size=world_size,
                 stop_flag_fn=lambda: stop_requested["flag"],
+                iteration=it,
             )
             t_upd = time.perf_counter() - t_upd0
 
@@ -740,26 +818,32 @@ def run_training(
             iter_decisions = aligned_n * world_size
             total_decisions += iter_decisions
 
-            # Aggregate rollout stats & 245-action group counts across ranks
+            # Aggregate rollout stats & 245-action group counts across ranks using exact denominators:
+            # placement/top1/top4 are weighted strictly by valid (non-truncated) episodes;
+            # decisions_per_game uses untrimmed collected decisions over all completed episodes.
+            n_completed = float(batch.stats["completed_games"])
+            n_truncated = float(batch.stats.get("truncated_games", batch.stats["truncated_game_rate"] * n_completed))
+            n_valid = float(batch.stats.get("valid_placement_games", max(0.0, n_completed - n_truncated)))
+            pl_sum = float(batch.stats.get("placement_sum", batch.stats["avg_placement"] * n_valid))
+            t1_sum = float(batch.stats.get("top1_count", batch.stats["top1_rate"] * n_valid))
+            t4_sum = float(batch.stats.get("top4_count", batch.stats["top4_rate"] * n_valid))
+            raw_dec = float(batch.stats.get("collected_decisions", float(len(batch.actions))))
+
             roll_vec = torch.tensor(
-                [
-                    batch.stats["completed_games"],
-                    batch.stats["avg_placement"] * batch.stats["completed_games"],
-                    batch.stats["top1_rate"] * batch.stats["completed_games"],
-                    batch.stats["top4_rate"] * batch.stats["completed_games"],
-                    batch.stats["truncated_game_rate"] * batch.stats["completed_games"],
-                ],
+                [n_completed, n_valid, pl_sum, t1_sum, t4_sum, n_truncated, raw_dec],
                 dtype=torch.float64,
                 device=device,
             )
-            act_counts_t = torch.from_numpy(count_action_groups(batch.actions[:aligned_n])).to(
+            act_counts_t = torch.from_numpy(count_action_groups(batch.actions)).to(
                 device=device, dtype=torch.int64
             )
             if _is_distributed(world_size):
                 dist.all_reduce(roll_vec, op=dist.ReduceOp.SUM)
                 dist.all_reduce(act_counts_t, op=dist.ReduceOp.SUM)
             g_games = max(1.0, roll_vec[0].item())
-            dec_per_game = iter_decisions / g_games
+            g_valid = roll_vec[1].item()
+            g_raw_dec = roll_vec[6].item()
+            dec_per_game = g_raw_dec / g_games
             action_fracs = action_counts_to_fracs(act_counts_t.cpu().numpy())
 
             # Watchdog evaluation on rank 0, then broadcast halt flag to all ranks in lockstep
@@ -775,16 +859,18 @@ def run_training(
                     "rollout_s": round(t_roll, 2),
                     "update_s": round(t_upd, 2),
                     "total_decisions": total_decisions,
+                    "raw_iter_decisions": g_raw_dec,
                     "decisions_per_sec": iter_decisions / dt,
                     "decisions_per_game": dec_per_game,
                     "world_size": world_size,
                     "precision": train_cfg.precision,
                     "allow_tf32": train_cfg.allow_tf32,
                     "completed_games": g_games,
-                    "avg_placement": roll_vec[1].item() / g_games,
-                    "top1_rate": roll_vec[2].item() / g_games,
-                    "top4_rate": roll_vec[3].item() / g_games,
-                    "truncated_game_rate": roll_vec[4].item() / g_games,
+                    "valid_placement_games": g_valid,
+                    "avg_placement": (roll_vec[2].item() / g_valid) if g_valid > 0.0 else 4.5,
+                    "top1_rate": (roll_vec[3].item() / g_valid) if g_valid > 0.0 else 0.0,
+                    "top4_rate": (roll_vec[4].item() / g_valid) if g_valid > 0.0 else 0.0,
+                    "truncated_game_rate": roll_vec[5].item() / g_games,
                     "action_fracs": action_fracs,
                     **upd,
                 }
@@ -816,13 +902,18 @@ def run_training(
                         else ""
                     )
                     ev_pl_txt = (
-                        f" eval_place={eval_metrics['eval_avg_placement']:.2f}"
+                        f" eval_joint={eval_metrics['eval_avg_placement']:.2f}"
                         if "eval_avg_placement" in eval_metrics
+                        else ""
+                    )
+                    ev_hr_txt = (
+                        f" eval_hier={eval_metrics['eval_hier_avg_placement']:.2f}"
+                        if "eval_hier_avg_placement" in eval_metrics
                         else ""
                     )
                     print(
                         f"[eval iter={it:4d} | {eval_metrics.get('eval_s', 0.0):.1f}s]"
-                        f"{ev_pl_txt}{tb_txt}",
+                        f"{ev_pl_txt}{ev_hr_txt}{tb_txt}",
                         flush=True,
                     )
                 if _is_distributed(world_size):

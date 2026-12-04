@@ -1,0 +1,12 @@
+# Legacy flat-head ~3-4M preset for reproducing pre-PR#6 checkpoints
+d_model: 192
+n_layers: 4
+n_heads: 4
+d_ff: 768
+dropout: 0.0
+text_emb_dim: 384
+use_text_emb: false
+factored: false
+move_cap: 0
+no_refreeze: false
+cancel_cap: 0

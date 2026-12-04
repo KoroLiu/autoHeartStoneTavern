@@ -23,6 +23,13 @@ class ModelConfig:
     dropout: float = 0.0
     text_emb_dim: int = 384
     use_text_emb: bool = True
+    # Factored action head: P(action_type) * P(target | action_type) over the 14 action groups.
+    # Prevents 42 legal Move slots on a full board from swamping single-slot actions (EndTurn/Upgrade/Buy).
+    factored: bool = True
+    # Reversible no-op mask filter rules applied identically in training rollouts and evaluation.
+    move_cap: int = 6
+    no_refreeze: bool = True
+    cancel_cap: int = 2
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "ModelConfig":
@@ -92,11 +99,30 @@ class _CardEncoder(nn.Module):
 
 
 class EntityTransformerPolicy(nn.Module):
-    """Entity Transformer with 245-action Pointer Head, Value Head, and 8-class Placement Head."""
+    """Entity Transformer with 245-action Pointer Head (optional factored type head), Value & Placement Heads."""
 
     N_ACTIONS = 245
     N_POS = 8
     MASK_FILL = -1e9
+    # 14 contiguous action-type groups covering [0, 245), exact match to crates/taverngym/src/actions.rs:
+    # EndTurn, Refresh, Freeze, Upgrade, HeroPower(0..1), DarkGift, Cancel,
+    # Buy(0..7), Sell(0..6), Activate(0..6), Choose(0..15), Play(0..79), Magnetize(0..69), Move(0..48)
+    ACTION_GROUPS: tuple[tuple[int, int], ...] = (
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 6),
+        (6, 7),
+        (7, 8),
+        (8, 16),
+        (16, 23),
+        (23, 30),
+        (30, 46),
+        (46, 126),
+        (126, 196),
+        (196, 245),
+    )
 
     def __init__(
         self,
@@ -169,6 +195,25 @@ class EntityTransformerPolicy(nn.Module):
         # 196..244: Move(board from 0..6, to 0..6) -> 49 logits (asymmetric Q/K)
         self.move_from_q = nn.Linear(d, d, bias=False)
         self.move_to_k = nn.Linear(d, d, bias=False)
+
+        # Factored action-type head over the 14 action groups (conditions on [global, mean_tokens])
+        if cfg.factored:
+            self.action_type_head = nn.Linear(2 * d, len(self.ACTION_GROUPS))
+            nn.init.normal_(self.action_type_head.weight, std=0.01)
+            nn.init.zeros_(self.action_type_head.bias)
+            for head in (
+                self.global_action_head,
+                self.buy_head,
+                self.sell_head,
+                self.activate_head,
+                self.choose_head,
+                self.play_global_bias,
+            ):
+                nn.init.normal_(head.weight, std=0.01)
+                if head.bias is not None:
+                    nn.init.zeros_(head.bias)
+        else:
+            self.action_type_head = None
 
         # Value & 8-class Placement auxiliary heads
         self.value_head = nn.Sequential(
@@ -265,21 +310,119 @@ class EntityTransformerPolicy(nn.Module):
             [l_global, l_buy, l_sell, l_activate, l_choose, l_play, l_mag, l_move], dim=-1
         ).float()
 
-        masked_logits = raw_logits.masked_fill(~action_mask.bool(), self.MASK_FILL)
+        mask_bool = action_mask.bool()
+        if self.action_type_head is not None:
+            pooled = torch.cat([g_tok, x.mean(dim=1)], dim=-1)
+            type_logits = self.action_type_head(pooled).float()
+            masked_logits = self._factor_logits(raw_logits, type_logits, mask_bool)
+        else:
+            masked_logits = raw_logits.masked_fill(~mask_bool, self.MASK_FILL)
         value = self.value_head(g_tok).squeeze(-1).float()
         placement_logits = self.placement_head(g_tok).float()
         return masked_logits, value, placement_logits
+
+    @classmethod
+    def _factor_logits(
+        cls,
+        raw_logits: torch.Tensor,
+        type_logits: torch.Tensor,
+        mask_bool: torch.Tensor,
+    ) -> torch.Tensor:
+        """Reparameterize 245 logits as log P(type) + log P(target | type) over legal actions.
+
+        For groups with 0 legal actions in a row, feeds 0.0 into `log_softmax` before masking
+        the result back to `MASK_FILL`, guaranteeing finite forward/backward gradients with zero
+        `-inf - (-inf)` NaNs while keeping every head connected in the DDP autograd graph.
+        """
+        parts: list[torch.Tensor] = []
+        for k, (start, end) in enumerate(cls.ACTION_GROUPS):
+            x = raw_logits[:, start:end]
+            g_mask = mask_bool[:, start:end]
+            has_legal = g_mask.any(dim=-1, keepdim=True)
+            fill = torch.full_like(x, cls.MASK_FILL)
+            safe_x = torch.where(g_mask, x, fill)
+            safe_x = torch.where(has_legal, safe_x, torch.zeros_like(x))
+            log_p_target = F.log_softmax(safe_x, dim=-1)
+            g_logits = log_p_target + type_logits[:, k : k + 1]
+            parts.append(torch.where(g_mask, g_logits, fill))
+        return torch.cat(parts, dim=-1)
+
+    @classmethod
+    def decompose_entropy(
+        cls,
+        logits: torch.Tensor,
+        mask_bool: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decompose joint policy entropy into H(type) + sum_g P(type=g) * H(target | type=g).
+
+        Both outputs are `[B]` fp32 tensors whose sum equals `Categorical(logits).entropy()`.
+        """
+        mask_b = mask_bool.bool()
+        safe_logits = logits.float().masked_fill(~mask_b, cls.MASK_FILL)
+        log_p_all = F.log_softmax(safe_logits, dim=-1)
+        p_all = log_p_all.exp().masked_fill(~mask_b, 0.0)
+
+        type_probs_list: list[torch.Tensor] = []
+        cond_ent = torch.zeros(logits.shape[0], dtype=torch.float32, device=logits.device)
+        for start, end in cls.ACTION_GROUPS:
+            g_mask = mask_b[:, start:end]
+            p_g = p_all[:, start:end]
+            p_type = p_g.sum(dim=-1)  # [B]
+            type_probs_list.append(p_type)
+
+            # Conditional entropy H(target | type=g) = -sum_{a in g} (p_a / p_type) log(p_a / p_type)
+            p_cond = p_g / p_type.unsqueeze(-1).clamp_min(1e-12)
+            log_p_cond = torch.where(g_mask & (p_cond > 0.0), p_cond.clamp_min(1e-12).log(), torch.zeros_like(p_cond))
+            h_g = -(p_cond * log_p_cond).sum(dim=-1)
+            cond_ent = cond_ent + p_type * h_g
+
+        type_probs = torch.stack(type_probs_list, dim=-1)  # [B, 14]
+        log_type_probs = torch.where(type_probs > 0.0, type_probs.clamp_min(1e-12).log(), torch.zeros_like(type_probs))
+        type_ent = -(type_probs * log_type_probs).sum(dim=-1)
+        return type_ent, cond_ent
+
+    @classmethod
+    def hierarchical_argmax(cls, logits: torch.Tensor, mask_bool: torch.Tensor) -> torch.Tensor:
+        """Select action type with highest total probability, then argmax legal target within that type."""
+        mask_b = mask_bool.bool()
+        if not bool(mask_b.any(dim=-1).all()):
+            raise ValueError("hierarchical_argmax received an all-False action_mask row")
+        neg_inf_logits = logits.float().masked_fill(~mask_b, float("-inf"))
+        probs = torch.softmax(neg_inf_logits, dim=-1).masked_fill(~mask_b, 0.0)
+        bsz = neg_inf_logits.shape[0]
+
+        group_probs = torch.stack(
+            [probs[:, start:end].sum(dim=-1) for start, end in cls.ACTION_GROUPS],
+            dim=-1,
+        )  # [B, 14]
+        best_group = group_probs.argmax(dim=-1)  # [B]
+
+        # Build [B, 14] per-group argmax indices (global action id) using -inf for illegal entries
+        group_best_actions = torch.stack(
+            [neg_inf_logits[:, start:end].argmax(dim=-1) + start for start, end in cls.ACTION_GROUPS],
+            dim=-1,
+        )  # [B, 14]
+        return group_best_actions[torch.arange(bsz, device=logits.device), best_group]
 
     def act(
         self,
         batch: Mapping[str, torch.Tensor],
         action_mask: torch.Tensor,
         deterministic: bool = False,
+        greedy_mode: str = "joint",
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         logits, value, _ = self.forward(batch, action_mask)
         # Always construct distribution in fp32
         dist = torch.distributions.Categorical(logits=logits.float())
-        action = logits.argmax(dim=-1) if deterministic else dist.sample()
+        if deterministic:
+            if greedy_mode == "hierarchical":
+                action = self.hierarchical_argmax(logits, action_mask)
+            elif greedy_mode == "joint":
+                action = logits.argmax(dim=-1)
+            else:
+                raise ValueError(f"Unsupported greedy_mode: {greedy_mode!r} (expected 'joint' or 'hierarchical')")
+        else:
+            action = dist.sample()
         log_prob = dist.log_prob(action).float()
         return action, log_prob, value
 
