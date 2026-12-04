@@ -231,6 +231,7 @@ def ppo_update_step(
     rank: int = 0,
     world_size: int = 1,
     stop_flag_fn: Callable[[], bool] | None = None,
+    iteration: int = 0,
 ) -> dict[str, float]:
     """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL/NaN checks."""
     amp_dt = _amp_dtype(cfg.precision, device)
@@ -261,32 +262,41 @@ def ppo_update_step(
 
     # Uniformly subsample before cross-rank/chunk trimming so late-finishing (1st/2nd place)
     # trajectories are NEVER systematically dropped by episode-completion-order prefix slicing.
-    trim_gen = torch.Generator(device="cpu")
-    trim_gen.manual_seed(cfg.seed + rank * 19937 + local_len)
+    # Include `iteration` in seed so identical `local_len` across iterations never reuses the same rows.
     if aligned_len < local_len:
+        trim_gen = torch.Generator(device="cpu")
+        trim_gen.manual_seed(cfg.seed + rank * 19937 + int(iteration) * 1_000_003 + local_len)
         keep_idx = torch.randperm(local_len, generator=trim_gen).numpy()[:aligned_len]
+        features = batch.features[keep_idx]
+        cards = batch.cards[keep_idx]
+        masks = batch.action_mask[keep_idx]
+        actions_t = torch.from_numpy(batch.actions[keep_idx]).to(device)
+        old_lp_t = torch.from_numpy(batch.old_log_probs[keep_idx]).to(device)
+        values_t = torch.from_numpy(batch.values[keep_idx]).to(device)
+        returns_t = torch.from_numpy(batch.returns[keep_idx]).to(device)
+        raw_adv_t = torch.from_numpy(batch.advantages[keep_idx]).to(device)
+        placements_t = torch.from_numpy(batch.placements[keep_idx]).to(device)
+        has_pl_t = torch.from_numpy(batch.has_placement[keep_idx]).to(device)
     else:
-        keep_idx = np.arange(aligned_len, dtype=np.int64)
-
-    features = batch.features[keep_idx]
-    cards = batch.cards[keep_idx]
-    masks = batch.action_mask[keep_idx]
-    actions_t = torch.from_numpy(batch.actions[keep_idx]).to(device)
-    old_lp_t = torch.from_numpy(batch.old_log_probs[keep_idx]).to(device)
-    values_t = torch.from_numpy(batch.values[keep_idx]).to(device)
-    returns_t = torch.from_numpy(batch.returns[keep_idx]).to(device)
-    raw_adv_t = torch.from_numpy(batch.advantages[keep_idx]).to(device)
-    placements_t = torch.from_numpy(batch.placements[keep_idx]).to(device)
-    has_pl_t = torch.from_numpy(batch.has_placement[keep_idx]).to(device)
+        features = batch.features
+        cards = batch.cards
+        masks = batch.action_mask
+        actions_t = torch.from_numpy(batch.actions).to(device)
+        old_lp_t = torch.from_numpy(batch.old_log_probs).to(device)
+        values_t = torch.from_numpy(batch.values).to(device)
+        returns_t = torch.from_numpy(batch.returns).to(device)
+        raw_adv_t = torch.from_numpy(batch.advantages).to(device)
+        placements_t = torch.from_numpy(batch.placements).to(device)
+        has_pl_t = torch.from_numpy(batch.has_placement).to(device)
 
     # 2. Global cross-rank advantage normalization & explained variance
     adv_t, g_adv_mean, g_adv_std = _global_normalize_advantages(raw_adv_t, device, world_size)
     explained_var = _compute_explained_variance(returns_t, values_t, device, world_size)
 
     model.train()
-    # Deterministic per-rank permutation seed
+    # Deterministic per-rank, per-iteration permutation seed
     perm_gen = torch.Generator(device="cpu")
-    perm_gen.manual_seed(cfg.seed + rank * 9973 + aligned_len)
+    perm_gen.manual_seed(cfg.seed + rank * 9973 + int(iteration) * 1_000_033 + aligned_len)
 
     tot_pi_loss = 0.0
     tot_v_loss = 0.0
@@ -791,6 +801,7 @@ def run_training(
                 rank=rank,
                 world_size=world_size,
                 stop_flag_fn=lambda: stop_requested["flag"],
+                iteration=it,
             )
             t_upd = time.perf_counter() - t_upd0
 

@@ -232,22 +232,32 @@ def test_p0_1_uniform_trimming_preserves_late_finishing_winners():
         stats={"completed_games": 2.0},
     )
 
-    seen_winner_flags: list[np.ndarray] = []
+    seen_ids_it1: list[np.ndarray] = []
+    seen_ids_it2: list[np.ndarray] = []
     orig_forward = model.forward
+    # Encode row id in global float[1] to verify different iterations draw different subsets
+    feats[:, 1] = np.arange(n_total, dtype=np.float32)
+
+    active_bucket = seen_ids_it1
 
     def _spy_forward(b, m):
-        seen_winner_flags.append((b["global_floats"][:, 0].detach().cpu().numpy() > 0.5))
+        active_bucket.append(b["global_floats"][:, 1].detach().cpu().numpy().astype(np.int64))
         return orig_forward(b, m)
 
     model.forward = _spy_forward  # type: ignore[method-assign]
     # minibatch_size=192 forces aligned_len=192 < n_total=256 (25% trimmed)
     cfg = TrainConfig(minibatch_size=192, micro_batch_size=64, epochs=1, entropy_mode="type_only")
-    upd = ppo_update_step(model, opt, batch, adapter, cfg, device=torch.device("cpu"))
+    upd = ppo_update_step(model, opt, batch, adapter, cfg, device=torch.device("cpu"), iteration=1)
     assert upd["aligned_samples_per_rank"] == 192.0
     assert "type_entropy" in upd and "target_entropy" in upd
-    kept_winners = float(np.concatenate(seen_winner_flags).mean())
-    # Prefix slicing would keep only 64/192 = 33.3% (or 0% when aligned_len=128); uniform subsampling stays near 50%
+    kept_ids_1 = np.concatenate(seen_ids_it1)
+    kept_winners = float((kept_ids_1 >= 128).mean())
     assert 0.38 <= kept_winners <= 0.62, f"Expected ~50% winners after uniform trim, got {kept_winners:.3f}"
+
+    active_bucket = seen_ids_it2
+    ppo_update_step(model, opt, batch, adapter, cfg, device=torch.device("cpu"), iteration=2)
+    kept_ids_2 = np.concatenate(seen_ids_it2)
+    assert set(kept_ids_1.tolist()) != set(kept_ids_2.tolist()), "Different iterations must not drop identical rows"
 
 
 def test_p0_2_evaluate_vs_bots_fuses_exit_on_zero_mask_and_rejected(monkeypatch):
@@ -262,6 +272,7 @@ def test_p0_2_evaluate_vs_bots_fuses_exit_on_zero_mask_and_rejected(monkeypatch)
         def __init__(self, mode: str) -> None:
             self.n_slots = 2
             self.mode = mode
+            self.step_calls = 0
 
         def observe(self):
             mask = np.zeros((2, 245), dtype=bool)
@@ -278,6 +289,7 @@ def test_p0_2_evaluate_vs_bots_fuses_exit_on_zero_mask_and_rejected(monkeypatch)
             }
 
         def step(self, _acts):
+            self.step_calls += 1
             if self.mode == "zero_mask":
                 return (
                     np.zeros(2, dtype=np.float32),
@@ -290,8 +302,15 @@ def test_p0_2_evaluate_vs_bots_fuses_exit_on_zero_mask_and_rejected(monkeypatch)
                 {"placement": np.array([0, 0], dtype=np.int64), "rejected": np.array([True, True])},
             )
 
-    for mode in ("zero_mask", "rejected"):
-        monkeypatch.setattr(eval_bench.EnvRunner, "make_wave_env", lambda self, _m=mode: _FakeBadEnv(_m))
+    for mode, expected_steps in (("zero_mask", 1), ("rejected", 3)):
+        holder: dict[str, _FakeBadEnv] = {}
+
+        def _make_env(self, _m=mode):
+            e = _FakeBadEnv(_m)
+            holder["env"] = e
+            return e
+
+        monkeypatch.setattr(eval_bench.EnvRunner, "make_wave_env", _make_env)
         res = eval_bench.evaluate_vs_bots(
             model,
             adapter,
@@ -303,6 +322,9 @@ def test_p0_2_evaluate_vs_bots_fuses_exit_on_zero_mask_and_rejected(monkeypatch)
         )
         assert res["fuse_triggered"] >= 1.0
         assert res["truncated_game_rate"] > 0.0
+        assert holder["env"].step_calls == expected_steps, (
+            f"Expected {mode} fuse to trip at step {expected_steps}, got {holder['env'].step_calls}"
+        )
 
 
 def test_p1_hierarchical_greedy_entropy_decomposition_and_flat_ckpt_compat(tmp_path):
@@ -330,11 +352,11 @@ def test_p1_hierarchical_greedy_entropy_decomposition_and_flat_ckpt_compat(tmp_p
     assert torch.allclose(type_ent + cond_ent, joint_ent, atol=1e-5)
     assert float(cond_ent.item()) > 0.5  # Buy has 5 equal targets -> 0.60 * ln(5) ~= 0.966
 
-    # Verify legacy flat checkpoint compatibility through _resolve_model_cfg_for_ckpt
+    # Verify legacy flat checkpoint compatibility AND exact n_heads restoration through _resolve_model_cfg_for_ckpt
     adapter = ObsAdapter(taverngym.layout())
     sm, te = load_or_build_card_tables(None, use_text_emb=False)
-    flat_cfg = _tiny_cfg(factored=False)
-    flat_model = EntityTransformerPolicy(flat_cfg, adapter.dims, sm, te)
+    flat_cfg = _tiny_cfg(factored=False)  # d_model=64, n_heads=4
+    flat_model = EntityTransformerPolicy(flat_cfg, adapter.dims, sm, te).eval()
     legacy_ckpt = {
         "model": flat_model.state_dict(),
         "model_cfg": {
@@ -347,8 +369,19 @@ def test_p1_hierarchical_greedy_entropy_decomposition_and_flat_ckpt_compat(tmp_p
             "use_text_emb": False,
         },
     }
-    resolved = eval_bench._resolve_model_cfg_for_ckpt(_tiny_cfg(factored=True), legacy_ckpt)
-    assert resolved.factored is False
+    # Even when YAML has mismatched n_heads=8 and flat/factored differences, saved n_heads=4 must win
+    mismatched_yaml_cfg = ModelConfig(
+        d_model=64, n_layers=1, n_heads=8, d_ff=128, use_text_emb=False, factored=False, move_cap=0, no_refreeze=False, cancel_cap=0
+    )
+    resolved = eval_bench._resolve_model_cfg_for_ckpt(mismatched_yaml_cfg, legacy_ckpt)
+    assert resolved.factored is False and resolved.n_heads == 4
     assert resolved.move_cap == 0 and resolved.no_refreeze is False and resolved.cancel_cap == 0
-    reloaded = EntityTransformerPolicy(resolved, adapter.dims, sm, te)
+    reloaded = EntityTransformerPolicy(resolved, adapter.dims, sm, te).eval()
     reloaded.load_state_dict(legacy_ckpt["model"])
+
+    env = taverngym.BatchEnv(n_games=2, seed=5, controlled=(0,), threads=1)
+    obs = env.observe()
+    b_t = adapter.encode_batch(obs["features"], obs["cards"])
+    m_t = torch.from_numpy(obs["action_mask"])
+    with torch.no_grad():
+        assert torch.allclose(flat_model(b_t, m_t)[0], reloaded(b_t, m_t)[0], atol=1e-5)

@@ -435,27 +435,26 @@ def evaluate_vs_bots(
 
 
 def _resolve_model_cfg_for_ckpt(model_cfg: ModelConfig, state: dict[str, Any]) -> ModelConfig:
-    """Ensure legacy flat checkpoints load cleanly even when YAML defaults have `factored: true`."""
+    """Restore explicit checkpoint architecture & filter fields so YAML mismatches never silently alter inference."""
     model_state = state["model"] if "model" in state else state
     ckpt_cfg = state.get("model_cfg") if isinstance(state, dict) else None
     has_type_head = isinstance(model_state, dict) and "action_type_head.weight" in model_state
     if isinstance(ckpt_cfg, dict):
         ckpt_factored = bool(ckpt_cfg.get("factored", has_type_head))
-        if ckpt_factored != model_cfg.factored or (not ckpt_factored and (model_cfg.move_cap or model_cfg.no_refreeze or model_cfg.cancel_cap)):
-            return ModelConfig(
-                d_model=int(ckpt_cfg.get("d_model", model_cfg.d_model)),
-                n_layers=int(ckpt_cfg.get("n_layers", model_cfg.n_layers)),
-                n_heads=int(ckpt_cfg.get("n_heads", model_cfg.n_heads)),
-                d_ff=int(ckpt_cfg.get("d_ff", model_cfg.d_ff)),
-                dropout=float(ckpt_cfg.get("dropout", model_cfg.dropout)),
-                text_emb_dim=int(ckpt_cfg.get("text_emb_dim", model_cfg.text_emb_dim)),
-                use_text_emb=bool(ckpt_cfg.get("use_text_emb", model_cfg.use_text_emb)),
-                factored=ckpt_factored,
-                move_cap=int(ckpt_cfg.get("move_cap", 6 if ckpt_factored else 0)),
-                no_refreeze=bool(ckpt_cfg.get("no_refreeze", ckpt_factored)),
-                cancel_cap=int(ckpt_cfg.get("cancel_cap", 2 if ckpt_factored else 0)),
-            )
-    elif model_cfg.factored and not has_type_head:
+        return ModelConfig(
+            d_model=int(ckpt_cfg.get("d_model", model_cfg.d_model)),
+            n_layers=int(ckpt_cfg.get("n_layers", model_cfg.n_layers)),
+            n_heads=int(ckpt_cfg.get("n_heads", model_cfg.n_heads)),
+            d_ff=int(ckpt_cfg.get("d_ff", model_cfg.d_ff)),
+            dropout=float(ckpt_cfg.get("dropout", model_cfg.dropout)),
+            text_emb_dim=int(ckpt_cfg.get("text_emb_dim", model_cfg.text_emb_dim)),
+            use_text_emb=bool(ckpt_cfg.get("use_text_emb", model_cfg.use_text_emb)),
+            factored=ckpt_factored,
+            move_cap=int(ckpt_cfg.get("move_cap", 6 if ckpt_factored else 0)),
+            no_refreeze=bool(ckpt_cfg.get("no_refreeze", ckpt_factored)),
+            cancel_cap=int(ckpt_cfg.get("cancel_cap", 2 if ckpt_factored else 0)),
+        )
+    if model_cfg.factored and not has_type_head:
         return ModelConfig(
             d_model=model_cfg.d_model,
             n_layers=model_cfg.n_layers,

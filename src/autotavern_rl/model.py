@@ -385,9 +385,11 @@ class EntityTransformerPolicy(nn.Module):
     def hierarchical_argmax(cls, logits: torch.Tensor, mask_bool: torch.Tensor) -> torch.Tensor:
         """Select action type with highest total probability, then argmax legal target within that type."""
         mask_b = mask_bool.bool()
-        safe_logits = logits.float().masked_fill(~mask_b, cls.MASK_FILL)
-        probs = torch.softmax(safe_logits, dim=-1).masked_fill(~mask_b, 0.0)
-        bsz = safe_logits.shape[0]
+        if not bool(mask_b.any(dim=-1).all()):
+            raise ValueError("hierarchical_argmax received an all-False action_mask row")
+        neg_inf_logits = logits.float().masked_fill(~mask_b, float("-inf"))
+        probs = torch.softmax(neg_inf_logits, dim=-1).masked_fill(~mask_b, 0.0)
+        bsz = neg_inf_logits.shape[0]
 
         group_probs = torch.stack(
             [probs[:, start:end].sum(dim=-1) for start, end in cls.ACTION_GROUPS],
@@ -395,9 +397,9 @@ class EntityTransformerPolicy(nn.Module):
         )  # [B, 14]
         best_group = group_probs.argmax(dim=-1)  # [B]
 
-        # Build [B, 14] per-group argmax indices (global action id)
+        # Build [B, 14] per-group argmax indices (global action id) using -inf for illegal entries
         group_best_actions = torch.stack(
-            [safe_logits[:, start:end].argmax(dim=-1) + start for start, end in cls.ACTION_GROUPS],
+            [neg_inf_logits[:, start:end].argmax(dim=-1) + start for start, end in cls.ACTION_GROUPS],
             dim=-1,
         )  # [B, 14]
         return group_best_actions[torch.arange(bsz, device=logits.device), best_group]
