@@ -77,14 +77,24 @@ def query_gpus() -> list[GpuStatus]:
     return parse_nvidia_smi_outputs(gpu_csv, apps_csv)
 
 
-def select_idle_gpus(gpus: list[GpuStatus], count: int, max_vram_mib: int = 1024) -> list[int]:
-    """Select `count` strictly idle GPUs (low VRAM AND zero running compute PIDs)."""
-    idle = [g.index for g in gpus if g.used_mib < max_vram_mib and len(g.pids) == 0]
+def select_idle_gpus(
+    gpus: list[GpuStatus],
+    count: int,
+    max_vram_mib: int = 1024,
+    prefer_high_index: bool = True,
+) -> list[int]:
+    """Select `count` strictly idle GPUs (low VRAM AND zero running compute PIDs).
+
+    Defaults to `prefer_high_index=True` (e.g., picking GPUs [6, 7] on an 8-GPU node) to avoid
+    colliding with scripts that default to GPU 0 when CUDA_VISIBLE_DEVICES is unset.
+    """
+    idle = sorted(g.index for g in gpus if g.used_mib < max_vram_mib and len(g.pids) == 0)
     if len(idle) < count:
         raise RuntimeError(
             f"Requested {count} idle GPUs (<{max_vram_mib} MiB, 0 PIDs), but only {len(idle)} available: {idle}"
         )
-    return idle[:count]
+    chosen = idle[-count:] if prefer_high_index else idle[:count]
+    return sorted(chosen)
 
 
 def wait_for_idle_gpus(
@@ -95,6 +105,7 @@ def wait_for_idle_gpus(
     query_fn: Callable[[], list[GpuStatus]] = query_gpus,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_wait_tick: Callable[[int, int], None] | None = None,
+    prefer_high_index: bool = True,
 ) -> list[int]:
     """Politely poll until `count` GPUs stay strictly idle for `confirm_polls` consecutive checks."""
     needed = max(1, int(confirm_polls))
@@ -102,9 +113,9 @@ def wait_for_idle_gpus(
     last_selected: list[int] = []
     while True:
         gpus = query_fn()
-        idle = [g.index for g in gpus if g.used_mib < max_vram_mib and len(g.pids) == 0]
+        idle = sorted(g.index for g in gpus if g.used_mib < max_vram_mib and len(g.pids) == 0)
         if len(idle) >= count:
-            candidate = idle[:count]
+            candidate = sorted(idle[-count:] if prefer_high_index else idle[:count])
             if streak == 0 or set(candidate).issubset(set(idle)):
                 streak += 1
                 last_selected = candidate
@@ -226,12 +237,19 @@ def launch_guarded_stage(
     wait_idle: bool = False,
     wait_poll_s: float = 60.0,
     wait_confirm_polls: int = 2,
+    yield_on_collision: bool | None = None,
 ) -> int:
     guard_cfg = yaml.safe_load(guard_cfg_path.read_text(encoding="utf-8"))
     threads_per_gpu = int(guard_cfg.get("threads_per_gpu", 16))
     max_total_cpu = int(guard_cfg.get("max_total_cpu_threads", 112))
     max_vram = int(guard_cfg.get("max_free_vram_mib", 1024))
     poll_s = int(guard_cfg.get("poll_interval_s", 30))
+    prefer_high_gpu = bool(guard_cfg.get("prefer_high_gpu_index", True))
+    should_yield = (
+        bool(yield_on_collision)
+        if yield_on_collision is not None
+        else bool(guard_cfg.get("yield_on_collision", False))
+    )
 
     validate_cpu_budget(n_gpus, threads_per_gpu, max_total_cpu)
 
@@ -281,9 +299,15 @@ def launch_guarded_stage(
                     "waiting_gpu",
                     f"排队等待 {n_gpus} 张空闲 GPU（当前空闲 {free_n} 张，确认 {streak}/{max(1, int(wait_confirm_polls))}）",
                 ),
+                prefer_high_index=prefer_high_gpu,
             )
         else:
-            selected = select_idle_gpus(query_gpus(), count=n_gpus, max_vram_mib=max_vram)
+            selected = select_idle_gpus(
+                query_gpus(),
+                count=n_gpus,
+                max_vram_mib=max_vram,
+                prefer_high_index=prefer_high_gpu,
+            )
 
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected)
@@ -334,6 +358,7 @@ def launch_guarded_stage(
         resumed_after_collision = False
         proc = subprocess.Popen(cmd, env=env)
         signaled_reason: str | None = None
+        warned_collisions: set[tuple[int, int]] = set()
 
         while proc.poll() is None:
             time.sleep(poll_s)
@@ -360,17 +385,27 @@ def launch_guarded_stage(
                 owned = _descendant_pids(proc.pid)
                 collisions = detect_foreign_collision(curr_gpus, selected, owned)
                 if collisions and signaled_reason is None:
-                    print(
-                        f"[lab_guard] FOREIGN GPU COLLISION DETECTED: {collisions}. Sending graceful stop...",
-                        flush=True,
-                    )
-                    if _signal_process_tree(proc, _stop_signal()):
-                        signaled_reason = "collision"
-                    _safe_report_status(
-                        run_dir,
-                        "waiting_gpu",
-                        f"检测到外源占卡 {collisions}，正在优雅保存断点并礼让退场",
-                    )
+                    if should_yield:
+                        print(
+                            f"[lab_guard] FOREIGN GPU COLLISION DETECTED: {collisions}. Sending graceful stop...",
+                            flush=True,
+                        )
+                        if _signal_process_tree(proc, _stop_signal()):
+                            signaled_reason = "collision"
+                        _safe_report_status(
+                            run_dir,
+                            "waiting_gpu",
+                            f"检测到外源占卡 {collisions}，正在优雅保存断点并礼让退场",
+                        )
+                    else:
+                        new_cols = [c for c in collisions if c not in warned_collisions]
+                        if new_cols:
+                            warned_collisions.update(new_cols)
+                            print(
+                                f"[lab_guard] Notice: foreign process detected on GPUs {new_cols} "
+                                f"(yield_on_collision=False; keeping training running).",
+                                flush=True,
+                            )
             except Exception as exc:
                 print(f"[lab_guard] Warning: nvidia-smi poll failed: {exc}", flush=True)
 
@@ -447,6 +482,12 @@ def main() -> None:
     ap.add_argument("--wait-idle", action="store_true", help="Wait politely until enough GPUs are idle, and auto-resume after collision yields")
     ap.add_argument("--wait-poll-s", type=float, default=60.0)
     ap.add_argument("--wait-confirm-polls", type=int, default=2)
+    ap.add_argument(
+        "--yield-on-collision",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override lab_guard.yaml yield_on_collision (default: false, warn without exiting)",
+    )
     args = ap.parse_args()
 
     gpu_ids = [int(x) for x in args.gpu_ids.split(",") if x.strip()] if args.gpu_ids else None
@@ -462,6 +503,7 @@ def main() -> None:
         wait_idle=args.wait_idle,
         wait_poll_s=args.wait_poll_s,
         wait_confirm_polls=args.wait_confirm_polls,
+        yield_on_collision=args.yield_on_collision,
     )
     raise SystemExit(code)
 

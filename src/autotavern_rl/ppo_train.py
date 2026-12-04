@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
+import io
 import json
 import math
 import os
 import random
 import signal
+import sys
 import time
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
@@ -86,6 +89,9 @@ class TrainConfig:
     eval_bench_root: str | None = None
     watchdog_enabled: bool = True
     watchdog_cooldown_s: float = 1800.0
+    rollout_max_wave_steps: int = 4000
+    rollout_max_consecutive_rejected: int = 10
+    rollout_hang_dump_s: float = 120.0
     max_runs_gb: float = 15.0
     min_partition_free_gb: float = 20.0
     keep_full_checkpoints: int = 2
@@ -671,25 +677,41 @@ def run_training(
     try:
         for it in range(start_iter + 1, train_cfg.total_iterations + 1):
             t0 = time.perf_counter()
-            batch = collect_complete_episodes(
-                runner=runner,
-                model=model,
-                adapter=adapter,
-                target_decisions=per_rank_target,
-                device=device,
-                gamma=train_cfg.gamma,
-                gae_lambda=train_cfg.gae_lambda,
-                amp_dtype=amp_dt,
-            )
-            assert batch is not None
+            dump_s = float(train_cfg.rollout_hang_dump_s)
+            dump_armed = False
+            if dump_s > 0.0:
+                dump_stream = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+                try:
+                    faulthandler.dump_traceback_later(dump_s, repeat=True, file=dump_stream)
+                    dump_armed = True
+                except (AttributeError, OSError, io.UnsupportedOperation):
+                    dump_armed = False
+            try:
+                batch = collect_complete_episodes(
+                    runner=runner,
+                    model=model,
+                    adapter=adapter,
+                    target_decisions=per_rank_target,
+                    device=device,
+                    gamma=train_cfg.gamma,
+                    gae_lambda=train_cfg.gae_lambda,
+                    amp_dtype=amp_dt,
+                    should_stop=lambda: stop_requested["flag"],
+                    max_wave_steps=train_cfg.rollout_max_wave_steps,
+                    max_consecutive_rejected=train_cfg.rollout_max_consecutive_rejected,
+                )
+            finally:
+                if dump_armed:
+                    faulthandler.cancel_dump_traceback_later()
             t_roll = time.perf_counter() - t0
 
-            # Lockstep check before update
-            if _sync_stop_flag(lambda: stop_requested["flag"], device, world_size):
+            # Lockstep check before update (also handles mid-rollout stop returning batch=None)
+            if _sync_stop_flag(lambda: stop_requested["flag"] or (batch is None), device, world_size):
                 stopped_by_signal = True
                 _safe_save_rank0(it - 1)
                 _refresh_dashboard_rank0()
                 break
+            assert batch is not None
 
             t_upd0 = time.perf_counter()
             upd = ppo_update_step(
