@@ -1,10 +1,10 @@
-# Stage 1 (1v7 scripted bots warm-up) for 18M paper Entity Transformer (arXiv:2610.33845 Table 7)
+# Stage 1 (4v4 mixed warm-up) for 18M paper Entity Transformer (arXiv:2610.33845 Table 7)
 seed: 42
-mode: "bots"
-n_games_per_rank: 256
+mode: "mixed"
+n_games_per_rank: 64
 threads_per_rank: 16
 target_decisions_per_iter: 65536
-total_iterations: 1500
+total_iterations: 600
 turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
 dashboard_every_iters: 5
 
@@ -27,8 +27,8 @@ allow_tf32: false
 compile: false
 
 checkpoint_every_iters: 25
-eval_every_iters: 100
-eval_bot_games: 32
+eval_every_iters: 25
+eval_bot_games: 64
 eval_bench_max_per_scenario: 1
 watchdog_enabled: true
 watchdog_cooldown_s: 1800.0
