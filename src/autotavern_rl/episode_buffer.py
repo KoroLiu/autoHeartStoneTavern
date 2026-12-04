@@ -103,11 +103,17 @@ def collect_complete_episodes(
     gae_lambda: float = 0.995,
     amp_dtype: torch.dtype | None = None,
     should_stop: Callable[[], bool] | None = None,
+    max_wave_steps: int = 4000,
+    max_consecutive_rejected: int = 10,
 ) -> RolloutBatch | None:
     """Collect wave-complete, strictly on-policy episodes until `target_decisions` is reached.
 
     Every wave starts fresh games and finishes all `n_slots` episodes before starting another wave,
     eliminating both cross-iteration off-policy staleness and early-elimination survivorship bias.
+
+    Safety fuses prevent a single pathological simulator state (e.g., an all-zero legal mask,
+    repeatedly rejected actions, or an ultra-long stalled wave) from hanging multi-GPU DDP ranks:
+    affected slots are force-finalized as truncated episodes (`placement=0`) with a warning log.
     """
     raw_model = model.module if hasattr(model, "module") else model
     was_training = raw_model.training
@@ -131,15 +137,62 @@ def collect_complete_episodes(
     valid_placement_games = 0
     top1_count = 0
     top4_count = 0
+    wave_fuse_triggered = 0
+    total_rejected_actions = 0
+
+    def _finalize_slot(sb: dict[str, list], placement: int) -> None:
+        nonlocal collected_decisions, completed_games, truncated_games
+        nonlocal placement_sum, valid_placement_games, top1_count, top4_count
+        if len(sb["action"]) == 0:
+            completed_games += 1
+            if int(placement) == 0:
+                truncated_games += 1
+            return
+        r_arr = np.asarray(sb["reward"], dtype=np.float32)
+        v_arr = np.asarray(sb["value"], dtype=np.float32)
+        fin = finalize_episode(
+            rewards=r_arr,
+            values=v_arr,
+            placement=placement,
+            bootstrap_value=float(v_arr[-1]),
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+        )
+
+        all_features.append(np.stack(sb["features"], axis=0))
+        all_cards.append(np.stack(sb["cards"], axis=0))
+        all_masks.append(np.stack(sb["mask"], axis=0))
+        all_actions.append(np.asarray(sb["action"], dtype=np.int64))
+        all_log_probs.append(np.asarray(sb["log_prob"], dtype=np.float32))
+        all_values.append(v_arr)
+        all_returns.append(fin["returns"])
+        all_advs.append(fin["advantages"])
+        all_placements.append(fin["placements"])
+        all_has_placement.append(fin["has_placement"])
+
+        collected_decisions += len(sb["action"])
+        completed_games += 1
+        if fin["truncated"]:
+            truncated_games += 1
+        else:
+            valid_placement_games += 1
+            placement_sum += float(placement)
+            if placement == 1:
+                top1_count += 1
+            if placement <= 4:
+                top4_count += 1
 
     try:
         while collected_decisions < target_decisions:
             if should_stop is not None and should_stop():
                 return None
 
+            wave_idx = runner.state_dict().get("wave_counter", 0)
             env = runner.make_wave_env()
             n_slots = env.n_slots
             slot_done = np.zeros(n_slots, dtype=bool)
+            consec_rejected = np.zeros(n_slots, dtype=np.int64)
+            wave_steps = 0
             slot_buf: list[dict[str, list]] = [
                 {
                     "features": [],
@@ -158,6 +211,20 @@ def collect_complete_episodes(
                 if should_stop is not None and should_stop():
                     return None
 
+                wave_steps += 1
+                if max_wave_steps > 0 and wave_steps > max_wave_steps:
+                    stuck_slots = np.flatnonzero(~slot_done)
+                    print(
+                        f"[episode_buffer] WARNING: Wave {wave_idx} exceeded max_wave_steps={max_wave_steps}; "
+                        f"force-truncating {len(stuck_slots)} stuck slot(s): {stuck_slots.tolist()}",
+                        flush=True,
+                    )
+                    wave_fuse_triggered += len(stuck_slots)
+                    for s_i in stuck_slots:
+                        slot_done[s_i] = True
+                        _finalize_slot(slot_buf[int(s_i)], placement=0)
+                    break
+
                 ready = obs["ready"]
                 active_idx = np.flatnonzero(ready & ~slot_done)
                 actions_arr = np.zeros(n_slots, dtype=np.int64)
@@ -166,6 +233,25 @@ def collect_complete_episodes(
                 tail_idx = np.flatnonzero(ready & slot_done)
                 if len(tail_idx) > 0:
                     actions_arr[tail_idx] = obs["action_mask"][tail_idx].argmax(axis=1)
+
+                # Guard 1: detect impossible all-zero legal mask on any active slot before sampling
+                if len(active_idx) > 0:
+                    m_raw = obs["action_mask"][active_idx]
+                    has_legal = m_raw.any(axis=1)
+                    if not bool(has_legal.all()):
+                        bad_slots = active_idx[~has_legal]
+                        print(
+                            f"[episode_buffer] WARNING: Wave {wave_idx} step {wave_steps} hit all-zero action_mask "
+                            f"on slot(s) {bad_slots.tolist()}; force-truncating.",
+                            flush=True,
+                        )
+                        wave_fuse_triggered += len(bad_slots)
+                        for s_i in bad_slots:
+                            slot_done[s_i] = True
+                            _finalize_slot(slot_buf[int(s_i)], placement=0)
+                        active_idx = active_idx[has_legal]
+                        if slot_done.all():
+                            break
 
                 step_meta: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, int, float, float]] = {}
                 if len(active_idx) > 0:
@@ -195,6 +281,7 @@ def collect_complete_episodes(
 
                 rewards, dones, info = env.step(actions_arr)
                 placements = info["placement"]
+                rejected = info.get("rejected")
 
                 for slot_i, (fi, ci, mi, ai, lpi, vi) in step_meta.items():
                     sb = slot_buf[slot_i]
@@ -216,43 +303,30 @@ def collect_complete_episodes(
                     # If terminal reward arrived on a combat tick where this slot did not act, attach it to its last action
                     if int(slot_i) not in step_meta and float(rewards[slot_i]) != 0.0:
                         sb["reward"][-1] += float(rewards[slot_i])
+                    _finalize_slot(sb, int(placements[slot_i]))
 
-                    pl = int(placements[slot_i])
-                    r_arr = np.asarray(sb["reward"], dtype=np.float32)
-                    v_arr = np.asarray(sb["value"], dtype=np.float32)
-                    fin = finalize_episode(
-                        rewards=r_arr,
-                        values=v_arr,
-                        placement=pl,
-                        bootstrap_value=float(v_arr[-1]),
-                        gamma=gamma,
-                        gae_lambda=gae_lambda,
-                    )
+                # Guard 2: detect consecutive rejected actions on active, still-unfinished slots
+                if rejected is not None and max_consecutive_rejected > 0:
+                    for slot_i in step_meta:
+                        if slot_done[slot_i]:
+                            continue
+                        if bool(rejected[slot_i]):
+                            consec_rejected[slot_i] += 1
+                            total_rejected_actions += 1
+                            if consec_rejected[slot_i] >= max_consecutive_rejected:
+                                print(
+                                    f"[episode_buffer] WARNING: Wave {wave_idx} slot {slot_i} had "
+                                    f"{consec_rejected[slot_i]} consecutive rejected actions; force-truncating.",
+                                    flush=True,
+                                )
+                                wave_fuse_triggered += 1
+                                slot_done[slot_i] = True
+                                _finalize_slot(slot_buf[slot_i], placement=0)
+                        else:
+                            consec_rejected[slot_i] = 0
 
-                    all_features.append(np.stack(sb["features"], axis=0))
-                    all_cards.append(np.stack(sb["cards"], axis=0))
-                    all_masks.append(np.stack(sb["mask"], axis=0))
-                    all_actions.append(np.asarray(sb["action"], dtype=np.int64))
-                    all_log_probs.append(np.asarray(sb["log_prob"], dtype=np.float32))
-                    all_values.append(v_arr)
-                    all_returns.append(fin["returns"])
-                    all_advs.append(fin["advantages"])
-                    all_placements.append(fin["placements"])
-                    all_has_placement.append(fin["has_placement"])
-
-                    collected_decisions += len(sb["action"])
-                    completed_games += 1
-                    if fin["truncated"]:
-                        truncated_games += 1
-                    else:
-                        valid_placement_games += 1
-                        placement_sum += float(pl)
-                        if pl == 1:
-                            top1_count += 1
-                        if pl <= 4:
-                            top4_count += 1
-
-                obs = env.observe()
+                if not slot_done.all():
+                    obs = env.observe()
     finally:
         if was_training:
             raw_model.train()
@@ -264,6 +338,8 @@ def collect_complete_episodes(
         "top1_rate": float(top1_count) / max(1, valid_placement_games),
         "top4_rate": float(top4_count) / max(1, valid_placement_games),
         "collected_decisions": float(collected_decisions),
+        "wave_fuse_triggered": float(wave_fuse_triggered),
+        "rejected_actions": float(total_rejected_actions),
     }
 
     return RolloutBatch(
