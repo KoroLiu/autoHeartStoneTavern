@@ -116,6 +116,12 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "kl_anchor_end_iters",
         "kl_anchor_ref_name",  # file name only (never a path)
         "kl_anchor_ref_sha256",
+        "mix_learners",
+        "mix_snapshots",
+        "mix_bots",
+        "mix_library",
+        "mix_max_active",
+        "mix_register_every_iters",
     }
 )
 

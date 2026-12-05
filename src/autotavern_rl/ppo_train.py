@@ -47,6 +47,7 @@ from autotavern_rl.episode_buffer import (
 from autotavern_rl.eval_bench import evaluate_tavernbench, evaluate_vs_bots
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
+from autotavern_rl.opponent_pool import OpponentPool, OpponentSeatMixer
 from autotavern_rl.provenance import build_manifest, write_manifest
 from autotavern_rl.resource_monitor import ResourceMonitor
 from autotavern_rl.watchdog import (
@@ -123,14 +124,14 @@ class TrainConfig:
     keep_slim: int = 4  # newest slim checkpoints always kept; older ones pruned only once uploaded
     timing_breakdown: bool = True  # CUDA-synchronised backward/optimizer timers
 
-    # Stage 2B features: init_from & kl_anchor are active; opponent_mix remains reserved until Task 6.
+    # Stage 2B features: init_from, kl_anchor, and opponent_mix (library=0) are active; library>0 is Stage 2C.
     opponent_mix: dict | None = None
     kl_anchor: dict | None = None
     init_from: str | None = None
 
     def check_reserved(self) -> None:
         if self.opponent_mix is not None:
-            raise NotImplementedError("Stage 2B: TrainConfig.opponent_mix is reserved and not implemented yet")
+            _validate_opponent_mix(self.opponent_mix)
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "TrainConfig":
@@ -278,7 +279,7 @@ UPDATE_AVG_KEYS: tuple[str, ...] = (
     "kl_anchor_target",
 )
 UPDATE_TIMING_KEYS: tuple[str, ...] = ("t_backward", "t_optimizer", "t_ddp_sync")
-ROLLOUT_TIMING_KEYS: tuple[str, ...] = ("env_step", "obs_encode", "inference", "rollout_other")
+ROLLOUT_TIMING_KEYS: tuple[str, ...] = ("env_step", "obs_encode", "inference", "snapshot_infer", "rollout_other")
 
 
 def _maybe_cuda_sync(device: torch.device, enabled: bool) -> None:
@@ -1034,6 +1035,94 @@ def _kl_anchor_coef(it: int, kl_anchor: dict | None) -> float:
     return float(cfg["coef"] * frac)
 
 
+_OPPONENT_MIX_KEYS: frozenset[str] = frozenset(
+    {
+        "learners",
+        "snapshots",
+        "bots",
+        "library",
+        "register_every_iters",
+        "max_active",
+        "window_tables",
+        "prior_tables",
+        "prior_win_rate",
+        "pfsp_weight",
+        "uniform_weight",
+        "latest_weight",
+        "max_copies_per_table",
+        "blocked_sha256",
+    }
+)
+
+
+def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
+    if opponent_mix is None:
+        return None
+    if not isinstance(opponent_mix, dict):
+        raise TypeError(f"opponent_mix must be a dict or None, got {type(opponent_mix).__name__}")
+    unknown = sorted(set(opponent_mix) - _OPPONENT_MIX_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown opponent_mix keys: {unknown}")
+    library = int(opponent_mix.get("library", 0))
+    if library > 0:
+        raise NotImplementedError("Stage 2C: opponent_mix['library'] > 0 is not implemented in Stage 2B")
+    learners = int(opponent_mix.get("learners", 2))
+    snapshots = int(opponent_mix.get("snapshots", 4))
+    bots = int(opponent_mix.get("bots", 2))
+    if learners < 1 or snapshots < 0 or bots < 0 or library < 0:
+        raise ValueError(
+            f"Invalid opponent_mix seat counts: learners={learners}, snapshots={snapshots}, bots={bots}, library={library}"
+        )
+    if learners + snapshots + bots + library != 8:
+        raise ValueError(
+            f"opponent_mix seats must sum to 8, got learners={learners}, snapshots={snapshots}, bots={bots}, library={library}"
+        )
+    register_every = int(opponent_mix.get("register_every_iters", 50))
+    if register_every < 0:
+        raise ValueError(f"opponent_mix.register_every_iters must be >= 0, got {register_every}")
+    return {
+        "learners": learners,
+        "snapshots": snapshots,
+        "bots": bots,
+        "library": library,
+        "register_every_iters": register_every,
+        "max_active": int(opponent_mix.get("max_active", 12)),
+        "window_tables": int(opponent_mix.get("window_tables", 256)),
+        "prior_tables": float(opponent_mix.get("prior_tables", 16.0)),
+        "prior_win_rate": float(opponent_mix.get("prior_win_rate", 0.5)),
+        "pfsp_weight": float(opponent_mix.get("pfsp_weight", 0.60)),
+        "uniform_weight": float(opponent_mix.get("uniform_weight", 0.25)),
+        "latest_weight": float(opponent_mix.get("latest_weight", 0.15)),
+        "max_copies_per_table": int(opponent_mix.get("max_copies_per_table", 2)),
+        "blocked_sha256": list(opponent_mix.get("blocked_sha256", ())),
+    }
+
+
+def _save_pool_snapshot_atomic(
+    pool_dir: Path,
+    filename: str,
+    model_state: dict[str, Any],
+    model_cfg: dict[str, Any],
+    meta: dict[str, Any],
+    ckpt_mgr: CheckpointManager,
+) -> Path:
+    """Atomically write a policy-only PFSP pool snapshot inside `checkpoints/pool/`."""
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    state = {"model": model_state, "model_cfg": dict(model_cfg), "meta": dict(meta)}
+    model_bytes = sum(int(t.numel() * t.element_size()) for t in model_state.values())
+    ckpt_mgr.check_disk_quota(estimated_bytes=model_bytes)
+    target = pool_dir / filename
+    tmp = pool_dir / f".{filename}.{os.getpid()}.tmp"
+    try:
+        torch.save(state, tmp)
+        ckpt_mgr.check_disk_quota()
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return target
+
+
 def _write_run_manifest(
     run_dir: Path,
     model_cfg: ModelConfig,
@@ -1215,6 +1304,7 @@ def run_training(
     )
 
     resumed_from_ckpt = False
+    resumed_pool_state: dict[str, Any] | None = None
     manifest_extra: dict[str, Any] = {}
     if resume:
         ckpt = ckpt_mgr.load_latest(map_location=device)
@@ -1228,6 +1318,8 @@ def run_training(
                 runner.load_state_dict({"wave_counter": int(ckpt["runner_waves"])})
             if rank == 0 and "watchdog_state" in ckpt:
                 watchdog.load_state_dict(ckpt["watchdog_state"])
+            if "opponent_pool_state" in ckpt and isinstance(ckpt["opponent_pool_state"], dict):
+                resumed_pool_state = ckpt["opponent_pool_state"]
             resumed_from_ckpt = True
             if rank == 0:
                 print(
@@ -1277,6 +1369,74 @@ def run_training(
                 f"[ppo_train] Loaded frozen KL anchor ref {ref_info['init_from_name']} "
                 f"(sha256={ref_info['init_from_sha256'][:12]}, coef={kl_anchor_cfg['coef']}, "
                 f"hold={kl_anchor_cfg['hold_iters']}, end={kl_anchor_cfg['end_iters']})",
+                flush=True,
+            )
+
+    opponent_mix_cfg = _validate_opponent_mix(train_cfg.opponent_mix)
+    opponent_pool: OpponentPool | None = None
+    opponent_mixer: OpponentSeatMixer | None = None
+    pool_dir = ckpt_mgr.ckpt_dir / "pool"
+    if opponent_mix_cfg is not None:
+        manifest_extra.update(
+            {
+                "mix_learners": opponent_mix_cfg["learners"],
+                "mix_snapshots": opponent_mix_cfg["snapshots"],
+                "mix_bots": opponent_mix_cfg["bots"],
+                "mix_library": opponent_mix_cfg["library"],
+                "mix_max_active": opponent_mix_cfg["max_active"],
+                "mix_register_every_iters": opponent_mix_cfg["register_every_iters"],
+            }
+        )
+        opponent_pool = OpponentPool(
+            max_active=opponent_mix_cfg["max_active"],
+            window_tables=opponent_mix_cfg["window_tables"],
+            prior_tables=opponent_mix_cfg["prior_tables"],
+            prior_win_rate=opponent_mix_cfg["prior_win_rate"],
+            pfsp_weight=opponent_mix_cfg["pfsp_weight"],
+            uniform_weight=opponent_mix_cfg["uniform_weight"],
+            latest_weight=opponent_mix_cfg["latest_weight"],
+            max_copies_per_table=opponent_mix_cfg["max_copies_per_table"],
+            blocked_sha256=opponent_mix_cfg["blocked_sha256"],
+        )
+        if resumed_pool_state is not None:
+            opponent_pool.load_state_dict(resumed_pool_state)
+        elif opponent_mix_cfg["snapshots"] > 0:
+            if train_cfg.init_from:
+                init_snap_path = Path(train_cfg.init_from)
+            else:
+                init_snap_path = pool_dir / "snap_init.pt"
+                if rank == 0:
+                    _save_pool_snapshot_atomic(
+                        pool_dir,
+                        "snap_init.pt",
+                        base_model.state_dict(),
+                        asdict(model_cfg),
+                        {"iteration": 0, "total_decisions": 0, "elapsed_s": 0.0},
+                        ckpt_mgr,
+                    )
+                if _is_distributed(world_size):
+                    dist.barrier()
+            if rank == 0:
+                opponent_pool.register("init", init_snap_path, step=0, protected=True)
+            if _is_distributed(world_size):
+                p_box: list[Any] = [opponent_pool.state_dict() if rank == 0 else None]
+                dist.broadcast_object_list(p_box, src=0)
+                if rank != 0:
+                    opponent_pool.load_state_dict(p_box[0])
+        opponent_mixer = OpponentSeatMixer(
+            pool=opponent_pool,
+            n_learners=opponent_mix_cfg["learners"],
+            n_snapshots=opponent_mix_cfg["snapshots"],
+            n_bots=opponent_mix_cfg["bots"],
+            device=device,
+            seed=train_cfg.seed + rank * 100_003,
+        )
+        if rank == 0:
+            print(
+                f"[ppo_train] Enabled opponent_mix {opponent_mix_cfg['learners']}/"
+                f"{opponent_mix_cfg['snapshots']}/{opponent_mix_cfg['bots']}/0 "
+                f"(pool active={len(opponent_pool.active_names())}, "
+                f"register_every={opponent_mix_cfg['register_every_iters']})",
                 flush=True,
             )
 
@@ -1347,6 +1507,7 @@ def run_training(
                     "optimizer": optimizer.state_dict(),
                     "runner_waves": runner.state_dict()["wave_counter"],
                     "watchdog_state": watchdog.state_dict(),
+                    "opponent_pool_state": opponent_pool.state_dict() if opponent_pool is not None else None,
                     "model_cfg": asdict(model_cfg),
                     "train_cfg": asdict(train_cfg),
                 },
@@ -1450,6 +1611,7 @@ def run_training(
                     diag_sample_frac=float(train_cfg.diag_sample_frac),
                     diag_rng_seed=train_cfg.seed + rank * 1_000_003 + it * 7919,
                     calib=(it % 10 == 0),
+                    opponent_mixer=opponent_mixer,
                 )
             finally:
                 if dump_armed:
@@ -1539,6 +1701,7 @@ def run_training(
                     float(batch.stats.get("truncated_bootstrap_successor", 0.0)),
                     float(batch.stats.get("truncated_bootstrap_zero", 0.0)),
                     float(batch.stats.get("truncated_bootstrap_last_value", 0.0)),
+                    float(batch.stats.get("completed_tables", 0.0)),
                 ],
                 dtype=torch.float64,
                 device=device,
@@ -1552,9 +1715,33 @@ def run_training(
             g_games = max(1.0, roll_vec[0].item())
             g_valid = roll_vec[1].item()
             g_raw_dec = roll_vec[6].item()
+            g_tables = float(roll_vec[12].item())
             dec_per_game = g_raw_dec / g_games
             action_fracs = action_counts_to_fracs(act_counts_t.cpu().numpy())
             roll_tel = _aggregate_rollout_telemetry(batch, upd, roll_vec, it, train_cfg, device, world_size)
+
+            # Gather opponent exposure & table outcomes across ranks; update PFSP pool on rank 0
+            agg_exposure: dict[str, int] = {}
+            pfsp_win_rates: dict[str, float] = {}
+            if opponent_pool is not None:
+                local_outcomes = batch.stats.get("table_outcomes") or []
+                local_exp = batch.stats.get("opponent_exposure") or {}
+                if _is_distributed(world_size):
+                    gathered_outcomes: list[Any] = [None] * world_size
+                    gathered_exp: list[Any] = [None] * world_size
+                    dist.all_gather_object(gathered_outcomes, local_outcomes)
+                    dist.all_gather_object(gathered_exp, local_exp)
+                else:
+                    gathered_outcomes = [local_outcomes]
+                    gathered_exp = [local_exp]
+                for exp_d in gathered_exp:
+                    for k_name, cnt in (exp_d or {}).items():
+                        agg_exposure[str(k_name)] = agg_exposure.get(str(k_name), 0) + int(cnt)
+                if rank == 0:
+                    for out_list in gathered_outcomes:
+                        for tbl in out_list or ():
+                            opponent_pool.record_table(tbl["learner_placements"], tbl["opp_placements"])
+                    pfsp_win_rates = opponent_pool.win_rates()
 
             # Watchdog evaluation on rank 0, then broadcast halt flag to all ranks in lockstep
             rec: dict[str, Any] = {}
@@ -1572,7 +1759,12 @@ def run_training(
                     "total_decisions": total_decisions,
                     "raw_iter_decisions": g_raw_dec,
                     "decisions_per_sec": iter_decisions / dt,
+                    "aligned_learner_decisions_per_hour": float(iter_decisions) * 3600.0 / dt,
+                    "completed_tables": g_tables,
+                    "completed_tables_per_hour": g_tables * 3600.0 / dt,
                     "decisions_per_game": dec_per_game,
+                    "opponent_exposure": agg_exposure,
+                    "pfsp_win_rates": pfsp_win_rates,
                     "mode": train_cfg.mode,
                     "world_size": world_size,
                     "precision": train_cfg.precision,
@@ -1683,6 +1875,37 @@ def run_training(
                         )
                         send_wechat_notification(n_title, n_md, dashboard_url=dash_url)
 
+                    # Register new PFSP pool snapshot BEFORE saving full checkpoint so --resume restores it losslessly
+                    if (
+                        opponent_pool is not None
+                        and opponent_mix_cfg is not None
+                        and opponent_mix_cfg["snapshots"] > 0
+                        and upd["stopped_early"] < 0.5
+                    ):
+                        reg_every = int(opponent_mix_cfg["register_every_iters"])
+                        if reg_every > 0 and it % reg_every == 0:
+                            try:
+                                snap_name = f"step_{it:06d}"
+                                snap_path = _save_pool_snapshot_atomic(
+                                    pool_dir,
+                                    f"snap_step_{it:08d}.pt",
+                                    base_model.state_dict(),
+                                    asdict(model_cfg),
+                                    {"iteration": it, "total_decisions": total_decisions, "elapsed_s": elapsed_s},
+                                    ckpt_mgr,
+                                )
+                                opponent_pool.register(snap_name, snap_path, step=it, protected=False)
+                                pool_dir_resolved = pool_dir.resolve()
+                                for ev in opponent_pool.pop_evicted():
+                                    ev_path = Path(ev["ckpt_path"]).resolve()
+                                    if ev_path.parent == pool_dir_resolved:
+                                        ev_path.unlink(missing_ok=True)
+                            except DiskGuardError as exc:
+                                print(
+                                    f"[ppo_train] DiskGuardError saving PFSP pool snapshot at iter {it}: {exc}",
+                                    flush=True,
+                                )
+
                     should_ckpt = (
                         it % max(1, train_cfg.checkpoint_every_iters) == 0
                         or it == train_cfg.total_iterations
@@ -1710,6 +1933,16 @@ def run_training(
             if upd["stopped_early"] > 0.5:
                 stopped_by_signal = True
                 break
+
+            # Broadcast updated PFSP pool state from rank 0 to all ranks and sync snapshot weight caches
+            if opponent_pool is not None and opponent_mix_cfg is not None:
+                if _is_distributed(world_size):
+                    p_box = [opponent_pool.state_dict() if rank == 0 else None]
+                    dist.broadcast_object_list(p_box, src=0)
+                    if rank != 0:
+                        opponent_pool.load_state_dict(p_box[0])
+                if opponent_mixer is not None:
+                    opponent_mixer.sync_cache()
 
         if rank == 0 and not stopped_by_signal and not halted_by_watchdog:
             write_run_status(

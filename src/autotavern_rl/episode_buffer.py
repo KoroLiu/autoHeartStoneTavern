@@ -238,12 +238,15 @@ class _DiagTracker:
             self.finish(slot)
 
 
-def _diag_slots(n_slots: int, frac: float, seed: int) -> np.ndarray:
+def _diag_slots(n_slots: int, frac: float, seed: int, candidate_slots: np.ndarray | None = None) -> np.ndarray:
     if frac <= 0.0 or n_slots <= 0:
         return np.zeros(0, dtype=np.int64)
-    k = min(n_slots, max(1, int(round(frac * n_slots))))
+    pool = np.arange(n_slots, dtype=np.int64) if candidate_slots is None else np.asarray(candidate_slots, dtype=np.int64)
+    if len(pool) == 0:
+        return np.zeros(0, dtype=np.int64)
+    k = min(len(pool), max(1, int(round(frac * len(pool)))))
     rng = np.random.default_rng(int(seed))
-    return np.sort(rng.choice(n_slots, size=k, replace=False)).astype(np.int64)
+    return np.sort(rng.choice(pool, size=k, replace=False)).astype(np.int64)
 
 
 @torch.no_grad()
@@ -262,6 +265,7 @@ def collect_complete_episodes(
     diag_sample_frac: float = 0.0,
     diag_rng_seed: int = 0,
     calib: bool = False,
+    opponent_mixer: Any | None = None,
 ) -> RolloutBatch | None:
     """Collect wave-complete, strictly on-policy episodes until `target_decisions` is reached.
 
@@ -296,6 +300,7 @@ def collect_complete_episodes(
 
     collected_decisions = 0
     completed_games = 0
+    completed_tables = 0
     truncated_games = 0
     placement_sum = 0.0
     valid_placement_games = 0
@@ -307,9 +312,12 @@ def collect_complete_episodes(
     boot_counts = {"successor": 0, "zero": 0, "last_value": 0}
     calib_raw = np.zeros((len(CALIB_BUCKETS), 4), dtype=np.float64)
     diag_acc = TurnStatsAccumulator()
+    opponent_exposure: dict[str, int] = {}
+    table_outcomes: list[dict[str, Any]] = []
     t_env = 0.0
     t_encode = 0.0
     t_infer = 0.0
+    t_snapshot_infer = 0.0
     t_start = time.perf_counter()
 
     def _finalize_slot(sb: dict[str, list], placement: int, bootstrap_value: float | None = None) -> None:
@@ -409,12 +417,43 @@ def collect_complete_episodes(
                 return None
 
             wave_idx = runner.state_dict().get("wave_counter", 0)
-            t0 = time.perf_counter()
-            env = runner.make_wave_env()
-            t_env += time.perf_counter() - t0
+            plan = None
+            if opponent_mixer is not None:
+                plan = opponent_mixer.plan_wave(runner.n_games, wave_idx)
+                t0 = time.perf_counter()
+                env = runner.make_wave_env(controlled=plan.controlled)
+                t_env += time.perf_counter() - t0
+            else:
+                t0 = time.perf_counter()
+                env = runner.make_wave_env()
+                t_env += time.perf_counter() - t0
             n_slots = env.n_slots
+            is_learner = (
+                plan.is_learner_slot
+                if plan is not None
+                else np.ones(n_slots, dtype=bool)
+            )
+            learner_slots = np.flatnonzero(is_learner)
             action_filter = ActionFilter.from_model(n_slots, raw_model)
+
+            snap_by_sha: dict[str, np.ndarray] = {}
+            snap_filters: dict[str, ActionFilter] = {}
+            snap_ckpt_by_sha: dict[str, str] = {}
+            if plan is not None:
+                sha_lists: dict[str, list[int]] = {}
+                for s_idx_i, (opp_name, opp_sha) in enumerate(zip(plan.slot_opp_name, plan.slot_opp_sha)):
+                    if opp_sha is not None and opp_name is not None:
+                        sha_lists.setdefault(opp_sha, []).append(s_idx_i)
+                        if opp_sha not in snap_ckpt_by_sha:
+                            snap_ckpt_by_sha[opp_sha] = opponent_mixer.pool.get_entry(opp_name)["ckpt_path"]
+                for sha, s_list in sha_lists.items():
+                    snap_by_sha[sha] = np.asarray(s_list, dtype=np.int64)
+                    snap_m = opponent_mixer.get_model(sha, snap_ckpt_by_sha[sha])
+                    snap_filters[sha] = ActionFilter.from_model(n_slots, snap_m)
+
             slot_done = np.zeros(n_slots, dtype=bool)
+            slot_placement = np.zeros(n_slots, dtype=np.int64)
+            slot_truncated = np.zeros(n_slots, dtype=bool)
             consec_rejected = np.zeros(n_slots, dtype=np.int64)
             wave_steps = 0
             slot_buf: list[dict[str, list]] = [
@@ -431,7 +470,12 @@ def collect_complete_episodes(
             ]
             diag: _DiagTracker | None = None
             if diag_sample_frac > 0.0 and hasattr(env, "slot") and hasattr(env, "save"):
-                d_slots = _diag_slots(n_slots, float(diag_sample_frac), int(diag_rng_seed) + int(wave_idx))
+                d_slots = _diag_slots(
+                    n_slots,
+                    float(diag_sample_frac),
+                    int(diag_rng_seed) + int(wave_idx),
+                    candidate_slots=learner_slots,
+                )
                 if len(d_slots) > 0:
                     diag = _DiagTracker(env, d_slots, diag_acc)
 
@@ -452,13 +496,16 @@ def collect_complete_episodes(
                             flush=True,
                         )
                         wave_fuse_triggered += len(stuck_slots)
+                        stuck_learners = stuck_slots[is_learner[stuck_slots]]
                         # `obs` is the observation after each slot's last action -> successor state
-                        v_succ = _successor_values(obs, stuck_slots)
+                        v_succ = _successor_values(obs, stuck_learners)
                         for s_i in stuck_slots:
                             slot_done[s_i] = True
-                            if diag is not None:
-                                diag.finish(int(s_i))
-                            _finalize_fuse(slot_buf[int(s_i)], v_succ[int(s_i)])
+                            slot_truncated[s_i] = True
+                            if is_learner[s_i]:
+                                if diag is not None:
+                                    diag.finish(int(s_i))
+                                _finalize_fuse(slot_buf[int(s_i)], v_succ[int(s_i)])
                         break
 
                     ready = obs["ready"]
@@ -484,22 +531,25 @@ def collect_complete_episodes(
                             wave_fuse_triggered += len(bad_slots)
                             for s_i in bad_slots:
                                 slot_done[s_i] = True
-                                if diag is not None:
-                                    diag.finish(int(s_i))
-                                # Successor observation has no legal action -> bootstrap 0.0
-                                _finalize_fuse(slot_buf[int(s_i)], None)
+                                slot_truncated[s_i] = True
+                                if is_learner[s_i]:
+                                    if diag is not None:
+                                        diag.finish(int(s_i))
+                                    # Successor observation has no legal action -> bootstrap 0.0
+                                    _finalize_fuse(slot_buf[int(s_i)], None)
                             active_idx = active_idx[has_legal]
                             if slot_done.all():
                                 break
 
+                    learner_active = active_idx[is_learner[active_idx]] if len(active_idx) > 0 else active_idx
                     step_meta: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, int, float, float]] = {}
-                    if len(active_idx) > 0:
-                        f_act = obs["features"][active_idx]
-                        c_act = obs["cards"][active_idx]
+                    if len(learner_active) > 0:
+                        f_act = obs["features"][learner_active]
+                        c_act = obs["cards"][learner_active]
                         if diag is not None:
-                            for k, slot_i in enumerate(active_idx):
+                            for k, slot_i in enumerate(learner_active):
                                 diag.before_act(int(slot_i), f_act[k])
-                        m_act = action_filter.apply(f_act, obs["action_mask"][active_idx], active_idx)
+                        m_act = action_filter.apply(f_act, obs["action_mask"][learner_active], learner_active)
                         t0 = time.perf_counter()
                         batch_t = adapter.encode_batch(f_act, c_act, device=device)
                         mask_t = torch.from_numpy(m_act).to(device, non_blocking=True)
@@ -513,9 +563,9 @@ def collect_complete_episodes(
                         val_np = val_t.cpu().numpy()
                         t_encode += t1 - t0
                         t_infer += time.perf_counter() - t1
-                        actions_arr[active_idx] = act_np
+                        actions_arr[learner_active] = act_np
 
-                        for k, slot_i in enumerate(active_idx):
+                        for k, slot_i in enumerate(learner_active):
                             step_meta[int(slot_i)] = (
                                 f_act[k],
                                 c_act[k],
@@ -527,6 +577,26 @@ def collect_complete_episodes(
                             if diag is not None:
                                 diag.before_step(int(slot_i), int(act_np[k]), m_act[k])
 
+                    # Frozen snapshot seats: batched by weight sha256, identical ActionFilter, NEVER in RolloutBatch
+                    snap_moved: list[tuple[str, np.ndarray]] = []
+                    if snap_by_sha and len(active_idx) > 0:
+                        for sha, sha_slots in snap_by_sha.items():
+                            s_idx = sha_slots[ready[sha_slots] & ~slot_done[sha_slots]]
+                            if s_idx.size == 0:
+                                continue
+                            f_s = obs["features"][s_idx]
+                            c_s = obs["cards"][s_idx]
+                            m_s = snap_filters[sha].apply(f_s, obs["action_mask"][s_idx], s_idx)
+                            t_s0 = time.perf_counter()
+                            b_s = adapter.encode_batch(f_s, c_s, device=device)
+                            mt_s = torch.from_numpy(m_s).to(device, non_blocking=True)
+                            snap_m = opponent_mixer.get_model(sha, snap_ckpt_by_sha[sha])
+                            with _amp_context(device, amp_dtype):
+                                a_s, _, _ = snap_m.act(b_s, mt_s, deterministic=False)
+                            actions_arr[s_idx] = a_s.cpu().numpy()
+                            t_snapshot_infer += time.perf_counter() - t_s0
+                            snap_moved.append((sha, s_idx))
+
                     t0 = time.perf_counter()
                     rewards, dones, info = env.step(actions_arr)
                     t_env += time.perf_counter() - t0
@@ -536,16 +606,21 @@ def collect_complete_episodes(
                         np.asarray(rejected, dtype=bool) if rejected is not None else np.zeros(n_slots, dtype=bool)
                     )
 
-                    # Record Move/Cancel quotas ONLY for actions accepted by the engine
-                    if len(active_idx) > 0:
-                        accepted = ~rejected_np[active_idx]
+                    # Record Move/Cancel quotas ONLY for actions accepted by the engine (learner + snapshots)
+                    if len(learner_active) > 0:
+                        accepted = ~rejected_np[learner_active]
                         if bool(accepted.any()):
-                            action_filter.record(active_idx[accepted], actions_arr[active_idx[accepted]])
+                            action_filter.record(learner_active[accepted], actions_arr[learner_active[accepted]])
                         total_rejected_actions += int((~accepted).sum())
                         if diag is not None:
-                            for slot_i, acc_i in zip(active_idx, accepted):
+                            for slot_i, acc_i in zip(learner_active, accepted):
                                 diag.after_step(int(slot_i), int(actions_arr[slot_i]), bool(acc_i))
+                    for sha, s_idx in snap_moved:
+                        s_acc = ~rejected_np[s_idx]
+                        if bool(s_acc.any()):
+                            snap_filters[sha].record(s_idx[s_acc], actions_arr[s_idx[s_acc]])
 
+                    # ONLY learner steps enter slot_buf -> RolloutBatch (Review Focus 3)
                     for slot_i, (fi, ci, mi, ai, lpi, vi) in step_meta.items():
                         sb = slot_buf[slot_i]
                         sb["features"].append(fi)
@@ -561,6 +636,12 @@ def collect_complete_episodes(
                     newly_done = np.flatnonzero(dones & ~slot_done)
                     for slot_i in newly_done:
                         slot_done[slot_i] = True
+                        pl_val = int(placements[slot_i])
+                        slot_placement[slot_i] = pl_val
+                        if pl_val == 0:
+                            slot_truncated[slot_i] = True
+                        if not is_learner[slot_i]:
+                            continue
                         if diag is not None:
                             diag.finish(int(slot_i))
                         sb = slot_buf[int(slot_i)]
@@ -570,36 +651,39 @@ def collect_complete_episodes(
                         # attach it to its last action
                         if int(slot_i) not in step_meta and float(rewards[slot_i]) != 0.0:
                             sb["reward"][-1] += float(rewards[slot_i])
-                        _finalize_slot(sb, int(placements[slot_i]))
+                        _finalize_slot(sb, pl_val)
 
-                    # Guard 2: detect consecutive rejected actions on active, still-unfinished slots.
-                    # Truncation is deferred until the successor observation below is available.
-                    rejected_fuse: list[int] = []
+                    # Guard 2: detect consecutive rejected actions on active, still-unfinished slots
+                    # (applies to BOTH learner and snapshot slots).
+                    rejected_fuse_learners: list[int] = []
                     if rejected is not None and max_consecutive_rejected > 0:
-                        for slot_i in step_meta:
-                            if slot_done[slot_i]:
+                        for slot_i in active_idx:
+                            s_int = int(slot_i)
+                            if slot_done[s_int]:
                                 continue
-                            if bool(rejected_np[slot_i]):
-                                consec_rejected[slot_i] += 1
-                                if consec_rejected[slot_i] >= max_consecutive_rejected:
+                            if bool(rejected_np[s_int]):
+                                consec_rejected[s_int] += 1
+                                if consec_rejected[s_int] >= max_consecutive_rejected:
                                     print(
-                                        f"[episode_buffer] WARNING: Wave {wave_idx} slot {slot_i} had "
-                                        f"{consec_rejected[slot_i]} consecutive rejected actions; force-truncating.",
+                                        f"[episode_buffer] WARNING: Wave {wave_idx} slot {s_int} had "
+                                        f"{consec_rejected[s_int]} consecutive rejected actions; force-truncating.",
                                         flush=True,
                                     )
                                     wave_fuse_triggered += 1
-                                    slot_done[slot_i] = True
-                                    rejected_fuse.append(int(slot_i))
+                                    slot_done[s_int] = True
+                                    slot_truncated[s_int] = True
+                                    if is_learner[s_int]:
+                                        rejected_fuse_learners.append(s_int)
                             else:
-                                consec_rejected[slot_i] = 0
+                                consec_rejected[s_int] = 0
 
-                    if (not slot_done.all()) or rejected_fuse:
+                    if (not slot_done.all()) or rejected_fuse_learners:
                         t0 = time.perf_counter()
                         obs = env.observe()
                         t_env += time.perf_counter() - t0
-                    if rejected_fuse:
-                        v_succ = _successor_values(obs, np.asarray(rejected_fuse, dtype=np.int64))
-                        for s_i in rejected_fuse:
+                    if rejected_fuse_learners:
+                        v_succ = _successor_values(obs, np.asarray(rejected_fuse_learners, dtype=np.int64))
+                        for s_i in rejected_fuse_learners:
                             if diag is not None:
                                 diag.finish(s_i)
                             _finalize_fuse(slot_buf[s_i], v_succ[s_i])
@@ -607,6 +691,32 @@ def collect_complete_episodes(
                 total_cap_hits += int(getattr(action_filter, "cap_hits", 0))
                 if diag is not None:
                     diag.finish_all()
+                if plan is not None:
+                    completed_tables += plan.n_games
+                    for g in range(plan.n_games):
+                        base = g * plan.n_ctrl
+                        g_slots = range(base, base + plan.n_ctrl)
+                        l_places: list[int] = []
+                        opp_places: dict[str, list[int]] = {}
+                        any_trunc = False
+                        for s_i in g_slots:
+                            if slot_truncated[s_i]:
+                                any_trunc = True
+                            if is_learner[s_i]:
+                                if slot_placement[s_i] > 0:
+                                    l_places.append(int(slot_placement[s_i]))
+                            else:
+                                opp_name = plan.slot_opp_name[s_i]
+                                if opp_name is not None:
+                                    opponent_exposure[opp_name] = opponent_exposure.get(opp_name, 0) + 1
+                                    if slot_placement[s_i] > 0:
+                                        opp_places.setdefault(opp_name, []).append(int(slot_placement[s_i]))
+                        if not any_trunc and l_places and opp_places:
+                            table_outcomes.append(
+                                {"learner_placements": l_places, "opp_placements": opp_places}
+                            )
+                else:
+                    completed_tables += int(getattr(runner, "n_games", n_slots))
     finally:
         if was_training:
             raw_model.train()
@@ -616,11 +726,13 @@ def collect_complete_episodes(
         "env_step": float(t_env),
         "obs_encode": float(t_encode),
         "inference": float(t_infer),
-        "rollout_other": float(max(0.0, t_total - t_env - t_encode - t_infer)),
+        "snapshot_infer": float(t_snapshot_infer),
+        "rollout_other": float(max(0.0, t_total - t_env - t_encode - t_infer - t_snapshot_infer)),
     }
 
     stats: dict[str, Any] = {
         "completed_games": float(completed_games),
+        "completed_tables": float(completed_tables),
         "valid_placement_games": float(valid_placement_games),
         "truncated_games": float(truncated_games),
         "placement_sum": float(placement_sum),
@@ -641,6 +753,9 @@ def collect_complete_episodes(
         "truncated_bootstrap_source": truncated_bootstrap_label(
             boot_counts["successor"], boot_counts["zero"], boot_counts["last_value"]
         ),
+        "snapshot_infer_s": float(t_snapshot_infer),
+        "opponent_exposure": dict(opponent_exposure),
+        "table_outcomes": table_outcomes,
         "timing": timing,
         "diag": diag_acc.summary(),
         "diag_state": diag_acc.state_dict(),
