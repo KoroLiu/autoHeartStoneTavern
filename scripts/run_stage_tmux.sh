@@ -4,12 +4,12 @@
 #
 # Usage:
 #   export AUTOTAVERN_ROOT=$HOME/autoHeartStoneTavern
-#   bash scripts/run_stage_tmux.sh <session_name> <n_gpus> <model_cfg> <train_cfg> <run_name> [--resume] [--wait-idle]
+#   bash scripts/run_stage_tmux.sh <session_name> <n_gpus> <model_cfg> <train_cfg> <run_name> [--init-from <ckpt>] [--resume] [--wait-idle]
 set -euo pipefail
 ulimit -c 0
 
 if [[ $# -lt 5 ]]; then
-  echo "Usage: $0 <session_name> <n_gpus> <model_cfg> <train_cfg> <run_name> [--resume] [--wait-idle]" >&2
+  echo "Usage: $0 <session_name> <n_gpus> <model_cfg> <train_cfg> <run_name> [--init-from <ckpt>] [--resume] [--wait-idle]" >&2
   exit 1
 fi
 if [[ -z "${AUTOTAVERN_ROOT:-}" ]]; then

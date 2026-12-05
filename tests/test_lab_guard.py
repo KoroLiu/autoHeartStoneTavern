@@ -490,3 +490,119 @@ def test_interrupt_right_after_launch_still_stops_the_job(tmp_path):
             is_own_pid=lambda pid: pid in (100, 101), on_state=_on_state,
         )
     assert sigs == [int(_signal_mod_sigterm())]
+
+
+# --- Stage 2B Milestone B3: --init-from passthrough & --side-worker shell operator guard --------------
+
+
+def test_main_cli_passes_init_from_to_launch_guarded_stage(monkeypatch, tmp_path):
+    seen = {}
+
+    def _fake_launch(**kw):
+        seen.update(kw)
+        return 0
+
+    monkeypatch.setattr(lg, "launch_guarded_stage", _fake_launch)
+    monkeypatch.setattr(
+        lg.sys,
+        "argv",
+        [
+            "lab_guard",
+            "--n-gpus", "4",
+            "--model-cfg", "configs/model_paper.yaml",
+            "--train-cfg", "configs/ppo_stage2b_run1_paper18m.yaml",
+            "--run-dir", str(tmp_path / "run1"),
+            "--init-from", str(tmp_path / "ckpt_step_00000600.pt"),
+        ],
+    )
+    with pytest.raises(SystemExit) as ei:
+        lg.main()
+    assert ei.value.code == 0
+    assert seen["init_from"] == str(tmp_path / "ckpt_step_00000600.pt")
+
+
+def test_launch_guarded_stage_forwards_init_from_to_torchrun(monkeypatch, tmp_path):
+    launched_cmds: list[list[str]] = []
+
+    def _fake_popen(cmd, env=None):
+        launched_cmds.append(list(cmd))
+        return _FakeProc(9000, finish_after_polls=0, rc=0)
+
+    guard_cfg = tmp_path / "guard.yaml"
+    guard_cfg.write_text(
+        "threads_per_gpu: 4\nmax_total_cpu_threads: 16\nmax_free_vram_mib: 1024\n"
+        "poll_interval_s: 0\nmax_runs_gb: 100.0\nmin_partition_free_gb: 0.0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(lg, "query_gpus", lambda: [GpuStatus(i, 18, set()) for i in range(4)])
+    monkeypatch.setattr(lg.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(lg.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(lg, "_safe_report_status", lambda *a, **kw: None)
+    monkeypatch.setattr(lg, "read_run_status", lambda _p: {"status": "completed"})
+
+    ckpt = str(tmp_path / "ckpt_step_00000600.pt")
+    rc = lg.launch_guarded_stage(
+        n_gpus=4,
+        model_cfg="configs/model_paper.yaml",
+        train_cfg="configs/ppo_stage2b_run1_paper18m.yaml",
+        run_dir=tmp_path / "run1",
+        guard_cfg_path=guard_cfg,
+        init_from=ckpt,
+    )
+    assert rc == 0
+    assert len(launched_cmds) == 1
+    cmd = launched_cmds[0]
+    assert "--init-from" in cmd
+    idx = cmd.index("--init-from")
+    assert cmd[idx + 1] == ckpt
+
+
+@pytest.mark.parametrize(
+    "bad_cmd",
+    [
+        "python a.py && python b.py",
+        "python a.py || python b.py",
+        "python a.py; python b.py",
+        "python a.py ; python b.py",
+        "python a.py | tee out.log",
+        "python a.py|tee out.log",
+        "python a.py > out.log",
+        "python a.py < in.txt",
+        "python a.py &",
+        "python a.py\npython b.py",
+        "   ",
+    ],
+)
+def test_parse_side_worker_cmd_rejects_shell_operators(bad_cmd):
+    with pytest.raises(ValueError) as exc_info:
+        lg.parse_side_worker_cmd(bad_cmd)
+    msg = str(exc_info.value)
+    if bad_cmd.strip():
+        assert "shell" in msg.lower()
+        assert "bash" in msg.lower()
+
+
+def test_parse_side_worker_cmd_allows_plain_and_quoted_args():
+    assert lg.parse_side_worker_cmd("bash /tmp/run_job.sh") == ["bash", "/tmp/run_job.sh"]
+    assert lg.parse_side_worker_cmd('python -c "import os; print(1)"') == ["python", "-c", "import os; print(1)"]
+    assert lg.parse_side_worker_cmd("python -m foo --sep ';' --tag 'a|b && c'") == [
+        "python", "-m", "foo", "--sep", ";", "--tag", "a|b && c",
+    ]
+    assert lg.parse_side_worker_cmd("python -m autotavern_rl.eval_suite --watch 'a b'") == [
+        "python", "-m", "autotavern_rl.eval_suite", "--watch", "a b",
+    ]
+
+
+def test_side_worker_cli_rejects_shell_operators_with_exit_2(monkeypatch, capsys):
+    monkeypatch.setattr(lg, "run_side_worker", lambda *a, **kw: pytest.fail("must not launch side worker"))
+    monkeypatch.setattr(
+        lg.sys,
+        "argv",
+        ["lab_guard", "--side-worker", "--n-gpus", "1", "--cmd", "python a.py && python b.py"],
+    )
+    with pytest.raises(SystemExit) as ei:
+        lg.main()
+    assert ei.value.code == 2
+    err = capsys.readouterr().err
+    assert "&&" in err and "bash" in err.lower()
+
