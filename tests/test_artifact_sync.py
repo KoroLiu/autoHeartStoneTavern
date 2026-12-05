@@ -143,16 +143,16 @@ def _post(base: str, path: str, body: bytes, token: str = _TOKEN) -> int:
 
 def test_tampered_chunk_rejected_and_old_file_kept(tmp_path, receiver):
     base, data_dir, _, _, _ = receiver
-    v1 = _rand_file(tmp_path / "v1" / "slim_step_00000075.pt", 3_000_000, seed=2)
-    assert artifact_sync.upload_file(v1, "runC", "ckpt", base_url=base, token=_TOKEN, chunk_bytes=1 << 20)
-    stored = data_dir / "files" / "runC" / "ckpt" / v1.name
+    # Mutable category (a growing log): a new version may replace the old one, but only if it verifies.
+    v1 = _rand_file(tmp_path / "v1" / "resources.jsonl", 3_000_000, seed=2)
+    assert artifact_sync.upload_file(v1, "runC", "resources", base_url=base, token=_TOKEN, chunk_bytes=1 << 20)
+    stored = data_dir / "files" / "runC" / "resources" / v1.name
     assert _sha(stored) == _sha(v1)
 
-    # A new version of the same file whose chunk is corrupted in transit:
     v2 = _rand_file(tmp_path / "v2" / v1.name, 2_000_000, seed=3)
     data = v2.read_bytes()
     full = hashlib.sha256(data).hexdigest()
-    q = f"run=runC&category=ckpt&name={v1.name}&total={len(data)}&sha256={full}"
+    q = f"run=runC&category=resources&name={v1.name}&total={len(data)}&sha256={full}"
     good = data[: 1 << 20]
     bad = bytes([good[0] ^ 0xFF]) + good[1:]
     # (a) chunk sha256 says `good`, body is `bad` -> chunk rejected outright
@@ -161,13 +161,126 @@ def test_tampered_chunk_rejected_and_old_file_kept(tmp_path, receiver):
     assert _post(base, f"/upload_chunk?{q}&offset=0&chunk_sha256={hashlib.sha256(bad).hexdigest()}", bad) == 200
     rest = data[1 << 20 :]
     assert _post(base, f"/upload_chunk?{q}&offset={1 << 20}&chunk_sha256={hashlib.sha256(rest).hexdigest()}", rest) == 200
-    assert _post(base, f"/upload_commit?run=runC&category=ckpt&name={v1.name}&sha256={full}", b"") == 422
+    assert _post(base, f"/upload_commit?run=runC&category=resources&name={v1.name}&sha256={full}", b"") == 422
     assert _sha(stored) == _sha(v1)  # old file kept intact
     assert not (stored.parent / f".{v1.name}.part").exists()  # bad partial discarded, next attempt restarts
 
     # Wrong token / non-contiguous offset are refused
     assert _post(base, f"/upload_chunk?{q}&offset=0&chunk_sha256={hashlib.sha256(good).hexdigest()}", good, token="nope") == 401
     assert _post(base, f"/upload_chunk?{q}&offset={1 << 20}&chunk_sha256={hashlib.sha256(rest).hexdigest()}", rest) == 409
+
+
+def test_ckpt_is_immutable_and_new_bytes_get_versioned_name(tmp_path, receiver):
+    # Codex M3 R1 #3: a replayed slim (same name, different weights) must never overwrite the VPS copy.
+    base, data_dir, _, _, _ = receiver
+    v1 = _rand_file(tmp_path / "a" / "slim_step_00000075.pt", 300_000, seed=40)
+    v2 = _rand_file(tmp_path / "b" / "slim_step_00000075.pt", 300_000, seed=41)
+    assert artifact_sync.upload_file_digest(v1, "runK", "ckpt", base_url=base, token=_TOKEN) == _sha(v1)
+    assert artifact_sync.upload_file_digest(v2, "runK", "ckpt", base_url=base, token=_TOKEN) == _sha(v2)
+    d = data_dir / "files" / "runK" / "ckpt"
+    assert _sha(d / "slim_step_00000075.pt") == _sha(v1)
+    alt = d / artifact_sync.versioned_name("slim_step_00000075.pt", _sha(v2))
+    assert alt.name == f"slim_step_00000075.{_sha(v2)[:12]}.pt" and _sha(alt) == _sha(v2)
+    # Raw protocol: a different version of a committed ckpt is refused at every step
+    h2 = _sha(v2)
+    q = f"run=runK&category=ckpt&name=slim_step_00000075.pt&total=300000&sha256={h2}"
+    body = v2.read_bytes()[:1000]
+    assert _post(base, f"/upload_chunk?{q}&offset=0&chunk_sha256={hashlib.sha256(body).hexdigest()}", body) == 409
+
+
+def test_committed_check_uses_on_disk_size_not_just_metadata(tmp_path, receiver):
+    # Codex M3 R1 #1: metadata alone must not vouch for a file whose bytes changed (crash / truncation).
+    base, data_dir, _, _, _ = receiver
+    f = _rand_file(tmp_path / "slim_step_00000100.pt", 500_000, seed=42)
+    assert artifact_sync.upload_file(f, "runL", "ckpt", base_url=base, token=_TOKEN)
+    stored = data_dir / "files" / "runL" / "ckpt" / f.name
+    stored.write_bytes(stored.read_bytes()[:1000])  # truncated on the VPS
+    listing = json.loads(_direct().open(f"{base}/api/files?run=runL&key={_VIEW}").read())["files"]
+    assert listing == []  # not advertised as committed
+    assert artifact_sync.upload_file(f, "runL", "ckpt", base_url=base, token=_TOKEN)  # re-uploaded, not "already there"
+    assert _sha(stored) == _sha(f)
+
+
+def test_client_rejects_200_replies_that_do_not_follow_the_protocol(tmp_path):
+    # Codex M3 R1 #2: e.g. a proxy login page answering 200 must never count as a verified upload.
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Liar(BaseHTTPRequestHandler):
+        def _ok(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            body = b"<html>please log in</html>"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = _ok
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Liar)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        f = _rand_file(tmp_path / "slim_step_00000001.pt", 2000, seed=43)
+        assert artifact_sync.upload_file_digest(f, "runM", "ckpt", base_url=f"http://127.0.0.1:{srv.server_address[1]}", token="t") is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_file_api_requires_a_view_key(tmp_path, monkeypatch):
+    # Codex M3 R1 #8: without AUTOTAVERN_VIEW_TOKEN the checkpoint listing/download must stay closed.
+    mod = _load_script("dashboard_receiver")
+    srv = mod.create_server("127.0.0.1", 0, tmp_path / "vps", _TOKEN, "")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        for path in ("/api/files", "/files/runA/ckpt/x.pt"):
+            with pytest.raises(urllib.error.HTTPError) as ei:
+                _direct().open(base + path)
+            assert ei.value.code == 403
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_concurrent_chunks_cannot_jointly_breach_the_disk_floor(tmp_path, monkeypatch):
+    # Codex M3 R1 #9: two simultaneous chunks must not both pass a free-space check meant for one.
+    import time as _time
+
+    mod = _load_script("dashboard_receiver")
+    floor = 5 << 30
+
+    def _usage(_p):
+        _time.sleep(0.3)  # widen the check window
+        free = floor + (3 << 19)  # room for one 1 MiB chunk, not two
+        return (free * 2, free, free)
+
+    srv = mod.create_server("127.0.0.1", 0, tmp_path / "vps", _TOKEN, _VIEW, disk_usage_fn=_usage,
+                            notify_fn=lambda *a, **k: None)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    codes: list[int] = []
+
+    def _one(i):
+        body = bytes([i]) * (1 << 20)
+        h = hashlib.sha256(body).hexdigest()
+        q = f"run=runN&category=resources&name=f{i}.bin&total={len(body)}&sha256={h}&offset=0&chunk_sha256={h}"
+        codes.append(_post(base, f"/upload_chunk?{q}", body))
+
+    try:
+        ts = [threading.Thread(target=_one, args=(i,)) for i in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+        assert sorted(codes) == [200, 507]
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 @pytest.mark.parametrize(
@@ -382,3 +495,116 @@ def test_background_sync_dedupes_queued_jobs_and_drains():
         assert ran == ["a1", "b1", "a2"]
     finally:
         bg.close()
+
+
+def test_growing_log_resumes_its_cut_off_prefix_before_newer_versions(tmp_path, receiver, monkeypatch):
+    # Codex M3 R1 #7: on a flaky link a growing metrics.jsonl must still reach a committed copy.
+    base, data_dir, _, _, _ = receiver
+    run_dir = tmp_path / "runs" / "runP"
+    m = _rand_file(run_dir / "metrics.jsonl", 3 * 4096, seed=50)
+    real_send = artifact_sync._send_chunk
+    calls = {"n": 0, "fail_at": 2}
+
+    def _send(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == calls["fail_at"]:
+            raise ConnectionError("drop")
+        return real_send(*a, **kw)
+
+    monkeypatch.setattr(artifact_sync, "_send_chunk", _send)
+    cache: dict = {}
+    kw = dict(base_url=base, token=_TOKEN, chunk_bytes=4096)
+    assert artifact_sync.sync_run_files(run_dir, "runP", cache, **kw) == {"metrics/metrics.jsonl": False}
+    first_prefix = m.read_bytes()
+    with open(m, "ab") as fh:
+        fh.write(b"x" * 4096)  # the log grows while the link is down
+    calls.update(n=0, fail_at=-1)
+    assert artifact_sync.sync_run_files(run_dir, "runP", cache, **kw) == {"metrics/metrics.jsonl": True}
+    # 2 chunks finish the old 3-chunk prefix (1 was already on the VPS), then 4 chunks for the new version
+    assert calls["n"] == 2 + 4
+    assert (data_dir / "files" / "runP" / "metrics" / "metrics.jsonl").read_bytes() == m.read_bytes()
+    assert len(first_prefix) == 3 * 4096
+
+
+def test_closed_background_sync_drops_queued_jobs_and_slim_sync_stops(tmp_path):
+    # Codex M3 R1 #6: after close(), queued work must not run and a running job must not mark/prune.
+    gate, started = threading.Event(), threading.Event()
+    ran: list[str] = []
+    bg = artifact_sync.BackgroundSync()
+    bg.submit("a", lambda: (started.set(), gate.wait(5), ran.append("a")))
+    bg.submit("b", lambda: ran.append("b"))
+    assert started.wait(5)
+    bg.close()
+    gate.set()
+    assert bg.submit("c", lambda: ran.append("c")) is False
+    bg._thread.join(5)
+    assert ran == ["a"]
+
+    class _Mgr:
+        marked: list = []
+        pruned = False
+
+        def slim_paths(self):
+            return [tmp_path / "slim_step_00000001.pt"]
+
+        def is_uploaded(self, p):
+            return False
+
+        def mark_uploaded(self, p, d):
+            self.marked.append(p)
+
+        def prune_slim(self, keep):
+            self.pruned = True
+
+    mgr = _Mgr()
+    assert artifact_sync.sync_slim_checkpoints(mgr, "runQ", 1, should_stop=lambda: True) == []
+    assert mgr.marked == [] and mgr.pruned is False
+
+
+def test_pull_counts_unreadable_listing_as_failure_and_keeps_local_files(tmp_path, receiver):
+    # Codex M3 R1 #16: a listing error must not look like "nothing to pull" nor trigger a legacy overwrite.
+    base, data_dir, _, _, _ = receiver
+    (data_dir / "runR.metrics.jsonl").write_bytes(b"old legacy\n")
+    out = tmp_path / "local_runs"
+    local = out / "runR" / "metrics" / "metrics.jsonl"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"newer local copy\n")
+    pull = _load_script("pull_vps_data")
+    stats = pull.main(["--base-url", base, "--view-key", "WRONG", "--run", "runR", "--what", "metrics", "--out-dir", str(out)])
+    assert stats["failed"] == 1 and stats["downloaded"] == 0
+    assert local.read_bytes() == b"newer local copy\n"
+
+
+def test_run_training_retries_leftover_slims_even_when_saving_hits_quota(tmp_path, receiver, monkeypatch, tiny_model_cfg):
+    # Codex M3 R1 #4: slims left unuploaded by an earlier launch are retried at startup / on DiskGuardError.
+    import torch
+
+    from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
+    from autotavern_rl.ppo_train import run_training
+
+    base, data_dir, _, _, _ = receiver
+    monkeypatch.setenv("AUTOTAVERN_DASHBOARD_PUSH_URL", f"{base}/upload")
+    monkeypatch.setenv("AUTOTAVERN_DASHBOARD_TOKEN", _TOKEN)
+    run_dir = tmp_path / "runs" / "leftover"
+    mgr = CheckpointManager(run_dir, max_runs_gb=2.0, min_free_gb=0.001)
+    old = mgr.save_slim(7, {"w": torch.ones(3)}, {}, {"iteration": 7})
+
+    def _full(*a, **k):
+        raise DiskGuardError("runs/ quota full")
+
+    monkeypatch.setattr(CheckpointManager, "save_slim", _full)
+    run_training(tiny_model_cfg, _tiny_train_cfg(total_iterations=2), run_dir, device_override="cpu")
+    assert _sha(data_dir / "files" / "leftover" / "ckpt" / old.name) == _sha(old)
+    assert CheckpointManager(run_dir, max_runs_gb=2.0, min_free_gb=0.001).is_uploaded(old)
+
+
+def test_run_training_survives_sync_setup_errors(tmp_path, monkeypatch, tiny_model_cfg):
+    # Codex M3 R1 #5: an exception while resolving the upload endpoint must not crash rank 0.
+    from autotavern_rl.ppo_train import run_training
+
+    def _boom():
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad .env.vps.local")
+
+    monkeypatch.setattr(artifact_sync, "is_configured", _boom)
+    metrics = run_training(tiny_model_cfg, _tiny_train_cfg(total_iterations=1), tmp_path / "runs" / "boom", device_override="cpu")
+    assert len(metrics.read_text(encoding="utf-8").splitlines()) == 1

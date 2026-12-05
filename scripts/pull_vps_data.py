@@ -134,17 +134,25 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def list_vps_files(base_url: str, view_key: str, run: str | None = None, no_proxy: bool = True) -> list[dict[str, Any]]:
+def list_vps_files(
+    base_url: str, view_key: str, run: str | None = None, no_proxy: bool = True
+) -> list[dict[str, Any]] | None:
+    """Committed artifacts on the VPS, or None if the listing could not be read (old receiver, auth, network)."""
     params = {}
     if run:
         params["run"] = run
     if view_key:
         params["key"] = view_key
     qs = f"?{urllib.parse.urlencode(params)}" if params else ""
-    raw = _fetch_bytes(_make_opener(no_proxy=no_proxy), f"{base_url}/api/files{qs}")
-    if raw is None:
-        return []
-    return list(json.loads(raw.decode("utf-8")).get("files") or [])
+    try:
+        raw = _fetch_bytes(_make_opener(no_proxy=no_proxy), f"{base_url}/api/files{qs}")
+        if raw is None:
+            return None
+        files = json.loads(raw.decode("utf-8")).get("files")
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, AttributeError) as exc:
+        print(f"[pull_vps_data] cannot read /api/files: {exc}", file=sys.stderr)
+        return None
+    return list(files) if isinstance(files, list) else None
 
 
 def _download_verified(
@@ -192,7 +200,13 @@ def pull_artifacts(
         return stats
     opener = _make_opener(no_proxy=no_proxy)
     key_qs = f"?key={urllib.parse.quote(view_key, safe='')}" if view_key else ""
-    files = [f for f in list_vps_files(base_url, view_key, run_name, no_proxy) if f.get("run") == run_name]
+    listing = list_vps_files(base_url, view_key, run_name, no_proxy)
+    if listing is None:
+        # Unknown VPS state: count as failure and leave local copies alone (no legacy fallback overwrite).
+        print(f"[pull_vps_data] {run_name}: file listing unavailable (is the M3 receiver deployed?)", file=sys.stderr)
+        stats["failed"] += 1
+        return stats
+    files = [f for f in listing if isinstance(f, dict) and f.get("run") == run_name]
     q_run = urllib.parse.quote(run_name, safe="")
     for cat in what:
         entries = [f for f in files if f.get("category") == cat]
@@ -266,7 +280,7 @@ def main(argv: list[str] | None = None) -> dict[str, int] | None:
             out_root = Path(data_root) / "runs"
         targets = list(args.run)
         if args.all:
-            names = {str(f.get("run")) for f in list_vps_files(base_url, view_key, None, no_proxy)}
+            names = {str(f.get("run")) for f in (list_vps_files(base_url, view_key, None, no_proxy) or [])}
             names |= {str(r.get("run_name")) for r in list_vps_runs(base_url, view_key, no_proxy=no_proxy)}
             targets = sorted(n for n in names if _safe_component(n))
         if not targets:

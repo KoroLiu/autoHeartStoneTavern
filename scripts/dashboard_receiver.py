@@ -66,6 +66,21 @@ def safe_file_target(data_dir: Path, run: str, category: str, name: str) -> Path
     return data_dir / "files" / run / category / name
 
 
+IMMUTABLE_CATEGORIES = frozenset({"ckpt"})  # a committed checkpoint is never replaced by different bytes
+
+
+def _committed_sha(target: Path, meta_path: Path) -> str | None:
+    """sha256 of the committed file, only if its metadata exists AND the on-disk size still matches."""
+    meta = _read_json(meta_path) or {}
+    sha = meta.get("sha256")
+    try:
+        if isinstance(sha, str) and target.is_file() and target.stat().st_size == int(meta.get("size", -1)):
+            return sha
+    except (OSError, TypeError, ValueError):
+        return None
+    return None
+
+
 def _state_paths(target: Path) -> tuple[Path, Path, Path]:
     d, n = target.parent, target.name
     return d / f".{n}.part", d / f".{n}.part.json", d / f".{n}.meta.json"
@@ -459,9 +474,20 @@ def make_handler(
         with file_locks_guard:
             return file_locks.setdefault(str(target), threading.Lock())
 
-    def _disk_too_low(incoming: int) -> tuple[bool, float]:
-        free = float(disk_usage_fn(data_dir)[2])
-        return (free - incoming) < float(min_free_bytes), free
+    inflight = {"bytes": 0}
+
+    def _reserve_disk(incoming: int) -> tuple[bool, float]:
+        """Atomically check the free-space floor counting other in-flight chunk writes; reserve on success."""
+        with file_locks_guard:
+            free = float(disk_usage_fn(data_dir)[2])
+            if (free - inflight["bytes"] - incoming) < float(min_free_bytes):
+                return False, free
+            inflight["bytes"] += incoming
+            return True, free
+
+    def _release_disk(incoming: int) -> None:
+        with file_locks_guard:
+            inflight["bytes"] = max(0, inflight["bytes"] - incoming)
 
     def _maybe_disk_alert(free: float) -> None:
         now = time.monotonic()
@@ -522,9 +548,12 @@ def make_handler(
                 return
             part, part_meta, meta = _state_paths(target)
             with _file_lock(target):
-                done = _read_json(meta) or {}
-                if target.exists() and done.get("sha256") == sha and int(done.get("size", -1)) == total:
-                    self._send_json(HTTPStatus.OK, {"committed": True, "offset": total})
+                done_sha = _committed_sha(target, meta)
+                if done_sha == sha:
+                    self._send_json(HTTPStatus.OK, {"committed": True, "offset": total, "sha256": sha, "size": total})
+                    return
+                if done_sha is not None and self._q(qs, "category") in IMMUTABLE_CATEGORIES:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "immutable", "committed_sha256": done_sha})
                     return
                 pm = _read_json(part_meta) or {}
                 offset = part.stat().st_size if part.exists() else 0
@@ -553,13 +582,23 @@ def make_handler(
             if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), chunk_sha):
                 self._send(HTTPStatus.BAD_REQUEST, b"Chunk sha256 mismatch\n")
                 return
-            too_low, free = _disk_too_low(len(body))
-            if too_low:
+            ok_disk, free = _reserve_disk(len(body))
+            if not ok_disk:
                 _maybe_disk_alert(free)
                 self._send(HTTPStatus.INSUFFICIENT_STORAGE, b"VPS disk free space below floor\n")
                 return
-            part, part_meta, _ = _state_paths(target)
+            try:
+                self._write_chunk(target, qs, sha, offset, total, body)
+            finally:
+                _release_disk(len(body))
+
+        def _write_chunk(self, target: Path, qs: dict[str, list[str]], sha: str, offset: int, total: int, body: bytes) -> None:
+            part, part_meta, meta = _state_paths(target)
             with _file_lock(target):
+                done_sha = _committed_sha(target, meta)
+                if done_sha is not None and done_sha != sha and self._q(qs, "category") in IMMUTABLE_CATEGORIES:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "immutable", "committed_sha256": done_sha})
+                    return
                 target.parent.mkdir(parents=True, exist_ok=True)
                 pm = _read_json(part_meta) or {}
                 if pm.get("sha256") != sha or int(pm.get("total", -1)) != total:
@@ -586,13 +625,17 @@ def make_handler(
                 return
             part, part_meta, meta = _state_paths(target)
             with _file_lock(target):
-                done = _read_json(meta) or {}
+                done_sha = _committed_sha(target, meta)
                 pm = _read_json(part_meta)
                 if pm is None or not part.exists():
-                    if target.exists() and done.get("sha256") == sha:
-                        self._send_json(HTTPStatus.OK, {"committed": True})  # idempotent re-commit
+                    if done_sha == sha:  # idempotent re-commit, verified against the on-disk size
+                        size = target.stat().st_size
+                        self._send_json(HTTPStatus.OK, {"committed": True, "sha256": sha, "size": size})
                     else:
                         self._send(HTTPStatus.CONFLICT, b"No matching partial upload\n")
+                    return
+                if done_sha is not None and done_sha != sha and self._q(qs, "category") in IMMUTABLE_CATEGORIES:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "immutable", "committed_sha256": done_sha})
                     return
                 if pm.get("sha256") != sha or part.stat().st_size != int(pm.get("total", -1)):
                     self._send(HTTPStatus.CONFLICT, b"Partial upload incomplete or for another version\n")
@@ -603,10 +646,14 @@ def make_handler(
                     part_meta.unlink(missing_ok=True)
                     self._send(HTTPStatus.UNPROCESSABLE_ENTITY, b"Whole-file sha256 mismatch; upload discarded\n")
                     return
+                # Drop the old metadata BEFORE swapping content: a crash between the two steps then leaves a
+                # file without metadata (= not committed, re-uploaded) instead of new bytes under an old sha256.
+                meta.unlink(missing_ok=True)
                 os.replace(part, target)
-                _atomic_write_json(meta, {"sha256": sha, "size": target.stat().st_size, "mtime": time.time()})
+                size = target.stat().st_size
+                _atomic_write_json(meta, {"sha256": sha, "size": size, "mtime": time.time()})
                 part_meta.unlink(missing_ok=True)
-            self._send_json(HTTPStatus.OK, {"committed": True})
+            self._send_json(HTTPStatus.OK, {"committed": True, "sha256": sha, "size": size})
 
         def _serve_file(self, rel: str) -> None:
             parts = rel.split("/")
@@ -641,6 +688,10 @@ def make_handler(
             if not self._check_view_auth(qs):
                 self._send(HTTPStatus.UNAUTHORIZED, b"Unauthorized\n")
                 return
+            if parsed.path == "/api/files" or parsed.path.startswith("/files/"):
+                if not view_token:  # never expose checkpoints without a view key configured
+                    self._send(HTTPStatus.FORBIDDEN, b"File API disabled: set AUTOTAVERN_VIEW_TOKEN\n")
+                    return
             if parsed.path == "/api/files":
                 run_q = self._q(qs, "run") or None
                 self._send(

@@ -1059,8 +1059,28 @@ def run_training(
     # the rollout/update loop. Upload failures only warn; unuploaded slims are simply kept and retried.
     sync_worker: artifact_sync.BackgroundSync | None = None
     sync_cache: dict[str, tuple[int, int]] = {}
-    if rank == 0 and artifact_sync.is_configured():
-        sync_worker = artifact_sync.BackgroundSync()
+    if rank == 0:
+        try:
+            if artifact_sync.is_configured():
+                sync_worker = artifact_sync.BackgroundSync()
+        except Exception as exc:  # bad URL / unreadable .env.vps.local must not take rank 0 down
+            print(f"[artifact_sync] disabled (non-fatal): {type(exc).__name__}: {exc}", flush=True)
+            sync_worker = None
+
+    def _submit_slim_sync() -> None:
+        # Upload every not-yet-uploaded slim on the background thread, mark the VPS-verified sha256, then
+        # prune; pruning only happens there so two threads never delete/hash the same files.
+        if sync_worker is not None:
+            sync_worker.submit(
+                "slim",
+                lambda: artifact_sync.sync_slim_checkpoints(
+                    ckpt_mgr, run_dir.name, train_cfg.keep_slim, should_stop=sync_worker.cancelled.is_set
+                ),
+            )
+
+    # Slims left unuploaded by an earlier launch (VPS outage) are retried right away, not only after the
+    # next successful save: a full runs/ quota could otherwise block that save forever.
+    _submit_slim_sync()
 
     def _safe_save_rank0(step_iter: int) -> None:
         if rank != 0:
@@ -1106,16 +1126,12 @@ def run_training(
             )
             print(f"[ppo_train] Saved slim checkpoint: {saved.name}", flush=True)
             if sync_worker is not None:
-                # Upload every not-yet-uploaded slim on the background thread, mark the VPS-verified sha256,
-                # then prune; pruning only happens there so two threads never delete/hash the same files.
-                sync_worker.submit(
-                    "slim",
-                    lambda: artifact_sync.sync_slim_checkpoints(ckpt_mgr, run_dir.name, train_cfg.keep_slim),
-                )
+                _submit_slim_sync()
             else:
                 ckpt_mgr.prune_slim(train_cfg.keep_slim)  # nothing is ever marked uploaded -> deletes nothing
         except DiskGuardError as exc:
             print(f"[ppo_train] DiskGuardError on rank 0 while saving slim step {step_iter}: {exc}", flush=True)
+            _submit_slim_sync()  # quota full of unuploaded slims: uploading + pruning them frees the space
 
     def _refresh_dashboard_rank0() -> None:
         if rank != 0:

@@ -151,6 +151,81 @@ def _prefix_sha256(path: Path, size: int) -> str:
     return h.hexdigest()
 
 
+def versioned_name(name: str, sha256: str) -> str:
+    """`slim_step_00000075.pt` + sha -> `slim_step_00000075.<sha[:12]>.pt` (used when a different checkpoint
+    already owns the plain name on the VPS; checkpoints there are immutable)."""
+    stem, dot, suffix = name.rpartition(".")
+    return f"{stem}.{sha256[:12]}.{suffix}" if dot and stem else f"{name}.{sha256[:12]}"
+
+
+class _ProtocolError(RuntimeError):
+    """The server answered 200 but not with the expected protocol fields (proxy page, old receiver, ...)."""
+
+
+def _upload_once(
+    opener: urllib.request.OpenerDirector,
+    base: str,
+    tok: str,
+    path: Path,
+    run: str,
+    category: str,
+    remote_name: str,
+    size: int,
+    sha: str,
+    chunk: int,
+    timeout_s: float,
+) -> str:
+    """One upload attempt under `remote_name`. Returns "ok", "immutable" (ckpt name taken by other bytes)
+    or "fail". Every 200 response is checked field by field; anything unexpected counts as failure."""
+    params = {"run": run, "category": category, "name": remote_name, "total": size, "sha256": sha}
+    code, st = _request(opener, "GET", f"{base}/upload_status?{urllib.parse.urlencode(params)}", tok, None, timeout_s)
+    if code == 409 and st.get("error") == "immutable":
+        return "immutable"
+    if code != 200:
+        print(f"[artifact_sync] {remote_name}: upload_status HTTP {code}", flush=True)
+        return "fail"
+    committed, offset = st.get("committed"), st.get("offset")
+    if not isinstance(committed, bool) or not isinstance(offset, int) or not (0 <= offset <= size):
+        raise _ProtocolError(f"bad upload_status response {st!r}")
+    if committed:
+        if st.get("sha256") != sha or st.get("size") != size:
+            raise _ProtocolError(f"upload_status claims committed with {st!r}")
+        return "ok"
+    resyncs = 0
+    first = True  # an empty file still needs one (empty) chunk to create its .part
+    with open(path, "rb") as f:
+        while offset < size or (size == 0 and first):
+            first = False
+            want = min(chunk, size - offset)
+            f.seek(offset)
+            data = f.read(want)
+            if len(data) != want:
+                raise OSError(f"{path} shrank during upload")
+            code, resp = _send_chunk(opener, base, tok, params, offset, data, timeout_s)
+            if code == 409 and resp.get("error") == "immutable":
+                return "immutable"
+            if code == 409 and resyncs < _MAX_RESYNCS and isinstance(resp.get("offset"), int):
+                resyncs += 1
+                offset = int(resp["offset"])
+                continue
+            if code != 200:
+                print(f"[artifact_sync] {remote_name}: upload_chunk @{offset} HTTP {code}", flush=True)
+                return "fail"
+            if resp.get("offset") != offset + len(data):
+                raise _ProtocolError(f"upload_chunk acknowledged {resp!r}, expected offset {offset + len(data)}")
+            offset += len(data)
+    commit_q = {"run": run, "category": category, "name": remote_name, "sha256": sha}
+    code, resp = _request(opener, "POST", f"{base}/upload_commit?{urllib.parse.urlencode(commit_q)}", tok, b"", timeout_s)
+    if code == 409 and resp.get("error") == "immutable":
+        return "immutable"
+    if code != 200:
+        print(f"[artifact_sync] {remote_name}: upload_commit HTTP {code}", flush=True)
+        return "fail"
+    if resp.get("committed") is not True or resp.get("sha256") != sha or resp.get("size") != size:
+        raise _ProtocolError(f"upload_commit acknowledged {resp!r}")
+    return "ok"
+
+
 def upload_file_digest(
     path: Path,
     run: str,
@@ -160,11 +235,16 @@ def upload_file_digest(
     token: str | None = None,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     timeout_s: float = 120.0,
+    size: int | None = None,
 ) -> str | None:
     """Upload `path` and return the sha256 the VPS verified on commit, or None on any failure.
 
-    The file's size is snapshotted first and only that prefix is hashed and sent, so an append-only file
-    (metrics.jsonl, resources.jsonl) that grows during the upload still commits a consistent copy.
+    Only the first `size` bytes are hashed and sent (default: the size seen at start), so an append-only
+    file (metrics.jsonl, resources.jsonl) that grows during or between attempts still commits a consistent
+    copy, and a retry with the same `size` resumes the same partial upload. A success requires the server
+    to echo the expected offsets and the committed sha256/size; any other reply keeps the local file.
+    If a *different* checkpoint already owns the name on the VPS (ckpt is immutable there, e.g. a step
+    replayed after resume), this copy is stored under `versioned_name()` instead of overwriting it.
     """
     path = Path(path)
     if not _valid_run(run) or category not in CATEGORIES or not _valid_name(path.name):
@@ -175,43 +255,20 @@ def upload_file_digest(
         return None
     chunk = max(1, min(int(chunk_bytes), _MAX_CHUNK_BYTES))
     try:
-        size = path.stat().st_size
-        sha = _prefix_sha256(path, size)
-        params = {"run": run, "category": category, "name": path.name, "total": size, "sha256": sha}
+        cur = path.stat().st_size
+        n = cur if size is None else int(size)
+        if not (0 <= n <= cur):
+            raise OSError(f"{path} is smaller ({cur}) than the requested prefix ({n})")
+        sha = _prefix_sha256(path, n)
         opener = _opener()
-        code, st = _request(opener, "GET", f"{base}/upload_status?{urllib.parse.urlencode(params)}", tok, None, timeout_s)
-        if code != 200:
-            print(f"[artifact_sync] {path.name}: upload_status HTTP {code}", flush=True)
-            return None
-        if st.get("committed"):
-            return sha
-        offset = int(st.get("offset", 0))
-        resyncs = 0
-        first = True  # an empty file still needs one (empty) chunk to create its .part
-        with open(path, "rb") as f:
-            while offset < size or (size == 0 and first):
-                first = False
-                want = min(chunk, size - offset)
-                f.seek(offset)
-                data = f.read(want)
-                if len(data) != want:
-                    raise OSError(f"{path} shrank during upload")
-                code, resp = _send_chunk(opener, base, tok, params, offset, data, timeout_s)
-                if code == 409 and resyncs < _MAX_RESYNCS:
-                    resyncs += 1
-                    offset = int(resp.get("offset", 0))
-                    continue
-                if code != 200:
-                    print(f"[artifact_sync] {path.name}: upload_chunk @{offset} HTTP {code}", flush=True)
-                    return None
-                offset = int(resp.get("offset", offset + len(data)))
-        commit_q = {"run": run, "category": category, "name": path.name, "sha256": sha}
-        code, _ = _request(opener, "POST", f"{base}/upload_commit?{urllib.parse.urlencode(commit_q)}", tok, b"", timeout_s)
-        if code != 200:
-            print(f"[artifact_sync] {path.name}: upload_commit HTTP {code}", flush=True)
-            return None
-        return sha
-    except Exception as exc:  # network drop, timeout, file vanished: never raise into the caller
+        name = path.name
+        outcome = _upload_once(opener, base, tok, path, run, category, name, n, sha, chunk, timeout_s)
+        if outcome == "immutable":
+            name = versioned_name(path.name, sha)
+            print(f"[artifact_sync] {path.name}: VPS holds different bytes under this name; uploading as {name}", flush=True)
+            outcome = _upload_once(opener, base, tok, path, run, category, name, n, sha, chunk, timeout_s)
+        return sha if outcome == "ok" else None
+    except Exception as exc:  # network drop, timeout, protocol mismatch, file vanished: never raise
         print(f"[artifact_sync] {path.name}: upload failed (will retry later): {type(exc).__name__}: {exc}", flush=True)
         return None
 
@@ -256,11 +313,14 @@ class BackgroundSync:
     def __init__(self, name: str = "artifact-sync") -> None:
         self._q: queue.Queue[tuple[str, Callable[[], Any]] | None] = queue.Queue()
         self._queued: set[str] = set()
+        self.cancelled = threading.Event()
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
 
     def submit(self, key: str, fn: Callable[[], Any]) -> bool:
+        if self.cancelled.is_set():
+            return False
         with self._lock:
             if key in self._queued:
                 return False
@@ -277,6 +337,8 @@ class BackgroundSync:
                 key, fn = item
                 with self._lock:
                     self._queued.discard(key)
+                if self.cancelled.is_set():
+                    continue  # closed: drop queued work instead of touching local files
                 try:
                     fn()
                 except Exception as exc:
@@ -294,10 +356,14 @@ class BackgroundSync:
         return True
 
     def close(self) -> None:
+        """Cancel queued jobs; a running job stops before its next local mark/prune (see `should_stop`)."""
+        self.cancelled.set()
         self._q.put(None)
 
 
-def sync_slim_checkpoints(ckpt_mgr: Any, run: str, keep: int, **kwargs: Any) -> list[Path]:
+def sync_slim_checkpoints(
+    ckpt_mgr: Any, run: str, keep: int, should_stop: Callable[[], bool] = lambda: False, **kwargs: Any
+) -> list[Path]:
     """Upload every slim checkpoint not yet marked uploaded, mark verified ones, then prune old uploaded ones.
 
     Retrying all unmarked slims (not just the newest) means a transient VPS outage heals at the next save.
@@ -305,18 +371,21 @@ def sync_slim_checkpoints(ckpt_mgr: Any, run: str, keep: int, **kwargs: Any) -> 
     """
     done: list[Path] = []
     for p in ckpt_mgr.slim_paths():
+        if should_stop():
+            return done
         try:
             if ckpt_mgr.is_uploaded(p):
                 continue
         except OSError:
             continue
         digest = upload_file_digest(p, run, "ckpt", **kwargs)
-        if digest is None:
+        if digest is None or should_stop():
             continue
         ckpt_mgr.mark_uploaded(p, digest)
         done.append(p)
         print(f"[artifact_sync] uploaded {p.name} ({digest[:12]})", flush=True)
-    ckpt_mgr.prune_slim(keep)
+    if not should_stop():
+        ckpt_mgr.prune_slim(keep)
     return done
 
 
@@ -343,10 +412,21 @@ def sync_run_files(run_dir: Path, run: str, cache: dict[str, tuple[int, int]], *
         sig = (int(st.st_size), int(st.st_mtime_ns))
         if cache.get(str(p)) == sig:
             continue
-        ok = upload_file(p, run, cat, **kwargs)
+        key_pending = f"pending:{p}"
+        pending = cache.get(key_pending)
+        if pending is not None and pending[0] <= sig[0]:
+            # A previous attempt was cut off: finish that exact prefix first (resumes its VPS .part), so a
+            # growing log on a flaky link still gets a committed copy instead of restarting from zero.
+            if upload_file_digest(p, run, cat, size=pending[0], **kwargs) is None:
+                out[f"{cat}/{p.name}"] = False
+                continue
+        cache.pop(key_pending, None)
+        ok = upload_file_digest(p, run, cat, size=sig[0], **kwargs) is not None
         out[f"{cat}/{p.name}"] = ok
         if ok:
             cache[str(p)] = sig
+        else:
+            cache[key_pending] = (sig[0], 0)
     return out
 
 
