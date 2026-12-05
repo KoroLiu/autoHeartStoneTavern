@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-05（Stage 2A M4 完成）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-05（Stage 2A M4 合并、node01 smoke 通过）。
 > 读完本文件后，再读 `AGENTS.md`、当前阶段的设计文档和计划（见第 2 节）。
 
 ---
@@ -24,7 +24,7 @@
 | M1 | 溯源清单、统计工具、R2 拆分 TavernBench、逐回合诊断 | 已合并（PR #10） |
 | M2 | 训练核心修正、监控字段、资源采样、精简 checkpoint | 已合并（PR #12），node01 20 轮试跑通过 |
 | M3 | VPS 分块上传与增量拉取、4 卡调度与副任务 | 已合并（PR #13），VPS 接收端已部署，旧 checkpoint 已全部上传并核对 sha256 |
-| M4 | 对手库（R1-v0 相对阶梯）、R1 评估、R3 版本互打、评估套件 | PR #14（合并后在 node01 做 smoke：生成库 → L-600 三把尺子小规模试跑） |
+| M4 | 对手库（R1-v0 相对阶梯）、R1 评估、R3 版本互打、评估套件 | 已合并（PR #14）；node01 已生成 R1-v0 库（`$AUTOTAVERN_ROOT/data/r1v0/`）与 R3 留出参照池（`$AUTOTAVERN_ROOT/data/r3_pool/`）；L-600 三把尺子 smoke 全通 |
 | **M5** | 耗时剖析、node01 手册、4 个基线 checkpoint 的正式复评 | **下一个**（计划 Task 15） |
 
 ---
@@ -100,12 +100,14 @@ PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"; export PYTHONPATH="$
 6. **评估要看置信区间**：L-575 和 L-600 只差 25 轮，TavernBench 决策题准确率就差了 4 个百分点。不要拿单个 checkpoint、单次小样本下结论。
 7. **审阅会越滚越多**：M1 曾经审了 6 轮，原因是计划写"修到 GO 为止"，没有上限。现在按第 3 节的上限执行。
 8. **子会话或后台任务可能停在"等结果"不动**：看到停住就提醒它继续。
+9. **R1-v0 阶梯倍率可能太陡**（2026-12-05 L-600 smoke，每档仅 16 局、随机采样）：T0 2.00、T1 1.25、T2 1.94、T3 3.31、T4 7.00（95% 区间 5.9～7.8）。T4 对 L-600 几乎全输。好的顶档应是"现在打不过、训练后有望追上"。等 M5 正式复评（每档 512 局）后再决定是否改倍率（候选 1 / 1.4 / 1.9 / 2.6）；改倍率等于换尺子，新旧结果不能混比。
 
 ---
 
 ## 6. 下一步
 
 ### M5（计划 Task 15）——下一个由 Antigravity 做
+- 前置已就绪：R1-v0 库、相对阶梯曲线、R3 留出参照池都已在 node01 生成（路径见第 1 节 M4 行），正式复评直接复用，不要重新生成库（否则种子和条目会变）。
 - 写 `scripts/profile_iter.py`（耗时剖析）、`docs/runbooks/stage2a-node01.md`（node01 操作手册），以及 `results/stage2a_baselines/README.md`。
 - 在 node01 上（Koro 执行）：
   1. 正式规模复评 S-200、L-575、L-600、rung1_v2-875：`eval_suite --seedset accept --r1-games 512 --r3-tables 256 --r2 network,lookahead`，用 `run_side_worker.sh` 启动；
