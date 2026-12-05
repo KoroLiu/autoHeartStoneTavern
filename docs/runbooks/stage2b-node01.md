@@ -18,7 +18,7 @@ PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"; export PYTHONPATH="$
 运行守则（`configs/lab_guard.yaml` 与 `docs/HANDOFF.md` §4、§5）：
 - **精度决策（已锁定）**：基于 B1 四格实测（`results/stage2b_b1/precision_bench.json`），Stage 2B 全部 18M 主线、对照与 small 消融均锁定 `precision: fp32`、`allow_tf32: false`、`compile: false`（`fp32_eager`）。
 - **用卡上限与配比**：本用户最多同时占 4 张 GPU，启动前连续两次、间隔 30 秒确认无外来进程；18M 主线 Run 1 使用 **4 卡**（`n_games_per_rank=32`，每轮精确对齐 65,536 决策 = 8 个全局 8,192 minibatch，与 2 卡批大小语义严格一致）。主线占满 4 卡期间，副卡评估/消融会自动排队并在主线结束后启动；若需并发跑副任务，请改以 2 卡启动主线（`n_games_per_rank=32` 或 `64` 均保持全局 65,536 上限）。
-- **副任务命令约束（见 `docs/HANDOFF.md` §5 第 11 条）**：`scripts/run_side_worker.sh` 内部通过 `shlex.split` + `Popen(shell=False)` 启动，**禁止**在 `"<命令>"` 中直接写 `&&`、`||`、`;`、`|`、`>` 等 shell 操作符（`lab_guard.py` 会直接拦截报错）；多步命令须先写进 `/tmp/xxx.sh` 再传 `"bash /tmp/xxx.sh"`。
+- **副任务命令约束**：`scripts/run_side_worker.sh` 的 `"<命令>"` 禁写未引号包裹的 shell 操作符（多步命令须写脚本传 `"bash /tmp/xxx.sh"`），规则与机制见 `docs/HANDOFF.md` §5 第 11 条。
 - **留出参照隔离**：`HELD_OUT = ("S-200", "L-575", "rung1_v2-875")` 严禁进入训练快照池或 2C 训练库。
 
 ---
