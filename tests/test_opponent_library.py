@@ -154,11 +154,54 @@ def test_injection_failure_falls_back_and_counts(real_entries, monkeypatch):
             return self._inner.save(i)
 
         def load(self, i, s):
-            raise ValueError("engine rejected state")
+            if s != before:
+                raise ValueError("engine rejected state")
+            self._inner.load(i, s)
 
     info = ctl.on_turn_start(_Rejecting(env), 0, seats=list(range(1, 8)), turn=2)
     assert info["injected"] is False and ctl.inject_fail == 1
     assert env.save(0) == before
+
+
+def test_failed_restore_after_rejected_injection_aborts(real_entries):  # Codex R1 #13
+    env = taverngym.BatchEnv(n_games=1, seed=SEEDSET_SMOKE, controlled=tuple(range(8)), threads=1)
+    ctl = LibrarySeatController(group_by_turn(real_entries), curve={t: 30.0 * t for t in range(1, 16)}, sigma=0.0, seed=0)
+    _play_until_turn(env, 2, ctl)
+
+    class _Broken:
+        def save(self, i):
+            return env.save(i)
+
+        def load(self, i, s):
+            raise ValueError("engine rejected state")
+
+    with pytest.raises(RuntimeError, match="restoring"):
+        ctl.on_turn_start(_Broken(), 0, seats=list(range(1, 8)), turn=2)
+
+
+def test_opponents_do_not_depend_on_which_other_seats_are_alive(real_entries):  # Codex R1 #1 (pairing)
+    curve = {t: 30.0 * t for t in range(1, 16)}
+    env = taverngym.BatchEnv(n_games=1, seed=SEEDSET_SMOKE, controlled=tuple(range(8)), threads=1)
+    _play_until_turn(env, 3, LibrarySeatController(group_by_turn(real_entries), curve=curve, sigma=0.25, seed=0))
+    base = env.save(0)
+    a = LibrarySeatController(group_by_turn(real_entries), curve=curve, sigma=0.25, seed=123).on_turn_start(
+        env, 0, seats=list(range(1, 8)), turn=3
+    )
+    st = json.loads(base)
+    st["game"]["players"][2]["alive"] = False
+    env.load(0, json.dumps(st))
+    b = LibrarySeatController(group_by_turn(real_entries), curve=curve, sigma=0.25, seed=123).on_turn_start(
+        env, 0, seats=list(range(1, 8)), turn=3
+    )
+    pa = dict(zip(a["seats"], zip(a["board_stats"], a["targets"])))
+    pb = dict(zip(b["seats"], zip(b["board_stats"], b["targets"])))
+    assert 2 in pa and 2 not in pb
+    assert all(pa[s] == pb[s] for s in pb)
+
+
+def test_collect_entries_refuses_partial_collection():  # Codex R1 #12
+    with pytest.raises(RuntimeError, match="max_steps"):
+        collect_entries(n_games=1, seed_base=7_000_000, threads=1, max_steps=3)
 
 
 def test_revert_restores_pre_injection_state(real_entries):
@@ -185,3 +228,9 @@ def test_stall_fuse_after_200_steps_without_turn_progress():  # Review Focus 1
     assert not any(ctl.tick(turn=3) for _ in range(200))
     assert ctl.tick(turn=3) is True
     assert ctl.tick(turn=4) is False  # progress resets the counter
+
+
+def test_stall_fuse_works_with_float_turn_keys():  # Codex R1 #3: the loop passes F_TURN floats
+    ctl = LibrarySeatController({3: [_entry()]}, curve={3: 40.0}, sigma=0.0, seed=0)
+    assert not any(ctl.tick(turn=0.25) for _ in range(200))
+    assert ctl.tick(turn=0.25) is True

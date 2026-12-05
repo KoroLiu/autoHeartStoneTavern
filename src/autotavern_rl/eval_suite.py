@@ -32,13 +32,14 @@ from autotavern_rl import artifact_sync
 from autotavern_rl.arena import HELD_OUT, load_policy, play_tables, rate
 from autotavern_rl.eval_bench import EvalInterrupted, evaluate_tavernbench
 from autotavern_rl.eval_r1 import TIERS, _write_jsonl_atomic, evaluate_r1, merge_r1
-from autotavern_rl.firestone_curves import load_curves
 from autotavern_rl.provenance import build_manifest, write_manifest
 from autotavern_rl.stats import SEEDSET_ACCEPT, SEEDSET_SELECT, SEEDSET_SMOKE
 
 SEEDSETS = {"accept": SEEDSET_ACCEPT, "select": SEEDSET_SELECT, "smoke": SEEDSET_SMOKE}
 EXIT_INTERRUPTED = 75  # EX_TEMPFAIL: stopped on request, safe to rerun the same command
 _SLIM_RE = re.compile(r"^slim_step_(\d{8})\.pt$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
+_SHA_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
 
 
 def _after_subtask(key: str) -> None:
@@ -57,11 +58,24 @@ class _Stop:
 
 
 def _sha256(path: Path) -> str:
+    """sha256 of a file, cached by (size, mtime_ns) so watch polls do not re-hash unchanged checkpoints."""
+    st = Path(path).stat()
+    key, sig = str(Path(path).resolve()), (st.st_size, st.st_mtime_ns)
+    hit = _SHA_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(8 << 20), b""):
             h.update(block)
+    _SHA_CACHE[key] = (sig, h.hexdigest())
     return h.hexdigest()
+
+
+def _safe_name(name: str) -> str:
+    if not _NAME_RE.match(name or "") or name in (".", ".."):
+        raise SystemExit(f"eval_suite: --name must be a single file name of [A-Za-z0-9_.-] (got {name!r})")
+    return name
 
 
 def _write_json(path: Path, obj: Any) -> None:
@@ -73,16 +87,38 @@ def _read_json(path: Path) -> Any:
 
 
 def _read_jsonl(path: Path) -> list[dict]:
+    """Strict reader for atomically committed files: any unreadable line is an error."""
     out = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            break  # a torn last line from a killed writer: everything before it is intact
+    for i, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines()):
+        if line.strip():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{Path(path).name}: unreadable line {i + 1}") from exc
     return out
+
+
+def _load_progress(path: Path) -> list[dict]:
+    """Append-only progress file: keep every complete record and cut a torn tail (killed writer)
+    off the file, so the next append starts on a clean line."""
+    data = Path(path).read_bytes()
+    recs, good = [], 0
+    pos = 0
+    while pos < len(data):
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        line = data[pos:nl].strip()
+        if line:
+            try:
+                recs.append(json.loads(line))
+            except json.JSONDecodeError:
+                break
+        pos = good = nl + 1
+    if good != len(data):
+        with open(path, "r+b") as f:
+            f.truncate(good)
+    return recs
 
 
 def _pool_paths(spec: str | None) -> list[Path]:
@@ -108,10 +144,38 @@ class _Suite:
         self.stop = stop
         self.device = torch.device(args.device)
         self.seedset = SEEDSETS[args.seedset]
-        self.curves, self.curve_meta = (None, {})
+        self.curves, self.curve_meta, self.curves_sha = None, {}, None
         if args.curves:
-            self.curves, self.curve_meta = load_curves(Path(args.curves))
+            raw = Path(args.curves).read_bytes()
+            self.curves_sha = hashlib.sha256(raw).hexdigest()
+            obj = json.loads(raw)
+            self.curves = {t: {int(k): float(v) for k, v in c.items()} for t, c in obj["curves"].items()}
+            self.curve_meta = {k: v for k, v in obj.items() if k != "curves"}
+        self.library_sha = _sha256(Path(args.library)) if args.library else None
+        self.bench_sha = self._bench_sha() if args.r2 else None
         self.pool = _pool_paths(args.r3_pool)
+        stems: dict[str, str] = {}
+        for p_ in self.pool:
+            sha = _sha256(p_)
+            if stems.setdefault(p_.stem, sha) != sha:
+                raise SystemExit(f"eval_suite: two different R3 pool checkpoints are both named {p_.stem!r}")
+        self.pool_sha = stems
+
+    def _bench_sha(self) -> str | None:
+        """Content digest of the TavernBench split R2 answers (labels + states), bound into the config so
+        resumed questions are never mixed with answers to a different question set."""
+        if not self.args.bench_root:
+            return None
+        set_dir = Path(self.args.bench_root) / "data" / "eval"
+        h = hashlib.sha256()
+        for fn in ("labels.jsonl", "states.jsonl.gz"):
+            h.update(fn.encode())
+            h.update(bytes.fromhex(_sha256(set_dir / fn)))
+        return h.hexdigest()
+
+    def _check_inputs_unchanged(self) -> None:
+        if self.args.library and _sha256(Path(self.args.library)) != self.library_sha:
+            raise SystemExit("eval_suite: the R1 library file changed during the run; restart with a new --name")
 
     # ---------------------------------------------------------------- config / bookkeeping
     def _config(self, ckpt_sha: str) -> dict[str, Any]:
@@ -125,12 +189,13 @@ class _Suite:
             "r2": list(a.r2),
             "r2_max_per_scenario": a.r2_max_per_scenario,
             "lookahead_sims": a.lookahead_sims,
-            "r3_pool": {p.stem: _sha256(p) for p in self.pool},
+            "r3_pool": dict(self.pool_sha),
             "r3_tables": a.r3_tables,
             "r3_chunk": a.r3_chunk,
             "decoding": list(a.decoding),
-            "library_sha256": _sha256(Path(a.library)) if a.library else None,
-            "curves_sha256": _sha256(Path(a.curves)) if a.curves else None,
+            "library_sha256": self.library_sha,
+            "curves_sha256": self.curves_sha,
+            "bench_sha256": self.bench_sha,
         }
 
     def _upload(self, d: Path, name: str, files: list[Path]) -> None:
@@ -152,6 +217,7 @@ class _Suite:
             if not (pj.exists() and pg.exists()):
                 if self.stop.is_set():
                     raise EvalInterrupted("stop requested")
+                self._check_inputs_unchanged()
                 res = evaluate_r1(
                     model,
                     adapter,
@@ -175,7 +241,6 @@ class _Suite:
         merged.pop("diag_state", None)
         _write_jsonl_atomic(d / f"{key}_games.jsonl", sorted(rows, key=lambda r: r["k"]))
         _write_json(d / f"{key}.json", merged)
-        shutil.rmtree(parts_dir, ignore_errors=True)
         return {
             "avg_placement": merged["avg_placement"],
             "top4": merged["top4"]["rate"],
@@ -192,7 +257,7 @@ class _Suite:
             raise SystemExit("R2 needs --bench-root or AUTOTAVERN_BENCH_ROOT")
         (d / ".parts").mkdir(parents=True, exist_ok=True)
         progress = d / ".parts" / f"{key}.progress.jsonl"
-        done = {r["id"]: r for r in _read_jsonl(progress)} if progress.exists() else {}
+        done = {r["id"]: r for r in _load_progress(progress)} if progress.exists() else {}
         with open(progress, "a", encoding="utf-8") as fp:
 
             def _on_item(rec: dict) -> None:
@@ -213,7 +278,6 @@ class _Suite:
                 should_stop=self.stop.is_set,
             )
         _write_json(d / f"{key}.json", res)
-        progress.unlink(missing_ok=True)
         return {
             "decision_accuracy": res["decision_accuracy"],
             "groups": {g: v["acc"] for g, v in res["groups"].items()},
@@ -226,7 +290,7 @@ class _Suite:
         pol_info = {name: info}
         for p in self.pool:
             if p.stem == name:
-                continue
+                continue  # the candidate itself (same bytes; checked in run_one)
             m, _, i = load_policy(p, self.device)
             policies[p.stem], pol_info[p.stem] = m, i
         decoding = a.decoding[0]  # primary decoding (sample unless overridden)
@@ -284,14 +348,15 @@ class _Suite:
         }
         _write_jsonl_atomic(d / "r3_tables.jsonl", tables)
         _write_json(d / "r3.json", out)
-        shutil.rmtree(parts_dir, ignore_errors=True)
         return {"candidate": ratings.get(name), "held_out": held, "n_tables": len(tables)}
 
     # ---------------------------------------------------------------- one checkpoint
     def run_one(self, ckpt: Path, name: str) -> int:
-        d = Path(self.args.out) / name
-        d.mkdir(parents=True, exist_ok=True)
+        d = Path(self.args.out) / _safe_name(name)
         ckpt_sha = _sha256(ckpt)
+        if name in self.pool_sha and self.pool_sha[name] != ckpt_sha:
+            raise SystemExit(f"eval_suite: candidate name {name!r} collides with a different R3 pool checkpoint")
+        d.mkdir(parents=True, exist_ok=True)
         cfg = self._config(ckpt_sha)
         summ_path = d / "summary.json"
         summary = _read_json(summ_path) if summ_path.exists() else {"name": name, "completed": [], "results": {}}
@@ -344,6 +409,9 @@ class _Suite:
             summary["results"][key] = head
             summary["pending"] = [k for k in keys if k not in summary["completed"]]
             _write_json(summ_path, summary)
+            # recovery data goes only after the completion mark is committed
+            shutil.rmtree(d / ".parts" / ("r3" if key == "r3" else key), ignore_errors=True)
+            (d / ".parts" / f"{key}.progress.jsonl").unlink(missing_ok=True)
             print(f"[eval_suite] {name}: {key} done in {head['wall_s']:.1f}s", flush=True)
             self._upload(d, name, files + [summ_path])
             _after_subtask(key)
@@ -367,9 +435,11 @@ class _Suite:
                     continue
                 name = f"{prefix}_step{m.group(1)}"
                 summ = Path(self.args.out) / name / "summary.json"
-                if summ.exists() and _read_json(summ).get("status") == "complete":
-                    continue
-                rc = self.run_one(p, name)
+                if summ.exists():
+                    prev = _read_json(summ)
+                    if prev.get("status") == "complete" and prev.get("config") == self._config(_sha256(p)):
+                        continue
+                rc = self.run_one(p, name)  # refuses (SystemExit) if the step was re-written or the config changed
                 if rc != 0:
                     return rc
             polls += 1
@@ -428,6 +498,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("eval_suite: --watch needs --every-slim")
     if min(args.r1_chunk, args.r3_chunk) < 1:
         raise SystemExit("eval_suite: chunk sizes must be >= 1")
+    _safe_name(args.name)
     stop = _Stop()
     handlers: dict[int, Callable] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):

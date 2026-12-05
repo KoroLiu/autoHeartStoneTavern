@@ -191,3 +191,109 @@ def test_watch_evaluates_each_new_slim_checkpoint(suite_inputs, tmp_path, bench_
     outs = sorted(p.name for p in (tmp_path / "evals").iterdir())
     assert outs == ["runA_step00000025", "runA_step00000050"]
     assert "r1_T0_greedy.json" in _files(tmp_path / "evals" / "runA_step00000050")
+
+
+# ---------------------------------------------------------------- Codex R1 fixes
+def test_r2_config_binds_bench_content(suite_inputs, tmp_path, bench_root, monkeypatch):  # Codex R1 #2
+    import shutil
+
+    copy = tmp_path / "bench"
+    shutil.copytree(bench_root / "data" / "eval", copy / "data" / "eval")
+    monkeypatch.setattr(eval_suite, "_after_subtask", lambda key: signal.raise_signal(signal.SIGTERM))
+    out = tmp_path / "out"
+    argv = _argv(suite_inputs, out, copy)
+    eval_suite.main(argv)
+    with open(copy / "data" / "eval" / "labels.jsonl", "a", encoding="utf-8") as f:
+        f.write("\n")
+    monkeypatch.setattr(eval_suite, "_after_subtask", lambda key: None)
+    with pytest.raises(SystemExit, match="bench"):
+        eval_suite.main(argv)
+
+
+def test_progress_torn_tail_is_truncated_and_committed_files_are_strict(tmp_path):  # Codex R1 #5
+    p = tmp_path / "progress.jsonl"
+    p.write_text('{"id": "a"}\n{"id": "b"}\n{"id": "c", "resp', encoding="utf-8")
+    recs = eval_suite._load_progress(p)
+    assert [r["id"] for r in recs] == ["a", "b"]
+    assert p.read_text(encoding="utf-8") == '{"id": "a"}\n{"id": "b"}\n'
+    with pytest.raises(ValueError):
+        eval_suite._read_jsonl(tmp_path / "bad.jsonl" if (tmp_path / "bad.jsonl").write_text('{"k": 1}\n{"k"', encoding="utf-8") else None)
+
+
+def test_crash_between_result_and_summary_does_not_rerun_subtask(suite_inputs, tmp_path, bench_root, monkeypatch):  # #6
+    real_write = eval_suite._write_json
+
+    class _Crash(BaseException):
+        pass
+
+    def _crashy(path, obj):
+        if path.name == "summary.json" and "r1_T0_sample" in obj.get("completed", []):
+            raise _Crash()
+        real_write(path, obj)
+
+    monkeypatch.setattr(eval_suite, "_write_json", _crashy)
+    with pytest.raises(_Crash):
+        eval_suite.main(_argv(suite_inputs, tmp_path, bench_root))
+    monkeypatch.setattr(eval_suite, "_write_json", real_write)
+    tiers = []
+    real = eval_suite.evaluate_r1
+    monkeypatch.setattr(eval_suite, "evaluate_r1", lambda *a, **k: tiers.append(k["tier"]) or real(*a, **k))
+    assert eval_suite.main(_argv(suite_inputs, tmp_path, bench_root)) == 0
+    assert "T0" not in tiers  # chunks were still there: T0 merged again without replaying games
+
+
+def test_watch_rechecks_config_of_completed_checkpoints(tmp_path, tiny_model_cfg, tiny_adapter, static_meta_table):  # #7
+    ck = tmp_path / "checkpoints"
+    ck.mkdir()
+    _tiny_ckpt(ck / "slim_step_00000025.pt", tiny_model_cfg, tiny_adapter, static_meta_table, 1)
+    argv = [
+        "--watch", str(ck), "--every-slim", "--name", "runA", "--out", str(tmp_path / "evals"), "--seedset", "smoke",
+        "--r1-tiers", "T0", "--r1-games", "8", "--r2", "", "--decoding", "greedy",
+        "--threads", "1", "--device", "cpu", "--max-polls", "1",
+    ]  # fmt: skip
+    assert eval_suite.main(argv) == 0
+    _tiny_ckpt(ck / "slim_step_00000025.pt", tiny_model_cfg, tiny_adapter, static_meta_table, 99)  # same step, new weights
+    with pytest.raises(SystemExit, match="config"):
+        eval_suite.main(argv)
+
+
+def test_inputs_are_hashed_from_the_bytes_that_are_used(suite_inputs, tmp_path, bench_root, monkeypatch):  # #8
+    lib = tmp_path / "lib.jsonl.gz"
+    lib.write_bytes(suite_inputs["lib"].read_bytes())
+    inp = {**suite_inputs, "lib": lib}
+    real = eval_suite.evaluate_r1
+    calls = {"n": 0}
+
+    def _swap_library(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            save_library(lib, collect_entries(n_games=1, seed_base=7_400_000, threads=1), {"split": "exam"})
+        return real(*a, **k)
+
+    monkeypatch.setattr(eval_suite, "evaluate_r1", _swap_library)
+    argv = _argv(inp, tmp_path / "out", bench_root)
+    argv[argv.index("--r1-tiers") + 1] = "T1"
+    with pytest.raises(SystemExit, match="changed"):
+        eval_suite.main(argv)
+
+
+def test_r3_name_collisions_are_refused(suite_inputs, tmp_path, bench_root, tiny_model_cfg, tiny_adapter, static_meta_table):  # #9
+    argv = _argv(suite_inputs, tmp_path, bench_root)
+    argv[argv.index("--name") + 1] = "L-575"  # candidate named like a different pool checkpoint
+    with pytest.raises(SystemExit, match="L-575"):
+        eval_suite.main(argv)
+    other = tmp_path / "other"
+    other.mkdir()
+    _tiny_ckpt(other / "L-575.pt", tiny_model_cfg, tiny_adapter, static_meta_table, 7)
+    argv = _argv(suite_inputs, tmp_path, bench_root)
+    argv[argv.index("--r3-pool") + 1] = f"{suite_inputs['pool'] / 'L-575.pt'},{other / 'L-575.pt'}"
+    with pytest.raises(SystemExit, match="L-575"):
+        eval_suite.main(argv)
+
+
+@pytest.mark.parametrize("bad", ["../escape", "a/b", "..", ""])
+def test_unsafe_names_are_refused(suite_inputs, tmp_path, bench_root, bad):  # #10
+    argv = _argv(suite_inputs, tmp_path, bench_root)
+    argv[argv.index("--name") + 1] = bad
+    with pytest.raises(SystemExit, match="name"):
+        eval_suite.main(argv)

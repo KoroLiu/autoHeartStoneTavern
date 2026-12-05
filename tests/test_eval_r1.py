@@ -78,6 +78,16 @@ def test_train_split_library_is_refused(tiny_model, tiny_adapter, tmp_path):
         _run(tiny_model, tiny_adapter, "T1", None, lib=p, n=8)
 
 
+def test_compare_r1_refuses_different_conditions(tiny_model, tiny_adapter, tmp_path):  # Codex R1 #11
+    _run(tiny_model, tiny_adapter, "T0", tmp_path / "g.jsonl", n=8, decoding="greedy")
+    _run(tiny_model, tiny_adapter, "T0", tmp_path / "s.jsonl", n=8, decoding="sample")
+    rows = _games(tmp_path / "g.jsonl")
+    assert rows[0]["tier"] == "T0" and rows[0]["decoding"] == "greedy"
+    with pytest.raises(ValueError, match="decoding"):
+        compare_r1(tmp_path / "g.jsonl", tmp_path / "s.jsonl")
+    assert compare_r1(tmp_path / "g.jsonl", tmp_path / "g.jsonl")["decoding"] == "greedy"
+
+
 def test_compare_r1_refuses_unpaired_files(tmp_path):
     a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
     a.write_text(json.dumps({"k": 0, "seed": 1, "seat": 0, "placement": 3, "truncated": False}) + "\n")

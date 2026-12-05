@@ -115,11 +115,15 @@ def collect_entries(
                 env.load(int(i), json.dumps(state))
                 sunk[i] = True
         if done.all():
-            break
+            return entries
         mask = obs["action_mask"]
         acts = np.where(mask[:, 0], 0, mask.argmax(axis=1)).astype(np.int64)
         env.step(acts)
-    return entries
+    unfinished = np.flatnonzero(~done).tolist()
+    raise RuntimeError(
+        f"collect_entries hit max_steps={max_steps} with {len(unfinished)} game(s) short of turn {max_turn} "
+        f"(games {unfinished[:10]}); refusing to publish a partial library"
+    )
 
 
 def _split_u01(source_seed: int) -> float:
@@ -184,11 +188,11 @@ class LibrarySeatController:
         self.curve = {int(t): float(v) for t, v in curve.items()}
         self.sigma = float(sigma)
         self.k_nearest = int(k_nearest)
-        self.rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
+        self.seed = int(seed) & 0xFFFFFFFFFFFFFFFF
         self.max_stall_steps = int(max_stall_steps)
         self.inject_fail = 0
         self.inject_calls = 0
-        self._stall_turn: int | None = None
+        self._stall_turn: float | None = None
         self._stall_steps = 0
         self._pre_injection: dict[int, str] = {}
 
@@ -197,14 +201,19 @@ class LibrarySeatController:
         below = [t for t in keys if t <= turn]
         return max(below) if below else min(keys)
 
-    def _pick(self, turn: int, goal: float) -> LibraryEntry:
+    def _rng(self, turn: int, seat: int) -> np.random.Generator:
+        """Independent stream per (game seed, turn, seat): a seat's opponent never depends on which
+        other seats are still alive, so paired games stay paired after their lobbies diverge."""
+        return np.random.default_rng([self.seed, int(turn), int(seat)])
+
+    def _pick(self, turn: int, goal: float, rng: np.random.Generator) -> LibraryEntry:
         pool = self.entries_by_turn[self._nearest_key(list(self.entries_by_turn), turn)]
         nonempty = [e for e in pool if e["board_stats"] > 0] or pool
         lg = math.log(max(goal, 1e-6))
         dist = np.array([abs(math.log(max(e["board_stats"], 1)) - lg) for e in nonempty])
         k = min(self.k_nearest, len(nonempty))
         cand = np.argsort(dist, kind="stable")[:k]
-        return nonempty[int(cand[int(self.rng.integers(0, k))])]
+        return nonempty[int(cand[int(rng.integers(0, k))])]
 
     def _target(self, turn: int) -> float:
         return self.curve[self._nearest_key(list(self.curve), turn)]
@@ -227,8 +236,9 @@ class LibrarySeatController:
             p = g["players"][int(seat)]
             if not p.get("alive", False):
                 continue
-            goal = self._target(turn_now) * (math.exp(self.rng.normal(0.0, self.sigma)) if self.sigma > 0 else 1.0)
-            scaled, scale = scale_entry(self._pick(turn_now, goal), goal, 0.0, self.rng)
+            rng = self._rng(turn_now, int(seat))
+            goal = self._target(turn_now) * (math.exp(rng.normal(0.0, self.sigma)) if self.sigma > 0 else 1.0)
+            scaled, scale = scale_entry(self._pick(turn_now, goal, rng), goal, 0.0, rng)
             for m in scaled["board"] + scaled["hand"]:
                 if isinstance(m, dict) and "eid" in m:
                     m["eid"] = next_eid
@@ -245,12 +255,15 @@ class LibrarySeatController:
         self.inject_calls += 1
         try:
             env.load(int(slot), json.dumps(state))
-        except (ValueError, RuntimeError):
+        except (ValueError, RuntimeError) as exc:
             self.inject_fail += 1
             try:
                 env.load(int(slot), raw)
-            except (ValueError, RuntimeError):
-                pass
+            except (ValueError, RuntimeError) as exc2:
+                raise RuntimeError(
+                    f"injection into game {slot} was refused ({exc}) and restoring its saved state also failed "
+                    f"({exc2}); the game state is unknown"
+                ) from exc2
             return {**info, "injected": False}
         self._pre_injection = {int(slot): raw}
         info["injected"] = True
@@ -271,10 +284,11 @@ class LibrarySeatController:
         legal = np.flatnonzero(m)
         return int(legal[0]) if legal.size else 0
 
-    def tick(self, turn: int) -> bool:
-        """Count one library action; True once `max_stall_steps` pass without the turn advancing."""
+    def tick(self, turn: float) -> bool:
+        """Count one library action; True once `max_stall_steps` pass without the turn advancing.
+        `turn` is any comparable turn key (the eval loop passes the learner's F_TURN feature)."""
         if turn != self._stall_turn:
-            self._stall_turn = int(turn)
+            self._stall_turn = turn
             self._stall_steps = 1
             return False
         self._stall_steps += 1

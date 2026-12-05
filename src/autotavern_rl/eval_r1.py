@@ -337,7 +337,15 @@ def evaluate_r1(
 
     wall = time.perf_counter() - t_start
     rows = [
-        {"k": kk[i], "seed": seeds[i], "seat": int(seats[i]), "placement": int(placement[i]), "truncated": bool(truncated[i])}
+        {
+            "k": kk[i],
+            "seed": seeds[i],
+            "seat": int(seats[i]),
+            "tier": tier,
+            "decoding": decoding,
+            "placement": int(placement[i]),
+            "truncated": bool(truncated[i]),
+        }
         for i in range(int(n_games))
     ]
     if out_games is not None:
@@ -444,6 +452,13 @@ def compare_r1(games_a: Path, games_b: Path) -> dict[str, Any]:
     """Paired placement difference A - B over games both finished (negative = A placed better)."""
     a, b = _read_games(games_a), _read_games(games_b)
     ks = sorted(set(a) & set(b))
+    cond = {}
+    for field in ("tier", "decoding"):
+        va = {r.get(field) for r in a.values()}
+        vb = {r.get(field) for r in b.values()}
+        if len(va) != 1 or va != vb:
+            raise ValueError(f"games files differ in {field} ({sorted(map(str, va))} vs {sorted(map(str, vb))})")
+        cond[field] = va.pop()
     for k in ks:
         if a[k]["seed"] != b[k]["seed"] or a[k]["seat"] != b[k]["seat"]:
             raise ValueError(f"game k={k} is not paired (seed/seat differ); use the same seed set")
@@ -455,4 +470,5 @@ def compare_r1(games_a: Path, games_b: Path) -> dict[str, Any]:
         np.array([b[k]["placement"] for k in both], dtype=np.float64),
     )
     res["dropped"] = len(set(a) | set(b)) - len(both)
+    res.update(cond)
     return res
