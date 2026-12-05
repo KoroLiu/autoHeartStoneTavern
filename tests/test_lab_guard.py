@@ -212,23 +212,15 @@ def test_side_worker_yields_on_foreign_process_then_restarts_same_cmd(tmp_path):
 
 
 def test_side_worker_kills_after_grace_period_and_without_yield_only_warns(tmp_path):
-    # Child ignores SIGTERM -> after the 120 s wait it is killed (wait() raising TimeoutExpired)
+    # Child ignores SIGTERM -> after 120 s of polling the process group it gets SIGKILL
     stubborn = _FakeProc(5000)
-    events: list[tuple[int, float | None]] = []
+    log: list[tuple[str, float]] = []
 
     def _signal(proc, sig):
-        events.append((int(sig), None))
-        if len(events) == 2:  # the hard kill (SIGKILL on Linux) always ends the child
+        log.append(("sig", int(sig)))
+        if sum(1 for x in log if x[0] == "sig") == 2:  # the hard kill always ends the child
             proc.returncode = -9
 
-    waits: list[float] = []
-    orig_wait = stubborn.wait
-
-    def _wait(timeout=None):
-        waits.append(timeout)
-        return orig_wait(timeout)
-
-    stubborn.wait = _wait
     finisher = _FakeProc(5001, finish_after_polls=0, rc=0)
     polls = iter([_only7(()), _only7(()), _only7({5000, 4242}), _only7(()), _only7(()), _only7({5001})])
     procs = iter([stubborn, finisher])
@@ -237,15 +229,18 @@ def test_side_worker_kills_after_grace_period_and_without_yield_only_warns(tmp_p
         n_gpus=1,
         guard_cfg={"idle_poll_s": 30, "idle_confirm_polls": 2, "max_gpus_total": 4, "side_worker_yield": True},
         query_fn=lambda: next(polls),
-        sleep_fn=lambda s: None,
+        sleep_fn=lambda s: log.append(("sleep", s)),
         popen_fn=lambda cmd, env: next(procs),
         signal_fn=_signal,
         owned_pids_fn=lambda proc: {proc.pid},
+        group_alive_fn=lambda proc: proc.poll() is None,
         is_own_pid=lambda pid: pid in (100, 101, 5000, 5001),
     )
     assert rc == 0
-    assert waits and waits[0] == 120
-    assert len(events) == 2 and events[0][0] == int(_signal_mod_sigterm())  # SIGTERM then hard kill
+    sig_pos = [i for i, x in enumerate(log) if x[0] == "sig"]
+    assert len(sig_pos) == 2 and log[sig_pos[0]][1] == int(_signal_mod_sigterm())
+    grace = sum(x[1] for x in log[sig_pos[0] : sig_pos[1]] if x[0] == "sleep")
+    assert grace == 120  # full 120 s grace before the hard kill
 
     # side_worker_yield: false -> collision only logged, child keeps running to completion
     p = _FakeProc(5000, finish_after_polls=2, rc=0)
@@ -253,6 +248,133 @@ def test_side_worker_kills_after_grace_period_and_without_yield_only_warns(tmp_p
         tmp_path, [_only7(()), _only7(()), _only7({5000, 4242}), _only7({5000, 4242})], [p], yield_on=False
     )
     assert rc2 == 0 and p.signals == [] and "yielded" not in [s for s, _ in states]
+
+
+def test_yield_waits_for_the_whole_process_group_not_just_the_leader(tmp_path):
+    # Codex M3 R1 #13: a child that ignores SIGTERM must not stay on the GPU after the leader exits.
+    leader = _FakeProc(5000)
+    group = {"alive": True}
+    sigs: list[int] = []
+
+    def _signal(proc, sig):
+        sigs.append(int(sig))
+        proc.returncode = -int(sig)  # leader exits on SIGTERM ...
+        if len(sigs) == 2:
+            group["alive"] = False  # ... the straggler only dies on SIGKILL
+
+    finisher = _FakeProc(5001, finish_after_polls=0, rc=0)
+    polls = iter([_only7(()), _only7(()), _only7({5000, 4242}), _only7(()), _only7(()), _only7({5001})])
+    procs = iter([leader, finisher])
+    states: list[tuple[str, dict]] = []
+    rc = lg.run_side_worker(
+        ["x"], n_gpus=1,
+        guard_cfg={"idle_poll_s": 30, "idle_confirm_polls": 2, "max_gpus_total": 4, "side_worker_yield": True},
+        query_fn=lambda: next(polls), sleep_fn=lambda s: None, popen_fn=lambda c, e: next(procs),
+        signal_fn=_signal, owned_pids_fn=lambda proc: {proc.pid},
+        group_alive_fn=lambda proc: group["alive"] if proc is leader else proc.poll() is None,
+        is_own_pid=lambda pid: pid in (100, 101, 5000, 5001), on_state=lambda st, i: states.append((st, i)),
+    )
+    assert rc == 0 and len(sigs) == 2  # SIGTERM, then SIGKILL for the surviving group member
+    assert dict(states)["yielded"]["group_gone"] is True
+
+
+def test_idle_confirmation_must_see_the_same_gpus_twice():
+    # Codex M3 R1 #10: GPU 6 idle then GPU 7 idle is NOT two confirmations of the same GPU.
+    only6 = [GpuStatus(6, 18, set()), GpuStatus(7, 9000, {1})]
+    only7 = [GpuStatus(6, 9000, {2}), GpuStatus(7, 18, set())]
+    seq = iter([only6, only7, only7])
+    sleeps: list[float] = []
+    got = wait_for_idle_gpus(1, poll_interval_s=30, confirm_polls=2, query_fn=lambda: next(seq), sleep_fn=sleeps.append)
+    assert got == [7] and len(sleeps) == 2
+
+
+def test_gpu_claims_keep_two_side_workers_apart_and_under_the_cap(tmp_path):
+    # Codex M3 R1 #11: a claimed GPU whose job is not yet visible counts as busy and against the 4-GPU cap.
+    claims_a = lg.GpuClaims(tmp_path / "claims", owner_pid=111, pid_alive=lambda pid: pid in (111, 222))
+    claims_b = lg.GpuClaims(tmp_path / "claims", owner_pid=222, pid_alive=lambda pid: pid in (111, 222))
+    # main training on 0,1 (own); 2..5 foreign; 6,7 idle
+    node = [GpuStatus(0, 20000, {100}), GpuStatus(1, 20000, {101})]
+    node += [GpuStatus(i, 20000, {900 + i}) for i in range(2, 6)]
+    node += [GpuStatus(6, 18, set()), GpuStatus(7, 18, set())]
+    with claims_a.locked():
+        claims_a.claim([7])  # worker A just launched on GPU 7, nothing visible on it yet
+    picked: list[str] = []
+
+    def _popen(cmd, env):
+        picked.append(env["CUDA_VISIBLE_DEVICES"])
+        return _FakeProc(5001, finish_after_polls=0, rc=0)
+
+    rc = lg.run_side_worker(
+        ["x"], n_gpus=1, guard_cfg={"idle_poll_s": 30, "idle_confirm_polls": 2, "max_gpus_total": 4},
+        query_fn=lambda: node, sleep_fn=lambda s: None, popen_fn=_popen, signal_fn=lambda p, s: None,
+        owned_pids_fn=lambda proc: {proc.pid}, group_alive_fn=lambda proc: proc.poll() is None,
+        is_own_pid=lambda pid: pid in (100, 101), claims=claims_b,
+    )
+    assert rc == 0 and picked == ["6"]  # not GPU 7 (claimed by A)
+    assert claims_b.active() == {7}  # B released its claim, A's stays
+    # main (2) + A's claim (1) -> only 1 more GPU allowed under the cap of 4
+    assert lg.side_worker_gpu_budget(node, 4, lambda pid: pid in (100, 101), claims_b.active()) == 1
+    # a claim whose owner died is ignored and cleaned up
+    dead = lg.GpuClaims(tmp_path / "claims", owner_pid=333, pid_alive=lambda pid: pid == 333)
+    assert dead.active() == set() and not (tmp_path / "claims" / "gpu_7.json").exists()
+
+
+def test_side_worker_rejects_bad_gpu_counts():
+    # Codex M3 R1 #12
+    for n in (0, 5):
+        with pytest.raises(ValueError):
+            lg.run_side_worker(["x"], n_gpus=n, guard_cfg={"max_gpus_total": 4}, query_fn=lambda: [])
+
+
+def test_interrupted_side_worker_stops_its_job(tmp_path):
+    # Codex M3 R1 #14: killing lab_guard (SIGTERM/SIGHUP -> SystemExit) must not orphan the job.
+    proc = _FakeProc(5000)
+    sigs: list[int] = []
+
+    def _signal(p, sig):
+        sigs.append(int(sig))
+        p.returncode = -int(sig)
+
+    polls = iter([_only7(()), _only7(()), _only7(())])  # 2 idle confirmations + the re-check under the claim lock
+    sleeps = {"n": 0}
+
+    def _sleep(s):
+        sleeps["n"] += 1
+        if sleeps["n"] == 2:  # first sleep while the job runs: the guard receives SIGTERM
+            raise SystemExit(143)
+
+    claims = lg.GpuClaims(tmp_path / "claims", owner_pid=1, pid_alive=lambda pid: True)
+    with pytest.raises(SystemExit):
+        lg.run_side_worker(
+            ["x"], n_gpus=1, guard_cfg={"idle_poll_s": 30, "idle_confirm_polls": 2, "max_gpus_total": 4},
+            query_fn=lambda: next(polls), sleep_fn=_sleep, popen_fn=lambda c, e: proc, signal_fn=_signal,
+            owned_pids_fn=lambda p: {p.pid}, group_alive_fn=lambda p: p.poll() is None,
+            is_own_pid=lambda pid: pid in (100, 101), claims=claims,
+        )
+    assert sigs and sigs[0] == int(_signal_mod_sigterm())
+    assert claims.active() == set()  # claim released on the way out
+
+
+def test_side_worker_cli_rejects_gpu_ids_and_passes_wait_overrides(monkeypatch, tmp_path):
+    # Codex M3 R1 #15
+    seen = {}
+    monkeypatch.setattr(lg, "run_side_worker", lambda cmd, n, cfg, **kw: seen.update(cfg=cfg, kw=kw) or 0)
+    monkeypatch.setattr(lg.signal, "signal", lambda *a: None)
+    base = ["lab_guard", "--side-worker", "--n-gpus", "1", "--cmd", "x", "--claims-dir", str(tmp_path / "c")]
+    monkeypatch.setattr(lg.sys, "argv", base + ["--gpu-ids", "6"])
+    with pytest.raises(SystemExit) as ei:
+        lg.main()
+    assert ei.value.code == 2
+    monkeypatch.setattr(lg.sys, "argv", base + ["--wait-poll-s", "5", "--wait-confirm-polls", "3"])
+    with pytest.raises(SystemExit) as ei:
+        lg.main()
+    assert ei.value.code == 0
+    assert seen["cfg"]["idle_poll_s"] == 5 and seen["cfg"]["idle_confirm_polls"] == 3
+    assert isinstance(seen["kw"]["claims"], lg.GpuClaims)
+    monkeypatch.setattr(lg.sys, "argv", ["lab_guard", "--side-worker", "--n-gpus", "0", "--cmd", "x"])
+    with pytest.raises(SystemExit) as ei:
+        lg.main()
+    assert ei.value.code == 2
 
 
 def _signal_mod_sigterm():
@@ -286,7 +408,7 @@ def test_main_cli_wait_poll_defaults_come_from_yaml(monkeypatch, tmp_path):
     assert lg.resolve_wait_settings(cfg, 5.0, 3) == (5.0, 3)
 
 
-def test_side_worker_cli_requires_cmd_and_parses(monkeypatch):
+def test_side_worker_cli_requires_cmd_and_parses(monkeypatch, tmp_path):
     seen = {}
 
     def _fake_side(cmd, n_gpus, guard_cfg, **kw):
@@ -294,6 +416,8 @@ def test_side_worker_cli_requires_cmd_and_parses(monkeypatch):
         return 0
 
     monkeypatch.setattr(lg, "run_side_worker", _fake_side)
+    monkeypatch.setattr(lg.signal, "signal", lambda *a: None)
+    monkeypatch.setenv("AUTOTAVERN_ROOT", str(tmp_path))
     monkeypatch.setattr(
         lg.sys, "argv",
         ["lab_guard", "--side-worker", "--n-gpus", "1", "--cmd", "python -m autotavern_rl.eval_suite --watch 'a b'"],
