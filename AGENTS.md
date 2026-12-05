@@ -25,10 +25,13 @@ Canonical project guide for all AI coding agents (Claude Code, Antigravity, Code
   - Keep all 3 rollout fuses (all-zero mask, consecutive rejected, `max_wave_steps`) active in both `episode_buffer.py` and rank-0 `eval_bench.py`.
 - **Stage 1 -> Stage 2 Transition Trap**: `paper18m_stage1` trained without `sentence_transformers` (`text_emb = 0`). If enabling non-zero `card_text_emb.npy` on `--init-from`, zero-initialize `card_enc.text_proj.weight` first.
 
-## 4. Mandatory Cross-Model Red-Team Audit Gate
-Before merging any change to training core (`model.py`, `ppo_train.py`, `episode_buffer.py`, `opponent_pool.py`, `eval_bench.py`, or stage configs):
-- Run an independent read-only red-team review using a **different model family** (e.g., when coding in Claude Code or Antigravity, audit with local OpenAI `codex` CLI).
-- **Windows Codex CLI tip**: `codex exec -s read-only` may fail to spawn PowerShell subprocesses inside its Windows sandbox; pipe the design doc or `git diff` directly via stdin (`... | codex exec -s read-only --ephemeral -`) and instruct it to audit strictly from stdin with file/line citations and `P0/P1/P2` + `GO / FIX-FIRST` verdict.
+## 4. Mandatory Cross-Model RL Dynamics & Red-Team Audit Gate
+- **Step 0 — Unguided RL Dynamics Analysis (Before Designing Stage 2 or Any Mechanism Upgrade)**:
+  - Do NOT treat preliminary observations in `docs/EXPERIMENT_LOG.md` Section 4 as proven causes.
+  - First pipe the raw `results/` telemetry (`metrics.jsonl`, `eval.json`) and core training/eval code (`model.py`, `ppo_train.py`, `eval_bench.py`) directly to **local OpenAI `codex` CLI (GPT)** without leading hypotheses, asking it to independently diagnose RL dynamics, credit assignment, value/policy/entropy mechanics, and prioritize mechanism-level improvements.
+- **Pre-Merge Code Audit Gate**:
+  - Before merging any change to training core (`model.py`, `ppo_train.py`, `episode_buffer.py`, `opponent_pool.py`, `eval_bench.py`, or stage configs), run a second read-only red-team review with a **different model family** (e.g., Claude Code / Antigravity authors -> Codex audits).
+- **Windows Codex CLI tip**: `codex exec -s read-only` may fail to spawn PowerShell subprocesses inside its Windows sandbox; pipe the raw data / design doc / `git diff` directly via stdin (`... | codex exec -s read-only --ephemeral -`) and instruct it to audit strictly from stdin with file/line citations and `P0/P1/P2` + `GO / FIX-FIRST` verdict.
 
 ## 5. Compliance Boundary
 - Strictly offline RL (`TavernGym`), official `TavernBench`, and read-only replay/advisor analysis. Never implement client automation, memory hooks, speed hacks, or scrape `ai-train=no` sites.

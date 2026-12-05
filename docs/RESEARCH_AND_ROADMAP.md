@@ -44,10 +44,9 @@ Distilled, sanitized reference from our December 2026 survey of:
 
 ## 4. Three-Stage Training Roadmap
 
-- **Stage 1 (Completed — `paper18m_stage1`)**: 18M Factored Entity Transformer + `ActionFilter` in `4v4` mixed bot lobbies. Reached `1.775` greedy 1v7 (`96.5%` Top-4, `50.5%` Top-1). Exposed low-tier bot-farming overfit (`Upgrade = 0.70%`, `Sell = 0.03%`, `TavernBench` regressed after `iter 100`).
-- **Stage 2 (Next — Anti-Overfit & Scaling Transition)**:
-  1. Build `diagnose_play.py` (Turn 1–12 tier, board size, unspent gold, sell rate, total `Attack + Health` stats).
-  2. Add `--init-from`, cross-stage `KL Anchor` (`anchor_coef = 0.1` for first 100 iters), and best-`TavernBench` checkpoint pinning.
-  3. Build `opponent_pool.py` (4 learners + 4 PFSP historical snapshots) and evaluate adding a difficulty-calibrated late-game opponent library (paper Appendix C style) to punish low-tier tempo cheese and force Turn 6–10 leveling & scaling.
+- **Stage 1 (Completed — `paper18m_stage1`)**: 18M Factored Entity Transformer + `ActionFilter` in `4v4` mixed bot lobbies. Reached `1.775` greedy 1v7 (`96.5%` Top-4, `50.5%` Top-1), while full 288-task `TavernBench` decision accuracy was `32.5%` (vs `37.4%` for 22-min `small_factored_v1`), `Upgrade = 0.70%`, `Refresh = 18.5%`, `Sell = 0.03%`, `norm_ent = 0.178`, and `text_emb` fell back to zeros due to missing `sentence_transformers`.
+- **Stage 2 (Next — Codex RL Dynamics Audit -> Mechanistic Upgrade)**:
+  0. **First**: Pass raw `results/` telemetry + code (unanchored) to **GPT / Codex** for independent RL dynamics & mechanism root-cause diagnosis before locking Stage 2 design.
+  1. Candidate engineering building blocks (re-prioritize per Codex diagnosis): `diagnose_play.py` (Turn 1–12 tier, board size, unspent gold, sell rate, total `Attack + Health`), `--init-from` + cross-stage `KL Anchor` (`anchor_coef = 0.1` for first 100 iters) + best-`TavernBench` checkpoint pinning, and `opponent_pool.py` (PFSP historical snapshots) vs difficulty-calibrated opponent library (paper Appendix C style).
 - **Stage 3 (High-MMR Push & Open-Source Release)**:
   - 8-seat PFSP league / calibrated high-MMR ladder + `KL Anchor` + `amp_bf16` throughput A/B (verified across seeds before enabling) + full 288-task `TavernBench` tracking + clean public weight release via GitHub Releases (`policy_only.pt`, ~72 MB).
