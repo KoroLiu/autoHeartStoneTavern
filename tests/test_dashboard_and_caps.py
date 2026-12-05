@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from autotavern_rl.dashboard import push_dashboard_if_configured, write_dashboard
+from autotavern_rl.dashboard import push_dashboard_if_configured, push_eval_json_if_configured, write_dashboard
 from autotavern_rl.env_runner import DEFAULT_TURN_ACTION_CAPS, EnvRunner
 from autotavern_rl.ppo_train import TrainConfig
 
@@ -177,6 +177,43 @@ def test_dashboard_render_and_receiver_roundtrip(tmp_path, monkeypatch):
         ).read().decode("utf-8")
         assert "Avg Placement" in run_html
         assert "5.40" in run_html
+
+        # Granular metrics.jsonl auto-synced with dashboard push (byte-for-byte identical)
+        got_metrics_bytes = direct.open(
+            f"http://127.0.0.1:{port}/runs/rung1_small_v2.metrics.jsonl?key=secret-view"
+        ).read()
+        assert got_metrics_bytes == (run_dir / "metrics.jsonl").read_bytes()
+
+        # Standalone eval JSON upload + API listing + local pull_vps_data roundtrip
+        eval_payload = {"vs_bots": {"avg_placement": 1.66}, "tavernbench": {"decision_accuracy": 0.48}}
+        assert push_eval_json_if_configured("rung1_small_v2", eval_payload) is True
+        runs_api = json.loads(
+            direct.open(f"http://127.0.0.1:{port}/api/runs?key=secret-view").read().decode("utf-8")
+        )
+        assert len(runs_api["runs"]) == 1
+        assert runs_api["runs"][0]["has_metrics_jsonl"] is True
+        assert runs_api["runs"][0]["has_eval_json"] is True
+
+        spec_pull = importlib.util.spec_from_file_location(
+            "pull_vps_data", Path(__file__).resolve().parents[1] / "scripts" / "pull_vps_data.py"
+        )
+        assert spec_pull is not None and spec_pull.loader is not None
+        pull_mod = importlib.util.module_from_spec(spec_pull)
+        spec_pull.loader.exec_module(pull_mod)
+        pulled_dir = tmp_path / "pulled_results"
+        pull_mod.main(
+            [
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--view-key",
+                "secret-view",
+                "--all",
+                "--out-dir",
+                str(pulled_dir),
+            ]
+        )
+        assert (pulled_dir / "rung1_small_v2" / "metrics.jsonl").read_bytes() == got_metrics_bytes
+        assert json.loads((pulled_dir / "rung1_small_v2" / "eval.json").read_text(encoding="utf-8")) == eval_payload
     finally:
         srv.shutdown()
         srv.server_close()

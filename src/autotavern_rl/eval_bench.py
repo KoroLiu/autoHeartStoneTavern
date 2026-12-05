@@ -17,6 +17,7 @@ import taverngym
 
 from autotavern_rl.action_filter import F_TURN, ActionFilter
 from autotavern_rl.card_text_emb import load_or_build_card_tables
+from autotavern_rl.dashboard import push_eval_json_if_configured
 from autotavern_rl.env_runner import EnvRunner
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
@@ -479,6 +480,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--bench-root", default=None)
     ap.add_argument("--split", default="eval")
     ap.add_argument("--out-json", default=None)
+    ap.add_argument(
+        "--push-run",
+        default=None,
+        help="Optional run name to upload this eval JSON to the private VPS receiver",
+    )
     ap.add_argument("--bot-games", type=int, default=200)
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument(
@@ -542,6 +548,9 @@ def main(argv: list[str] | None = None) -> None:
     print(json.dumps(res, indent=2))
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(res, indent=2), encoding="utf-8")
+    if args.push_run:
+        ok = push_eval_json_if_configured(args.push_run, res)
+        print(f"[eval_bench] VPS eval push ({args.push_run}): {'OK' if ok else 'SKIPPED_OR_FAILED'}", file=sys.stderr)
 
 
 if __name__ == "__main__":
