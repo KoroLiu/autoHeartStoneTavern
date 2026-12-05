@@ -1,0 +1,113 @@
+{
+  "by_scenario": {
+    "B1": 1.0,
+    "B2": 1.0,
+    "B3": 1.0,
+    "B4": 1.0,
+    "B5": 1.0,
+    "B6": 1.0,
+    "D1": 0.375,
+    "D2": 0.5,
+    "D3": 0.125,
+    "D4": 0.5625,
+    "D5": 0.5,
+    "E3": 0.0,
+    "N1": 0.3793103448275862,
+    "N2": 0.4074074074074074,
+    "O1": 0.625,
+    "O2": 0.375,
+    "O3": 0.75,
+    "O4": 0.375,
+    "O5": 0.625,
+    "P1": 0.125,
+    "P2": 0.375,
+    "P3": 0.375,
+    "P4": 0.125,
+    "P5": 0.25,
+    "R2": 1.0,
+    "T1": 0.125,
+    "T2": 0.125,
+    "T3": 0.25,
+    "T4": 0.75,
+    "T5": 0.5
+  },
+  "combat_accuracy": 1.0,
+  "combat_graded": 0.9925570312797294,
+  "combat_tasks": 56.0,
+  "decision_accuracy": 0.3738790327058693,
+  "decision_graded": 0.5432221937615779,
+  "decision_tasks": 232.0,
+  "fallback_count": 0,
+  "full_play_accuracy": 0.5199739250744997,
+  "full_play_graded": 0.6480669891824797,
+  "groups": {
+    "engine_combat": {
+      "acc": 1.0,
+      "acc_hi": 1.0,
+      "acc_lo": 0.9358060632812366,
+      "correct": 56,
+      "graded": 0.9925570312797296,
+      "n": 56
+    },
+    "policy_map": {
+      "acc": 0.4375,
+      "acc_hi": 0.5465886570305027,
+      "acc_lo": 0.33413860916143817,
+      "correct": 35,
+      "graded": 0.4375,
+      "n": 80
+    },
+    "value_rank": {
+      "acc": 0.35526315789473684,
+      "acc_hi": 0.43405584115142376,
+      "acc_lo": 0.2836059393980967,
+      "correct": 54,
+      "graded": 0.5602575107516474,
+      "n": 152
+    }
+  },
+  "manifest": {
+    "created_at": "2026-12-05T09:12:54.039850+00:00",
+    "extra": {
+      "combat_rollouts": 256,
+      "lookahead_sims": null,
+      "max_per_scenario": null,
+      "mode": "network",
+      "split": "eval",
+      "value_readout": "scalar"
+    },
+    "git_commit": "513cb9527c291f7206bfb882fe1f02606e71b0b5",
+    "git_dirty": false,
+    "hostname_hash": "055bc6e561ce",
+    "kind": "tavernbench",
+    "model_cfg": {
+      "cancel_cap": 2,
+      "d_ff": 768,
+      "d_model": 192,
+      "dropout": 0.0,
+      "factored": true,
+      "move_cap": 6,
+      "n_heads": 4,
+      "n_layers": 4,
+      "no_refreeze": true,
+      "text_emb_dim": 384,
+      "use_text_emb": false
+    },
+    "n_gpus": 1,
+    "seedset": null,
+    "sim_catalog_sha256": "6a8a857d87263ee05abc63b42aaf7dfad5045ec67f37c2018509b96877e68e9a",
+    "sim_source_hash": "aabaff19d45b25ea",
+    "sim_version": "37.0.2.256589",
+    "text_emb": {
+      "coverage": 0.0,
+      "effective": "zero",
+      "nonzero_rows": 0,
+      "rows": 3984,
+      "sha256": "9059d5ee092c539657e7995ed8f4f0ebddccf63124a5d445575060dd3211d870"
+    },
+    "train_cfg": null
+  },
+  "micro_full_play_accuracy": 0.5034722222222222,
+  "mode": "network",
+  "value_readout": "scalar"
+}

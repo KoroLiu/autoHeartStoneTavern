@@ -57,3 +57,78 @@ Open mechanistic questions for Codex (GPT) to investigate from the raw data & co
    - Candidate hypotheses to test (not proven): (a) overfitting to weak scripted bots via low-tier tempo / high-refresh play (`Upgrade 1.29% -> 0.70%`, `Refresh 9.1% -> 18.5%`, `Sell 0.03%`); (b) value-head calibration / saturation on out-of-distribution high-MMR `TavernBench` states (since `D1/D3/D5/E3/O1..O5/P1..P5/T1..T5` are evaluated via `value(s)`!); (c) entropy over-sharpening (`norm_ent -> 0.178`) or joint vs type-only entropy gradient distortion; (d) `gamma=1.0, gae_lambda=0.995` credit assignment decay over `~308 dec/g`; (e) missing rule-text embeddings (`text_emb = 0`).
 2. **Why did `paper18m_stage1` stochastic (`1.675`, `Top1 59.0%`) beat both joint greedy (`1.775`) and hierarchical greedy (`1.825`), whereas `small_factored_v1` greedy (`2.500`) beat stochastic (`2.770`)?**
 3. **What is the highest-leverage Stage 2 mechanism upgrade** (e.g., `diagnose_play.py` turn-by-turn board/tier/gold audit first, PFSP historical opponent pool vs paper Appendix C calibrated strength-curve library, cross-stage `KL Anchor`, best-`TavernBench` checkpoint pinning, entropy/GAE/value-head adjustments)?
+
+---
+
+## 5. Stage 2A Verified Baselines & 2-GPU Profiling (`results/stage2a_baselines/`, 2026-12-05)
+
+All measurements below were run on `TavernGym 37.0.2.256589`, `SEEDSET_ACCEPT = 30_000`, reusing the frozen node01 `R1-v0` library (`2,000` bot games, `curve_source = sim_bot_relative`, T1–T4 ratios `1.0 / 1.5 / 2.25 / 3.375`) and `HELD_OUT` R3 reference pool (`S-200`, `L-575`, `rung1_v2-875`). Small summary JSONs live in `results/stage2a_baselines/` (59 files, 855 KiB); per-game/per-item/per-table logs and Chrome traces are archived on VPS and `<LOCAL_DATA_ROOT>/runs/`.
+
+### Integrity & Parity Verification
+- **R2 `network` exact parity vs Stage 1 archive**: `S-200` `0.373879032706` (`diff = 0.00e+00`), `L-600` `0.325330390360` (`diff = 0.00e+00`).
+- **Zero runtime anomalies**: `truncated = 0`, `inject_fail = 0` across all 20,480 R1 games and 256 R3 tables; `fallback_count = 0` across all 4 models × 2 R2 modes.
+- **R1-v0 scale quality (`frac_in_0.5_2`, L-600 sample)**: T1 `100.0%` (`n=42,499`), T2 `100.0%` (`n=42,935`), T3 `99.89%` (`n=40,499`), T4 `93.44%` (`n=33,994`) — all well above the 80% threshold.
+
+### 5.1 R1-v0 Tiered Exam (`n = 512` games/tier, `SEEDSET_ACCEPT = 30_000`)
+
+**Primary decoding (`sample`, avg placement with 95% bootstrap CI; Top1% / Top4%)**:
+
+| Tier | `S-200` | `L-575` | `L-600` | `rung1_v2-875` (flat) |
+|---|---|---|---|---|
+| T0 (bots) | `2.748 [2.615, 2.889]` (24.2 / 86.5) | `1.676 [1.584, 1.771]` (59.4 / 97.1) | **`1.588 [1.510, 1.674]`** (59.8 / 98.2) | `2.744 [2.607, 2.887]` (28.7 / 85.7) |
+| T1 (×1.0) | `2.373 [2.215, 2.535]` (48.2 / 84.4) | `1.330 [1.260, 1.406]` (80.7 / 98.0) | **`1.318 [1.250, 1.391]`** (80.3 / 98.2) | `2.514 [2.367, 2.668]` (40.0 / 86.5) |
+| T2 (×1.5) | `3.906 [3.691, 4.119]` (24.8 / 60.2) | `2.090 [1.934, 2.252]` (63.3 / 87.9) | **`1.920 [1.779, 2.068]`** (64.1 / 90.2) | `4.021 [3.809, 4.230]` (24.0 / 56.1) |
+| T3 (×2.25) | `5.766 [5.553, 5.975]` (10.4 / 28.1) | `4.197 [3.941, 4.455]` (34.4 / 54.3) | **`3.682 [3.445, 3.920]`** (38.5 / 62.9) | `6.605 [6.420, 6.789]` (7.4 / 15.2) |
+| T4 (×3.375) | `7.553 [7.441, 7.656]` (1.4 / 3.5) | `6.459 [6.242, 6.674]` (12.9 / 20.1) | **`6.395 [6.184, 6.611]`** (10.0 / 20.7) | `7.615 [7.490, 7.727]` (2.9 / 4.7) |
+
+**Reference decoding (`greedy` joint argmax, avg placement with 95% CI)**:
+
+| Tier | `S-200` | `L-575` | `L-600` | `rung1_v2-875` (flat) |
+|---|---|---|---|---|
+| T0 (bots) | `2.572 [2.449, 2.699]` | `1.668 [1.578, 1.764]` | `1.596 [1.523, 1.672]` | `6.121 [5.932, 6.309]` |
+| T1 (×1.0) | `2.451 [2.299, 2.605]` | `1.361 [1.289, 1.441]` | `1.428 [1.346, 1.518]` | `6.094 [5.869, 6.309]` |
+| T2 (×1.5) | `3.412 [3.219, 3.611]` | `2.072 [1.914, 2.234]` | `1.922 [1.779, 2.070]` | `7.330 [7.172, 7.477]` |
+| T3 (×2.25) | `5.408 [5.188, 5.629]` | `4.033 [3.783, 4.287]` | `3.740 [3.502, 3.979]` | `7.924 [7.875, 7.965]` |
+| T4 (×3.375) | `7.182 [7.025, 7.328]` | `6.512 [6.291, 6.719]` | `6.623 [6.424, 6.818]` | `7.965 [7.930, 7.988]` |
+
+**Paired R1 diffs (`sample`, `L-600` minus comparator; negative = `L-600` better, `n = 512`)**:
+- `L-600 vs S-200`: T0 `-1.160 [-1.320, -1.006]`, T1 `-1.055 [-1.236, -0.883]`, T2 `-1.986 [-2.221, -1.750]`, T3 `-2.084 [-2.389, -1.777]`, T4 `-1.158 [-1.389, -0.922]` (all 5 tiers significant).
+- `L-600 vs L-575`: T0 `-0.088 [-0.213, +0.037]`, T1 `-0.012 [-0.115, +0.088]`, T2 `-0.170 [-0.357, +0.023]`, **T3 `-0.516 [-0.834, -0.199]` (significant)**, T4 `-0.064 [-0.338, +0.209]`.
+- `L-600 vs rung1_v2-875`: T0 `-1.156 [-1.316, -0.998]`, T1 `-1.195 [-1.363, -1.033]`, T2 `-2.102 [-2.355, -1.838]`, T3 `-2.924 [-3.223, -2.625]`, T4 `-1.221 [-1.459, -0.975]` (all 5 tiers significant).
+- **Note on T4 ladder steepness (`n=512` vs `n=16` smoke)**: At `n=512`, `L-600` achieves `6.395 [6.184, 6.611]` with `10.0%` Top1 and `20.7%` Top4 (whereas `S-200` is `7.553`, `1.4%` Top1 / `3.5%` Top4). T4 is challenging with clear separation and substantial headroom rather than unwinnable.
+
+### 5.2 R2 Split TavernBench (288 tasks, 95% Wilson CI, `fallback = 0`)
+
+| Model | Mode | Decision Acc | Full Play Acc | Policy-Map (80) | Value-Rank (152) | Engine-Combat (56) |
+|---|---|---:|---:|---|---|---|
+| `S-200` | `network` | 37.39% | 52.00% | `35/80` (`43.8% [33.4, 54.7]`) | `54/152` (`35.5% [28.4, 43.4]`) | `56/56` (`100%`) |
+| `L-575` | `network` | 28.38% | 45.09% | `17/80` (`21.2% [13.7, 31.4]`) | `43/152` (`28.3% [21.7, 35.9]`) | `56/56` (`100%`) |
+| `L-600` | `network` | 32.53% | 48.28% | `20/80` (`25.0% [16.8, 35.5]`) | `50/152` (`32.9% [25.9, 40.7]`) | `56/56` (`100%`) |
+| `rung1_v2-875` | `network` | 37.33% | 51.95% | `28/80` (`35.0% [25.5, 45.9]`) | `57/152` (`37.5% [30.2, 45.4]`) | `56/56` (`100%`) |
+| `S-200` | `lookahead` | 85.21% | 88.66% | `35/80` (`43.8% [33.4, 54.7]`) | `142/152` (`93.4% [88.3, 96.4]`) | `56/56` (`100%`) |
+| `L-575` | `lookahead` | 82.18% | 86.34% | `17/80` (`21.2% [13.7, 31.4]`) | `142/152` (`93.4% [88.3, 96.4]`) | `56/56` (`100%`) |
+| `L-600` | `lookahead` | 83.08% | 87.03% | `20/80` (`25.0% [16.8, 35.5]`) | `143/152` (`94.1% [89.1, 96.9]`) | `56/56` (`100%`) |
+| `rung1_v2-875` | `lookahead` | 83.53% | 87.37% | `28/80` (`35.0% [25.5, 45.9]`) | `142/152` (`93.4% [88.3, 96.4]`) | `56/56` (`100%`) |
+
+- **Policy-Map paired McNemar (`network`, 80 tasks)**: `L-600 (20/80) vs S-200 (35/80)`: `b01=22, b10=7, p=0.00813` (statistically significant drop); `L-600 vs L-575 (17/80)`: `b01=5, b10=8, p=0.581`; `L-600 vs rung1_v2-875 (28/80)`: `b01=14, b10=6, p=0.115`.
+
+### 5.3 R3 Arena Leaderboard (`n = 256` tables, `sample`, `SEEDSET_ACCEPT = 30_000`)
+
+| Rank | Model | OpenSkill μ | σ | Conservative (μ−3σ) | Seats | Avg Place | Top1% | Top4% | Role |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | `L-600_accept` | `32.242` | `2.090` | **`25.971`** | 512 | `3.449` | `16.8%` | `73.2%` | Stage 2B init |
+| 2 | `L-575` | `29.551` | `2.086` | `23.292` | 512 | `3.559` | `18.9%` | `68.8%` | `HELD_OUT` (Stage 2 acceptance ref) |
+| 3 | `S-200` | `21.078` | `2.073` | `14.858` | 512 | `5.250` | `5.5%` | `34.0%` | `HELD_OUT` |
+| 4 | `rung1_v2-875` | `17.084` | `2.168` | `10.580` | 512 | `5.742` | `8.8%` | `24.0%` | `HELD_OUT` |
+
+- `L-600_accept` conservative margin over `HELD_OUT`: `+2.679` vs `L-575`, `+11.113` vs `S-200`, `+15.391` vs `rung1_v2-875`.
+
+### 5.4 2-GPU DDP Iteration Profiling (`2 × RTX 4090`, FP32, steady-state iters 2–3)
+
+| Config | `mean_iter_s` | Collected dec/s | Aligned samp/s | Rollout % | Update % | `env_step` | `obs_encode` | `inference` | `rollout_other` | `backward` | `optimizer` | `ddp_sync` | `update_other` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `small` (3M, 32k/iter) | `6.94s` | `5,587` | `5,315` | `70.5%` | `29.5%` | `29.8%` | `2.5%` | `23.7%` | `14.6%` | `9.9%` | `0.1%` | `2.3%` | `17.2%` |
+| `paper18m` (18M, 65k/iter) | `22.71s` | `3,900` | `3,788` | `42.9%` | **`57.1%`** | `14.7%` | `1.3%` | `17.6%` | `9.4%` | **`25.3%`** | `0.2%` | `1.6%` | **`30.0%`** |
+
+- **`paper18m` bottleneck diagnosis**: `model_and_update_frac = 73.0%` (`update_other` 30.0% + `backward` 25.3% + `inference` 17.6% + `optimizer` 0.2%), with `torch.profiler` top CUDA ops dominated by FP32 GEMM (`aten::addmm`, `ampere_sgemm_128x128_tn`, `aten::mm`). Unlike `small` (rollout-bound at 70.5%), `paper18m` is clearly **GPU FP32 compute-bound**, making `bf16` + `torch.compile` (spec §5.5 ablation #5, keeping master weights/logits/loss/ratio in fp32) high-leverage for 18M training.
+

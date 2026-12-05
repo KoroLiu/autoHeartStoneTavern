@@ -1,0 +1,39 @@
+{
+  "created_at": "2026-12-05T08:40:35.542652+00:00",
+  "extra": {
+    "ckpt_name": "ckpt_step_00000875.pt",
+    "ckpt_sha256": "787847ebaecba1645151e3aa9212072e54473ffe6b061ac049a40742bdbd2026",
+    "label": "rung1_v2-875_accept",
+    "seedset_name": "accept"
+  },
+  "git_commit": "513cb9527c291f7206bfb882fe1f02606e71b0b5",
+  "git_dirty": false,
+  "hostname_hash": "055bc6e561ce",
+  "kind": "eval_suite",
+  "model_cfg": {
+    "cancel_cap": 0,
+    "d_ff": 768,
+    "d_model": 192,
+    "dropout": 0.0,
+    "factored": false,
+    "move_cap": 0,
+    "n_heads": 4,
+    "n_layers": 4,
+    "no_refreeze": false,
+    "text_emb_dim": 384,
+    "use_text_emb": false
+  },
+  "n_gpus": 1,
+  "seedset": 30000,
+  "sim_catalog_sha256": "6a8a857d87263ee05abc63b42aaf7dfad5045ec67f37c2018509b96877e68e9a",
+  "sim_source_hash": "aabaff19d45b25ea",
+  "sim_version": "37.0.2.256589",
+  "text_emb": {
+    "coverage": 0.0,
+    "effective": "zero",
+    "nonzero_rows": 0,
+    "rows": 3984,
+    "sha256": "9059d5ee092c539657e7995ed8f4f0ebddccf63124a5d445575060dd3211d870"
+  },
+  "train_cfg": null
+}
