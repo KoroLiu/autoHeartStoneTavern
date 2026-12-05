@@ -99,3 +99,37 @@ VERDICT: FIX-FIRST
 NEW-P0 src/autotavern_rl/eval_suite.py:192 — 修复前每个 checkpoint 都重新计算 R3 对手池摘要。现在 watch 始终登记启动时的摘要，R3 却按路径加载当前权重。替换池文件后，后续候选对新对手打出的成绩会被记到旧对手名下。
 
 VERDICT: FIX-FIRST
+
+---
+
+## Follow-up: bot-relative R1 ladder (one round, after the architecture review)
+
+Change (Koro 2026-12-05, via the architecture review): Firestone 37.2 curves do not separate tiers (season reset + survivorship), so R1-v0 tiers become a bot-relative ladder (base = per-turn median bot `board_stats` over train + exam; T1..T4 = base × 1.0/1.5/2.25/3.375; `curve_source=sim_bot_relative`). One Codex round on the change only (`git diff 3afbb34..56a336f` plus the spec edit), as agreed for a small change.
+
+Verdict **FIX-FIRST** (3 P1, 2 P2). All three P1s and the two simple P2s were fixed with tests that fail before the fix; no second round.
+
+| # | Sev | Finding | Fix |
+|---|---|---|---|
+| 1 | P1 | `--curves-only` stamps the installed simulator version (and default `max_turn`) on an old library | reads both libraries' `sim_version`/`max_turn`, refuses a mismatch, uses them |
+| 2 | P1 | median silently drops empty boards | zeros count toward the median; only a non-positive median is treated as missing for the log fill |
+| 3 | P1 | chunks saved before the change would `KeyError` on merge | merge refuses them with a clear "older eval_r1" error (no silent zero) |
+| 4 | P2 | merge keeps only the first chunk's `curve_source` | mixed `curve_source` across chunks is refused |
+| 5 | P2 | `frac_in_0.5_2` shows 0.0 with no samples; weak test | `None` when there are no samples; stronger arithmetic test in backlog |
+
+### Raw output
+
+**P1 · `--curves-only` 可能把旧库标成当前模拟器版本。** `src/autotavern_rl/opponent_library.py:400` 只取两个库的条目，丢弃库头元数据。`src/autotavern_rl/opponent_library.py:334` 随后用当前安装的 `taverngym.game_version()` 填写 `sim_version`。升级模拟器后重算旧库，会得到由旧版本阵容算出、却标为新版本的曲线。这个入口应读取并核对两个库记录的版本。它也会把 CLI 默认的 `max_turn=15` 用于旧库，按非默认回合数采集的库需要显式重传该参数才能复现原曲线。见 `src/autotavern_rl/opponent_library.py:388`、`src/autotavern_rl/opponent_library.py:401`。
+
+**P1 · 中位数静默排除了零战力条目。** `src/autotavern_rl/opponent_library.py:326` 在计算中位数前过滤 `board_stats <= 0`。例如某回合有 `[0, 10, 20]` 三个条目，规定的基准是 `10`，实现给出 `15`，四档目标都会偏高。如果库格式保证战力严格为正，可以在读取时显式拒绝违规条目。否则应计入零值，并明确零中位数如何参与对数插值。当前 diff 没有给出库格式的这项保证。
+
+**P1 · 旧分块不能直接续跑合并。** `src/autotavern_rl/eval_r1.py:441` 新增两个必读计数，`src/autotavern_rl/eval_r1.py:448` 直接从每块的 `timing` 取值。改动前保存的块没有这些键，合并时会触发 `KeyError`，T0 也受影响。续跑入口若允许复用旧块，应识别并重跑受影响的块，不能将未知的历史计数补为零。
+
+**P2 · 合并只认第一块的曲线来源。** `src/autotavern_rl/eval_r1.py:449` 对同源分块能保留 `curve_source`，但传入不同来源的块时，报告只采用第一块的标签。正常套件调用已把曲线文件哈希放入 `condition`，因此这主要影响直接调用 `merge_r1` 的场景。见 `src/autotavern_rl/eval_suite.py:247`。
+
+**P2 · 缩放统计的测试没有验证关键算术。** `src/autotavern_rl/eval_r1.py:422` 在分母为零时报告 `0.0`，T0 或全部注入失败时，会把“没有样本”显示成“命中率 0%”。`tests/test_eval_r1.py:66` 只断言比例在 `[0, 1]` 内，漏减一次回滚或合并时错用未加权平均都可能通过。建议用两块不同分母、含一次回滚的已知计数断言最终分子和分母。
+
+**其余核对。** 对严格为正的条目，代码先按回合取中位数，再调用 `_fill_log_linear`，最后乘四档倍率，因此默认倍率保证同一回合 `T1 < T2 < T3 < T4`。插值函数正文未出现在 diff 中，无法独立核实缺失回合的具体数值。两个 CLI 路径都使用 train 和 exam，输出保留 `curves` 并记录两个库文件的 SHA-256。所示套件路径已移除 `"37.2"` 默认值，T1–T4 缺来源会报错，T0 顶层来源为 `None`。缩放计数在注入成功后增加，边界 `0.5` 和 `2` 均计入，成功恢复原状态后扣回同一组计数。新格式分块先累加分子、分母，再计算比例，这部分算术正确。见 `src/autotavern_rl/opponent_library.py:275`、`src/autotavern_rl/opponent_library.py:328`、`src/autotavern_rl/opponent_library.py:346`、`src/autotavern_rl/opponent_library.py:417`、`src/autotavern_rl/eval_r1.py:285`、`src/autotavern_rl/eval_r1.py:363`、`src/autotavern_rl/eval_suite.py:244`。
+
+**单列额外防御代码。** `src/autotavern_rl/opponent_library.py:322` 校验自定义倍率的数量、正值和递增关系。`src/autotavern_rl/opponent_library.py:398` 拒绝缺少输出路径的 `--curves-only`。`src/autotavern_rl/eval_suite.py:155` 对所有显式传入的曲线文件强制检查来源，范围比仅对 T1–T4 强制检查略宽。
+
+VERDICT: FIX-FIRST

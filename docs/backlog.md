@@ -22,3 +22,5 @@
 - **[P2] EndTurn 被拒时诊断会重复计数**：`src/autotavern_rl/eval_r1.py` 学习者在 `env.step` 之前就记 EndTurn 快照；若该动作被拒、下一步重试，同一回合计两次。建议先暂存快照，step 后确认未被拒再计入。
 - **[P2] `--period` 改了仍标 `curve_source=37.2`**：`src/autotavern_rl/firestone_curves.py` CLI。建议 M4 只接受 `last-patch`，或从归档元数据确定版本。
 - **[P2，Codex 记为 P1，作者有异议] 采样出牌的随机流按 chunk 播种**：`eval_r1.evaluate_r1` / `arena.play_tables` 用每个 chunk 第一局的种子初始化 Torch RNG。同一 chunk 大小下结果可完全复现（`r1_chunk`/`r3_chunk` 写进 summary 的 config，改了会被拒绝续跑），两个模型之间本来就不共享策略随机性，配对靠的是种子、座位和库席对手（已按局/回合/座位独立）。若以后需要"单独重跑某一局得到同样轨迹"，可改为每局（R3 每桌每席）独立的 Gumbel 噪声流。
+- **[P2] 大库时库席抽样是线性扫描**：`src/autotavern_rl/opponent_library.py` `LibrarySeatController._pick` 每次对该回合全部条目算对数距离再排序。条目已按 `board_stats` 排好，可改为二分查找目标值、向两侧取最近 k 条。本机 400 局库（考试库每回合约 760 条）单次注入（7 席）约 6–11 ms；node01 用 2000 局库时每回合约 3,800 条，预计再增加约 10 ms/次。（作者自记，非 Codex 提出）
+- **[P2] 缩放比例统计的测试偏弱**：`tests/test_eval_r1.py` 只断言比例在 [0, 1]。建议用两块不同分母、含一次回滚的已知计数，断言合并后的分子分母。（Codex 相对阶梯审阅）
