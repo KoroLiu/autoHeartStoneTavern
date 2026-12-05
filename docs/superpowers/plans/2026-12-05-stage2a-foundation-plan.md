@@ -27,7 +27,7 @@
 - **每个里程碑结束**：
   1. `pytest -v` 全绿 + 隐私扫描为零；
   2. Antigravity 自行发起 Codex 只读审阅：`git diff main...HEAD | codex exec -s read-only --ephemeral -`（默认 high 强度），提示词要求逐条给出 `file:line`、`P0/P1/P2` 分级和最终 `GO / FIX-FIRST`，审阅原文存为 `docs/audits/<日期>_codex_stage2a_<里程碑>.md` 并提交；
-  3. `FIX-FIRST` 的项修完后再审一次，直到 `GO`；
+  3. 轮数上限与阻塞标准照 `AGENTS.md` §4 "Review loop cap"（最多 2 轮，只有 P0/P1 阻塞，P2 记 `docs/backlog.md`）；
   4. 标有 "Claude" 的里程碑：停下来请 Koro 通知 Claude Code 审阅（看架构是否偏离设计、与 spec 是否一致），通过后再继续；
   5. 推送分支、开 PR 到 `main`，PR 正文附 Codex 审阅结论链接与"合并后在 node01 上做"的命令，**由 Koro 合并**；
   6. 合并后从新的 `main` 继续下一个里程碑（分支可沿用 `agy/stage2a`，先 rebase 到 `main`）。
