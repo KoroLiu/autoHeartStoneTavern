@@ -141,3 +141,98 @@ def test_audit_library_detects_source_seed_overlap_and_returns_nonzero(mini_libr
     report = json.loads(out_p.read_text(encoding="utf-8"))
     assert report["split_overlap_seeds"] > 0
     assert report["source_seed_isolation"]["overlap_count"] == report["split_overlap_seeds"]
+
+
+def test_audit_library_refuses_to_overwrite_input_files(mini_library_dir):
+    mod = _load_audit_module()
+    exam_p = mini_library_dir["exam"]
+    train_p = mini_library_dir["train"]
+    curves_p = mini_library_dir["curves"]
+
+    for target in (exam_p, train_p, curves_p):
+        before = _sha256(target)
+        with pytest.raises(ValueError, match="overwrite"):
+            mod.main(
+                [
+                    "--library", str(exam_p),
+                    "--train-library", str(train_p),
+                    "--exam-library", str(exam_p),
+                    "--curves", str(curves_p),
+                    "--out", str(target),
+                    "--sample-draws", "10",
+                    "--audit-turn", "2",
+                    "--max-turn", "6",
+                ]
+            )
+        assert _sha256(target) == before
+
+
+def test_audit_library_fails_when_injection_does_not_occur(mini_library_dir, tmp_path, monkeypatch):
+    mod = _load_audit_module()
+    exam_p = mini_library_dir["exam"]
+    curves_p = mini_library_dir["curves"]
+    out_p = tmp_path / "audit_no_inject.json"
+
+    monkeypatch.setattr(
+        mod.LibrarySeatController,
+        "on_turn_start",
+        lambda self, env, slot, seats, turn: {
+            "injected": False, "turn": turn, "seats": [], "scales": [], "board_stats": [], "targets": [],
+        },
+    )
+    rc = mod.main(
+        [
+            "--library", str(exam_p),
+            "--curves", str(curves_p),
+            "--out", str(out_p),
+            "--sample-draws", "20",
+            "--audit-turn", "2",
+            "--max-turn", "6",
+        ]
+    )
+    assert rc != 0
+    report = json.loads(out_p.read_text(encoding="utf-8"))
+    hidden = report["hidden_player_fields"]
+    assert hidden["injected"] is False
+    assert hidden["retained_host_count"] == 0
+    assert all(v == "injection_failed" for v in hidden["uncopied_field_behavior"].values())
+    assert hidden["sentinel_counters_round_trip"]["gem_atk"]["status"] == "injection_failed"
+
+
+def test_audit_library_rejects_missing_tier_in_curves(mini_library_dir, tmp_path):
+    mod = _load_audit_module()
+    exam_p = mini_library_dir["exam"]
+    curves_data = json.loads(mini_library_dir["curves"].read_text(encoding="utf-8"))
+    curves_data["curves"].pop("T4")
+    bad_curves = tmp_path / "missing_t4.json"
+    bad_curves.write_text(json.dumps(curves_data), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="T4"):
+        mod.main(
+            [
+                "--library", str(exam_p),
+                "--curves", str(bad_curves),
+                "--out", str(tmp_path / "out.json"),
+                "--sample-draws", "20",
+                "--audit-turn", "2",
+                "--max-turn", "6",
+            ]
+        )
+
+    # Also reject curves missing a requested turn inside an existing tier.
+    curves_data2 = json.loads(mini_library_dir["curves"].read_text(encoding="utf-8"))
+    curves_data2["curves"]["T3"].pop("6")
+    bad_curves2 = tmp_path / "missing_turn6.json"
+    bad_curves2.write_text(json.dumps(curves_data2), encoding="utf-8")
+    with pytest.raises(ValueError, match="T3"):
+        mod.main(
+            [
+                "--library", str(exam_p),
+                "--curves", str(bad_curves2),
+                "--out", str(tmp_path / "out2.json"),
+                "--sample-draws", "20",
+                "--audit-turn", "2",
+                "--max-turn", "6",
+            ]
+        )
+

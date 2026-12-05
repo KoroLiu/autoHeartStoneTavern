@@ -53,6 +53,7 @@ def test_stage2b_run1_matches_spec_v2_and_4gpu_budget():
     assert cfg.gae_lambda == pytest.approx(0.995)
     assert cfg.entropy_mode == "joint"
     assert cfg.entropy_coef == pytest.approx(0.002)
+    assert cfg.keep_slim == 16
 
     assert cfg.kl_anchor is not None
     ka = _validate_kl_anchor(cfg.kl_anchor)
@@ -126,5 +127,11 @@ def test_stage2b_runbook_covers_required_sections_and_templates():
         "scripts/run_stage_tmux.sh",
         "scripts/run_side_worker.sh",
         "fp32",
+        "AUDIT_RC",
+        "--nproc_per_node=4",
+        "keep_slim",
     ):
         assert needle in txt, f"Runbook missing expected reference: {needle}"
+    # 18M controls must run on 4 GPUs (matching Run 1's 4 GPUs x n_games_per_rank=32 = 128 tables/wave).
+    assert "run_side_worker.sh ctrl_4v4 4" in txt
+    assert "run_side_worker.sh ctrl_no_anchor 4" in txt

@@ -53,14 +53,24 @@ git pull https://ghfast.top/https://github.com/KoroLiu/autoHeartStoneTavern main
 PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"; export PYTHONPATH="$PWD/src"
 
 mkdir -p "$AUTOTAVERN_ROOT/runs/stage2b_audit"
+AUDIT_RC=0
 "$PY" scripts/audit_library.py \
   --library "$AUTOTAVERN_ROOT/data/r1v0/r1v0_exam.jsonl.gz" \
   --train-library "$AUTOTAVERN_ROOT/data/r1v0/r1v0_train.jsonl.gz" \
+  --exam-library "$AUTOTAVERN_ROOT/data/r1v0/r1v0_exam.jsonl.gz" \
   --curves "$AUTOTAVERN_ROOT/data/r1v0/curves_sim_bot_relative.json" \
   --out "$AUTOTAVERN_ROOT/runs/stage2b_audit/r1v0_audit.json" \
-  --sample-draws 1000
-"$PY" -m autotavern_rl.artifact_sync --run stage2b_audit --category diagnose \
-  "$AUTOTAVERN_ROOT/runs/stage2b_audit/r1v0_audit.json"
+  --sample-draws 1000 || AUDIT_RC=$?
+if [[ -f "$AUTOTAVERN_ROOT/runs/stage2b_audit/r1v0_audit.json" ]]; then
+  "$PY" -m autotavern_rl.artifact_sync --run stage2b_audit --category diagnose \
+    "$AUTOTAVERN_ROOT/runs/stage2b_audit/r1v0_audit.json"
+fi
+if [[ "$AUDIT_RC" -ne 0 ]]; then
+  echo "AUDIT FAILED (rc=$AUDIT_RC): inspect r1v0_audit.json before proceeding" >&2
+  (exit "$AUDIT_RC")
+else
+  echo "AUDIT PASSED"
+fi
 ```
 
 成功标志：
@@ -109,7 +119,7 @@ tail -n 30 "$AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/train.log"
 
 ## 步骤 ③：副卡异步评估（R1 / R2 / R3）
 
-> 当 Run 1 占用全部 4 卡时，直接挂起下面 1 卡副任务也是安全的：`lab_guard` 会识别当前已占满 4 卡，在 Run 1 完成后自动接棒执行（或在 Run 1 使用 2 卡时立即并行跑）。评估均使用 `SEEDSET_SELECT`（`--seedset select`，用于 2B 选模与晋级判定，不碰 `accept`/`final`）。
+> 当 Run 1 占用全部 4 卡时，直接挂起下面 1 卡副任务也是安全的：`lab_guard` 会识别当前已占满 4 卡，在 Run 1 完成后自动接棒执行（或在 Run 1 使用 2 卡时立即并行跑）。Run 1 配置已将 `keep_slim: 16`（约 1.15 GB），确保 400 轮产出的全部 16 个精简权重在训练结束后仍留在本地目录，不会因清理漏评早期步数；若后续续跑到 800 到 1,600 轮需补评已被本地清理的更早步数，可先用 `scripts/pull_vps_data.py --run stage2b_run1_paper18m --what ckpt` 从 VPS 取回归档权重再以 `eval_suite --ckpt` 单点补评。评估均使用 `SEEDSET_SELECT`（`--seedset select`，用于 2B 选模与晋级判定，不碰 `accept`/`final`）。
 
 **监视 Run 1 全部精简 checkpoint（`--watch --every-slim`）**：
 
@@ -169,7 +179,9 @@ for tag in base lam1 type_ent; do
 done
 ```
 
-### 4.2 18M 因果对照（100 轮：`4v4 + 同 Anchor` 与 `2/4/2 + 无 Anchor`）
+### 4.2 18M 因果对照（100 轮，与 Run 1 同为 4 卡 × `n_games_per_rank=32` = 128 桌/波：`4v4 + 同 Anchor` 与 `2/4/2 + 无 Anchor`）
+
+> 为保证与 4 卡 Run 1 的严格单变量因果可比（相同并发桌数 128 桌/波、相同 PFSP 胜率窗更新节奏与相同每轮 65,536 对齐决策），两个 18M 对照均以 **4 卡** 排队运行（每组 100 轮约 35 分钟，在 Run 1 结束后由 `lab_guard` 自动顺序接棒）。
 
 ```bash
 export AUTOTAVERN_ROOT="$HOME/autoHeartStoneTavern"
@@ -179,11 +191,11 @@ PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"; export PYTHONPATH="$
 
 INIT_CKPT="$AUTOTAVERN_ROOT/runs/paper18m_stage1/checkpoints/ckpt_step_00000600.pt"
 
-bash scripts/run_side_worker.sh ctrl_4v4 2 \
-  "$PY -m torch.distributed.run --standalone --nproc_per_node=2 -m autotavern_rl.ppo_train --model-cfg configs/model_paper.yaml --train-cfg configs/ppo_stage2b_ctrl_4v4_paper18m.yaml --run-dir $AUTOTAVERN_ROOT/runs/stage2b_ctrl_4v4_paper18m --init-from $INIT_CKPT --resume"
+bash scripts/run_side_worker.sh ctrl_4v4 4 \
+  "$PY -m torch.distributed.run --standalone --nproc_per_node=4 -m autotavern_rl.ppo_train --model-cfg configs/model_paper.yaml --train-cfg configs/ppo_stage2b_ctrl_4v4_paper18m.yaml --run-dir $AUTOTAVERN_ROOT/runs/stage2b_ctrl_4v4_paper18m --init-from $INIT_CKPT --resume"
 
-bash scripts/run_side_worker.sh ctrl_no_anchor 2 \
-  "$PY -m torch.distributed.run --standalone --nproc_per_node=2 -m autotavern_rl.ppo_train --model-cfg configs/model_paper.yaml --train-cfg configs/ppo_stage2b_ctrl_no_anchor_paper18m.yaml --run-dir $AUTOTAVERN_ROOT/runs/stage2b_ctrl_no_anchor_paper18m --init-from $INIT_CKPT --resume"
+bash scripts/run_side_worker.sh ctrl_no_anchor 4 \
+  "$PY -m torch.distributed.run --standalone --nproc_per_node=4 -m autotavern_rl.ppo_train --model-cfg configs/model_paper.yaml --train-cfg configs/ppo_stage2b_ctrl_no_anchor_paper18m.yaml --run-dir $AUTOTAVERN_ROOT/runs/stage2b_ctrl_no_anchor_paper18m --init-from $INIT_CKPT --resume"
 ```
 
 > 说明：副任务里同时带 `--init-from` 与 `--resume` 是安全的——首次启动尚无断点时从 `INIT_CKPT` 热启，撞卡礼让后重拉起时已有断点则优先 `--resume` 无损续跑。

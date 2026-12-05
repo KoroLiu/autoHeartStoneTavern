@@ -152,6 +152,7 @@ def audit_hidden_player_fields(
 
     pre_player = copy.deepcopy(json.loads(env.save(0))["game"]["players"][probe_seat])
     info = ctl.on_turn_start(env, 0, seats=alive_seats, turn=actual_turn)
+    injected = bool(info.get("injected", False))
     post_player = json.loads(env.save(0))["game"]["players"][probe_seat]
 
     copied_set = set(COPIED_PLAYER_FIELDS)
@@ -161,19 +162,25 @@ def audit_hidden_player_fields(
     field_behavior: dict[str, str] = {}
     retained_count = 0
     changed_count = 0
-    for k in uncopied_keys:
-        if post_player.get(k) == pre_player.get(k):
-            field_behavior[k] = "retained_host_state"
-            retained_count += 1
-        else:
-            field_behavior[k] = "reset_or_changed"
-            changed_count += 1
+    if not injected:
+        for k in uncopied_keys:
+            field_behavior[k] = "injection_failed"
+    else:
+        for k in uncopied_keys:
+            if post_player.get(k) == pre_player.get(k):
+                field_behavior[k] = "retained_host_state"
+                retained_count += 1
+            else:
+                field_behavior[k] = "reset_or_changed"
+                changed_count += 1
 
     post_stats = post_player.get("stats") if isinstance(post_player.get("stats"), dict) else {}
     sentinel_results: dict[str, dict[str, Any]] = {}
     for k, sent_val in probed_sentinels.items():
         after_val = post_stats.get(k)
-        if after_val == sent_val:
+        if not injected:
+            status = "injection_failed"
+        elif after_val == sent_val:
             status = "retained_host_state"
         elif after_val == 0:
             status = "zeroed"
@@ -195,7 +202,7 @@ def audit_hidden_player_fields(
     return {
         "audit_turn": int(actual_turn),
         "probe_seat": int(probe_seat),
-        "injected": bool(info.get("injected", False)),
+        "injected": injected,
         "copied_fields": list(COPIED_PLAYER_FIELDS),
         "library_entry_keys": sorted(sample_entry_keys),
         "total_player_top_level_keys": len(all_keys),
@@ -249,14 +256,23 @@ def audit_diversity(
     """Simulate `LibrarySeatController._pick` across tiers x turns and measure effective lineup diversity."""
     if sample_draws < 1:
         raise ValueError(f"sample_draws must be >= 1, got {sample_draws}")
+    missing_tiers = [t for t in tiers if t not in curves or not curves[t]]
+    if missing_tiers:
+        raise ValueError(f"Curves JSON missing required tiers: {missing_tiers}")
+    req_turns = list(range(1, int(max_turn) + 1))
+    missing_turns_by_tier = {
+        t: [turn for turn in req_turns if turn not in curves[t]]
+        for t in tiers
+        if any(turn not in curves[t] for turn in req_turns)
+    }
+    if missing_turns_by_tier:
+        raise ValueError(f"Curves JSON missing required turns: {missing_turns_by_tier}")
 
     diversity: dict[str, dict[str, dict[str, Any]]] = {}
     eff_table: dict[str, dict[str, float]] = {}
     tier_summary: dict[str, dict[str, Any]] = {}
 
     for tier_idx, tier in enumerate(tiers):
-        if tier not in curves:
-            continue
         ctl = LibrarySeatController(
             entries_by_turn,
             curve=curves[tier],
@@ -289,7 +305,7 @@ def audit_diversity(
             for _ in range(int(sample_draws)):
                 goal = target * (math.exp(rng.normal(0.0, float(sigma))) if sigma > 0 else 1.0)
                 picked = ctl._pick(turn, goal, rng)
-                entry_idx = id_map.get(id(picked), -1)
+                entry_idx = id_map[id(picked)]
                 entry_hits[entry_idx] += 1
                 seed_hits[int(picked["source_seed"])] += 1
 
@@ -357,13 +373,20 @@ def main(argv: list[str] | None = None) -> int:
     curves_path = Path(args.curves)
     out_path = Path(args.out)
 
+    # Source-seed isolation: compare --train-library vs --exam-library (falling back to --library if only train+library given).
+    train_path = Path(args.train_library) if args.train_library else None
+    exam_path = Path(args.exam_library) if args.exam_library else (primary_path if train_path and args.library else None)
+
+    # Strictly read-only guard: refuse to write report over any input library or curve file.
+    out_resolved = out_path.resolve()
+    for inp in (primary_path, curves_path, train_path, exam_path):
+        if inp is not None and inp.resolve() == out_resolved:
+            raise ValueError(f"Refusing to overwrite read-only input file with --out: {out_path.name}")
+
     entries, lib_meta = load_library(primary_path)
     entries_by_turn = group_by_turn(entries)
     curves, curves_meta = _load_curves(curves_path)
 
-    # Source-seed isolation: compare --train-library vs --exam-library (falling back to --library if only train+library given).
-    train_path = Path(args.train_library) if args.train_library else None
-    exam_path = Path(args.exam_library) if args.exam_library else (primary_path if train_path and args.library else None)
     train_entries: list[LibraryEntry] | None = None
     exam_entries: list[LibraryEntry] | None = None
     if train_path is not None and exam_path is not None:
@@ -432,20 +455,29 @@ def main(argv: list[str] | None = None) -> int:
     write_manifest(out_path, report)
     print(
         f"[audit_library] wrote {out_path.name}: "
+        f"injected={hidden['injected']}, "
         f"uncopied_keys={len(hidden['uncopied_top_level_keys'])} "
         f"(retained={hidden['retained_host_count']}), "
         f"split_overlap_seeds={report['split_overlap_seeds']}, "
         f"min_Neff={ {t: round(s['min_effective_unique_entries'], 2) for t, s in tier_summary.items()} }",
         flush=True,
     )
+    failed = False
+    if not hidden["injected"]:
+        print(
+            "[audit_library] ERROR: LibrarySeatController.on_turn_start did not inject; "
+            "hidden-field round-trip audit is inconclusive",
+            file=sys.stderr,
+        )
+        failed = True
     if isolation["checked"] and (isolation["overlap_count"] or 0) > 0:
         print(
             f"[audit_library] ERROR: source_seed leakage detected between train and exam "
             f"({isolation['overlap_count']} overlapping seeds; sample={isolation['overlap_sample'][:5]})",
             file=sys.stderr,
         )
-        return 1
-    return 0
+        failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

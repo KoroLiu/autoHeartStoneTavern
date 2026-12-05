@@ -41,7 +41,7 @@ opponent_mix: null
 
 checkpoint_every_iters: 25
 slim_every_iters: 25
-keep_slim: 4
+keep_slim: 16
 keep_full_checkpoints: 2
 eval_every_iters: 0
 eval_bot_games: 64
