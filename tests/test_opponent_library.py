@@ -283,3 +283,22 @@ def test_cli_emits_relative_curves_with_library_hashes(tmp_path):
     out2 = tmp_path / "again.json"
     library_main(["--out-dir", str(tmp_path / "lib"), "--curves-only", "--emit-relative-curves", str(out2)])
     assert json.loads(out2.read_text(encoding="utf-8"))["curves"] == obj["curves"]
+
+
+def test_relative_ladder_median_counts_empty_boards():  # Codex ladder review P1
+    lad = relative_ladder_curves([_stats_entry(3, v) for v in (0, 10, 20)], max_turn=3)
+    assert lad["base"][3] == 10.0
+
+
+def test_curves_only_uses_library_sim_version_and_max_turn(tmp_path, real_entries):  # Codex ladder review P1
+    lib = tmp_path / "lib"
+    short = [e for e in real_entries if e["turn"] <= 6]
+    save_library(lib / "r1v0_train.jsonl.gz", short, {"split": "train", "max_turn": 6})
+    save_library(lib / "r1v0_exam.jsonl.gz", short[:10], {"split": "exam", "max_turn": 6})
+    for p in ("r1v0_train.jsonl.gz", "r1v0_exam.jsonl.gz"):  # pretend the library came from an older simulator
+        ents, meta = load_library(lib / p)
+        save_library(lib / p, ents, {**meta, "sim_version": "37.0.1.0"})
+    out = tmp_path / "c.json"
+    library_main(["--out-dir", str(lib), "--curves-only", "--emit-relative-curves", str(out)])
+    obj = json.loads(out.read_text(encoding="utf-8"))
+    assert obj["sim_version"] == "37.0.1.0" and sorted(obj["base"], key=int)[-1] == "6"

@@ -178,3 +178,16 @@ def test_library_tier_requires_curve_source(tiny_model, tiny_adapter, exam_libra
             tiny_model, tiny_adapter, tier="T1", library_path=exam_library, curves=CURVES,
             n_games=8, seedset=SEEDSET_SMOKE, decoding="greedy", threads=1,
         )  # fmt: skip
+
+
+def test_merge_refuses_old_or_mixed_chunks(tiny_model, tiny_adapter, tmp_path, exam_library):  # Codex ladder review
+    from autotavern_rl.eval_r1 import merge_r1
+
+    a = _run(tiny_model, tiny_adapter, "T1", tmp_path / "a.jsonl", lib=exam_library, n=8)
+    old = {**a, "timing": {k: v for k, v in a["timing"].items() if k not in ("scale_n", "scale_in")}}
+    with pytest.raises(ValueError, match="older"):
+        merge_r1([old], _games(tmp_path / "a.jsonl"))
+    with pytest.raises(ValueError, match="curve_source"):
+        merge_r1([a, {**a, "curve_source": "37.2"}], _games(tmp_path / "a.jsonl"))
+    t0 = _run(tiny_model, tiny_adapter, "T0", None, n=8)
+    assert t0["scale"] == {"n": 0, "frac_in_0.5_2": None}

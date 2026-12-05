@@ -421,7 +421,7 @@ def _summarize(
         "diag_state": diag.state_dict(),
         "scale": {
             "n": int(timing.get("scale_n", 0)),
-            "frac_in_0.5_2": float(timing.get("scale_in", 0)) / max(1, int(timing.get("scale_n", 0))),
+            "frac_in_0.5_2": (float(timing["scale_in"]) / int(timing["scale_n"])) if int(timing["scale_n"]) else None,
         },
         "timing": {
             **dict(timing),
@@ -439,7 +439,11 @@ def merge_r1(parts: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any
     diag = TurnStatsAccumulator()
     fuse = {k: 0 for k in _FUSE_KEYS}
     timing = {"scale_n": 0, "scale_in": 0, "wall_s": 0.0, "env_step_s": 0.0, "inject_s": 0.0, "inject_calls": 0}
+    if len({p.get("curve_source") for p in parts}) != 1:
+        raise ValueError("chunks were scored against different curve_source values")
     for p in parts:
+        if any(k not in p["timing"] for k in ("scale_n", "scale_in")):
+            raise ValueError("chunk was written by an older eval_r1 (no scale counts); delete its .parts and rerun")
         diag.merge_state(p["diag_state"])
         for k in fuse:
             fuse[k] += int(p["fuse"].get(k, 0))

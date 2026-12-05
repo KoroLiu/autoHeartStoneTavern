@@ -309,13 +309,17 @@ class LibrarySeatController:
 
 
 def relative_ladder_curves(
-    entries: Sequence[LibraryEntry], ratios: Sequence[float] = DEFAULT_LADDER_RATIOS, max_turn: int = 15
+    entries: Sequence[LibraryEntry],
+    ratios: Sequence[float] = DEFAULT_LADDER_RATIOS,
+    max_turn: int = 15,
+    sim_version: str | None = None,
 ) -> dict[str, Any]:
     """R1-v0 tier curves relative to engine-bot strength.
 
     base[t] = median `board_stats` of all bot entries at turn t (pass train AND exam entries: the base
     only describes bot strength, it is not an exam question); T_i = base x ratios[i]. Turns without
-    entries are filled log-linearly. Replaces the Firestone 37.2 curves for tiering, which do not
+    entries (or a non-positive median) are filled log-linearly. Empty boards (0) count toward the median.
+    `sim_version` defaults to the installed simulator; pass the library's own when re-deriving. Replaces the Firestone 37.2 curves for tiering, which do not
     separate the MMR brackets (new-season reset + survivorship).
     """
     r = [float(x) for x in ratios]
@@ -323,15 +327,16 @@ def relative_ladder_curves(
         raise ValueError(f"ratios must be {len(_TIER_NAMES)} positive, strictly increasing numbers, got {ratios}")
     by_turn: dict[int, list[int]] = defaultdict(list)
     for e in entries:
-        if 1 <= int(e["turn"]) <= max_turn and int(e["board_stats"]) > 0:
+        if 1 <= int(e["turn"]) <= max_turn:
             by_turn[int(e["turn"])].append(int(e["board_stats"]))
-    base = _fill_log_linear({t: float(np.median(v)) for t, v in by_turn.items()}, max_turn)
+    medians = {t: float(np.median(v)) for t, v in by_turn.items()}
+    base = _fill_log_linear({t: m for t, m in medians.items() if m > 0}, max_turn)
     return {
         "curve_source": RELATIVE_CURVE_SOURCE,
         "ratios": r,
         "base": base,
         "n_by_turn": {t: len(by_turn.get(t, [])) for t in range(1, max_turn + 1)},
-        "sim_version": taverngym.game_version(),
+        "sim_version": sim_version or taverngym.game_version(),
         "curves": {tier: {t: base[t] * k for t in base} for tier, k in zip(_TIER_NAMES, r)},
     }
 
@@ -397,8 +402,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.curves_only:
         if not args.emit_relative_curves:
             raise SystemExit("--curves-only needs --emit-relative-curves")
-        entries = [e for p in paths for e in load_library(p)[0]]
-        _emit_curves(Path(args.emit_relative_curves), entries, paths, args.max_turn)
+        loaded = [load_library(p) for p in paths]
+        metas = [m for _, m in loaded]
+        versions = {m.get("sim_version") for m in metas}
+        turns = {m.get("max_turn") for m in metas}
+        if len(versions) != 1 or len(turns) != 1:
+            raise SystemExit(f"train/exam libraries disagree on sim_version/max_turn: {versions} {turns}")
+        max_turn = int(turns.pop() or args.max_turn)
+        entries = [e for ents, _ in loaded for e in ents]
+        _emit_curves(Path(args.emit_relative_curves), entries, paths, max_turn, sim_version=versions.pop())
         return 0
 
     entries = collect_entries(args.games, args.seed_base, threads=args.threads, max_turn=args.max_turn)
@@ -422,8 +434,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _emit_curves(out: Path, entries: Sequence[LibraryEntry], paths: Sequence[Path], max_turn: int) -> None:
-    lad = relative_ladder_curves(entries, max_turn=max_turn)
+def _emit_curves(
+    out: Path, entries: Sequence[LibraryEntry], paths: Sequence[Path], max_turn: int, sim_version: str | None = None
+) -> None:
+    lad = relative_ladder_curves(entries, max_turn=max_turn, sim_version=sim_version)
     write_relative_curves(out, lad, paths)
     for t in sorted(lad["base"]):
         print(f"turn {t:2d}: base {lad['base'][t]:8.1f}  " + "  ".join(f"{k} {lad['curves'][k][t]:8.1f}" for k in _TIER_NAMES))
