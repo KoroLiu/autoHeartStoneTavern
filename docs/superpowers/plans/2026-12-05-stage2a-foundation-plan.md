@@ -12,6 +12,26 @@
 
 **执行者与审阅：** 本计划由 Antigravity 执行；Claude Code 审阅每个任务；所有改动训练核心的提交在合并前由 Codex 做只读红队复审（`AGENTS.md` §4）。
 
+## 里程碑、审阅与合并（Koro 2026-12-05 定）
+
+| 里程碑 | 任务 | 合并后在 node01 上做 | 审阅 |
+|---|---|---|---|
+| M1 | 1, 2, 3, 4 | 对 S-200 / L-575 / L-600 / rung1_v2-875 跑拆分版 R2（`network` 口径），核对与归档 `decision_accuracy` 一致 | Codex |
+| M2 | 5, 6, 12 | small 20 轮试跑（`SEEDSET_SMOKE`），核对新监控键 | Codex + Claude |
+| M3 | 13, 14 | 旧 checkpoint 全部上传 VPS 并在本机校验；副卡调度试运行 | Codex |
+| M4 | 7, 8, 9, 10, 11 | 生成曲线与 R1-v0 库，跑三把尺子 smoke | Codex + Claude |
+| M5 | 15 | 按手册跑完整基线复评与剖析 | Claude 读结果 |
+
+- **任务顺序**：按里程碑顺序做；里程碑内部按任务号。
+- **每个任务**：TDD + 至少一次提交，不必等审阅就继续下一个任务。
+- **每个里程碑结束**：
+  1. `pytest -v` 全绿 + 隐私扫描为零；
+  2. Antigravity 自行发起 Codex 只读审阅：`git diff main...HEAD | codex exec -s read-only --ephemeral -`（默认 high 强度），提示词要求逐条给出 `file:line`、`P0/P1/P2` 分级和最终 `GO / FIX-FIRST`，审阅原文存为 `docs/audits/<日期>_codex_stage2a_<里程碑>.md` 并提交；
+  3. `FIX-FIRST` 的项修完后再审一次，直到 `GO`；
+  4. 标有 "Claude" 的里程碑：停下来请 Koro 通知 Claude Code 审阅（看架构是否偏离设计、与 spec 是否一致），通过后再继续；
+  5. 推送分支、开 PR 到 `main`，PR 正文附 Codex 审阅结论链接与"合并后在 node01 上做"的命令，**由 Koro 合并**；
+  6. 合并后从新的 `main` 继续下一个里程碑（分支可沿用 `agy/stage2a`，先 rebase 到 `main`）。
+
 ## Global Constraints
 
 - 工作树与分支：`D:\agy-worktrees\HeartStone-stage2a`，分支 `agy/stage2a`，从 `claude/stage2-design` 拉出；小步提交，每个任务至少一次提交。
