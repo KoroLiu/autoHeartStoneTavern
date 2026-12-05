@@ -1064,6 +1064,24 @@ def run_training(
         except DiskGuardError as exc:
             print(f"[ppo_train] DiskGuardError on rank 0 while saving step {step_iter}: {exc}", flush=True)
 
+    def _save_slim_rank0(step_iter: int) -> None:
+        if rank != 0:
+            return
+        try:
+            saved = ckpt_mgr.save_slim(
+                step_iter,
+                base_model.state_dict(),
+                asdict(model_cfg),
+                {"iteration": step_iter, "total_decisions": total_decisions, "elapsed_s": elapsed_s},
+            )
+            print(f"[ppo_train] Saved slim checkpoint: {saved.name}", flush=True)
+            # TODO(Stage 2A Task 13, M3): upload `saved` via artifact_sync.upload_file(..., category="ckpt")
+            # and call ckpt_mgr.mark_uploaded(saved) on success. Until then nothing is marked uploaded,
+            # so prune_slim deletes nothing (the runs/ disk guard still bounds total size).
+            ckpt_mgr.prune_slim(train_cfg.keep_slim)
+        except DiskGuardError as exc:
+            print(f"[ppo_train] DiskGuardError on rank 0 while saving slim step {step_iter}: {exc}", flush=True)
+
     def _refresh_dashboard_rank0() -> None:
         if rank != 0:
             return
@@ -1347,6 +1365,9 @@ def run_training(
                     )
                     if should_ckpt:
                         _safe_save_rank0(it)
+
+                    if train_cfg.slim_every_iters > 0 and it % train_cfg.slim_every_iters == 0:
+                        _save_slim_rank0(it)
 
                     should_dash = (
                         should_ckpt
