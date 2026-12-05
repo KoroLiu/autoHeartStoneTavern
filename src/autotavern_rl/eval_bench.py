@@ -21,9 +21,36 @@ from autotavern_rl.dashboard import push_eval_json_if_configured
 from autotavern_rl.env_runner import EnvRunner
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
+from autotavern_rl.provenance import build_manifest
+from autotavern_rl.stats import binom_ci
 from autotavern_rl.watchdog import compute_action_fracs
 
 _COMBAT_SCENARIOS = frozenset({"B1", "B2", "B3", "B4", "B5", "B6", "R2"})
+ENGINE_COMBAT = _COMBAT_SCENARIOS
+POLICY_MAP = frozenset({"D2", "D4", "N1", "N2"})
+LOOKAHEAD_SCENARIOS = frozenset({*(f"{c}{k}" for c in "POT" for k in range(1, 6)), "E3", "D3", "D5"})
+_GROUP_ORDER = ("policy_map", "value_rank", "engine_combat")
+
+
+def _scenario_group(sc: str) -> str:
+    if sc in POLICY_MAP:
+        return "policy_map"
+    if sc in ENGINE_COMBAT:
+        return "engine_combat"
+    return "value_rank"
+
+
+def _resolve_opponent_seat(state_json: str, seat: int) -> tuple[int, str]:
+    try:
+        state = json.loads(state_json)
+        players = state.get("players") or []
+        if 0 <= seat < len(players):
+            opp = players[seat].get("next_opponent")
+            if isinstance(opp, int) and not isinstance(opp, bool) and 0 <= opp < len(players) and opp != seat:
+                return opp, "next_opponent"
+    except (TypeError, ValueError, KeyError):
+        pass
+    return (1 if seat == 0 else 0), "default_fallback"
 
 
 def _load_tavernbench_modules(bench_root: Path):
@@ -61,6 +88,273 @@ def _state_value(
 
 
 @torch.no_grad()
+def _state_score(
+    model: EntityTransformerPolicy,
+    g: taverngym.Game,
+    seat: int,
+    adapter: ObsAdapter,
+    device: torch.device,
+    value_readout: str = "scalar",
+) -> float:
+    if value_readout == "scalar":
+        return _state_value(model, g, seat, adapter, device)
+    if value_readout == "placement":
+        batch, mask_t, _ = _observe_game(g, seat, adapter, device)
+        _, _, pl_logits = model(batch, mask_t)
+        probs = torch.softmax(pl_logits[0].float(), dim=-1)
+        ranks = torch.arange(1, 9, dtype=torch.float32, device=probs.device)
+        expected_placement = float((probs * ranks).sum().item())
+        return -expected_placement
+    raise ValueError(f"Unsupported value_readout: {value_readout!r} (expected 'scalar' or 'placement')")
+
+
+@torch.no_grad()
+def _answer_state_task_with_record(
+    sc: str,
+    st_row: dict,
+    model: EntityTransformerPolicy,
+    adapter: ObsAdapter,
+    device: torch.device,
+    tb_engine,
+    combat_rollouts: int = 256,
+    mode: str = "network",
+    lookahead_sims: int = 256,
+    value_readout: str = "scalar",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Answer one state-backed TavernBench play task and return `(answer_obj, item_record)`."""
+    if mode not in ("network", "lookahead"):
+        raise ValueError(f"Unsupported mode: {mode!r} (expected 'network' or 'lookahead')")
+    if value_readout not in ("scalar", "placement"):
+        raise ValueError(f"Unsupported value_readout: {value_readout!r} (expected 'scalar' or 'placement')")
+
+    seat = int(st_row.get("seat", 0))
+    group = _scenario_group(sc)
+    tid = str(st_row.get("id", sc))
+
+    # Family 1: Action Map (D2, D4, N1, N2)
+    if "map" in st_row:
+        g = tb_engine.from_state(st_row["state"])
+        batch, mask_t, mask_np = _observe_game(g, seat, adapter, device)
+        logits, _, _ = model(batch, mask_t)
+        logits_np = logits[0].cpu().numpy()
+        best_a = None
+        best_score = -1e30
+        scores: list[float] = []
+        legal_scores: list[float] = []
+        n_legal = 0
+        for a_str in st_row["map"]:
+            a_idx = int(a_str)
+            is_legal = bool(mask_np[a_idx])
+            if is_legal:
+                n_legal += 1
+                score = float(logits_np[a_idx])
+                legal_scores.append(score)
+            else:
+                score = -1e20
+            scores.append(score)
+            if score > best_score:
+                best_score = score
+                best_a = a_str
+        fallback = n_legal == 0
+        n_ties = 0 if fallback else max(0, sum(1 for s in legal_scores if s == best_score) - 1)
+        ans_obj = {"answer": st_row["map"][best_a]}
+        rec = {
+            "id": tid,
+            "scenario": sc,
+            "group": group,
+            "seat": seat,
+            "n_candidates": len(st_row["map"]),
+            "n_legal": n_legal,
+            "n_applied": n_legal,
+            "n_ties": n_ties,
+            "scores": scores,
+            "answer": ans_obj["answer"],
+            "fallback": fallback,
+            "lookahead": False,
+        }
+        return ans_obj, rec
+
+    # Family 2: Candidate States (D1 hero select)
+    if "states" in st_row:
+        best_i = 0
+        best_v = -1e30
+        scores = []
+        for i, s_json in enumerate(st_row["states"]):
+            g = tb_engine.from_state(s_json)
+            v = _state_score(model, g, seat, adapter, device, value_readout=value_readout)
+            scores.append(v)
+            if v > best_v:
+                best_v = v
+                best_i = i
+        n_cand = len(st_row["states"])
+        n_ties = max(0, sum(1 for s in scores if s == best_v) - 1) if scores else 0
+        ans_obj = {"answer": st_row["answers"][best_i]}
+        rec = {
+            "id": tid,
+            "scenario": sc,
+            "group": group,
+            "seat": seat,
+            "n_candidates": n_cand,
+            "n_legal": n_cand,
+            "n_applied": n_cand,
+            "n_ties": n_ties,
+            "scores": scores,
+            "answer": ans_obj["answer"],
+            "fallback": n_cand == 0,
+            "lookahead": False,
+        }
+        return ans_obj, rec
+
+    # Family 3: Option Action Sequences (D3, D5, E3, O1-O5, T1-T5)
+    if "options" in st_row:
+        base_g = tb_engine.from_state(st_row["state"])
+        use_lookahead = mode == "lookahead" and sc in LOOKAHEAD_SCENARIOS
+        opp_seat, opp_source = _resolve_opponent_seat(st_row["state"], seat) if use_lookahead else (None, None)
+        best_ans = st_row["options"][0]["answer"]
+        best_key: tuple[float, ...] | None = None
+        scores_opt: list[float | None] = []
+        valid_keys: list[tuple[float, ...]] = []
+        n_applied = 0
+        for opt in st_row["options"]:
+            g_copy = base_g.copy()
+            ok = tb_engine.apply_ops(g_copy, opt["ops"])
+            if not ok:
+                scores_opt.append(None)
+                continue
+            n_applied += 1
+            if use_lookahead:
+                pv = tb_engine.preview(g_copy, a=seat, b=opp_seat, n=lookahead_sims)
+                primary = float(pv["win"] - pv["loss"])
+                key: tuple[float, ...] = (primary, -float(pv["dmg_taken"]))
+                scores_opt.append(primary)
+            else:
+                v = _state_score(model, g_copy, seat, adapter, device, value_readout=value_readout)
+                key = (v,)
+                scores_opt.append(v)
+            valid_keys.append(key)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_ans = opt["answer"]
+        fallback = n_applied == 0
+        n_ties = 0 if (fallback or best_key is None) else max(0, sum(1 for k in valid_keys if k == best_key) - 1)
+        ans_obj = {"answer": best_ans}
+        rec = {
+            "id": tid,
+            "scenario": sc,
+            "group": group,
+            "seat": seat,
+            "n_candidates": len(st_row["options"]),
+            "n_legal": n_applied,
+            "n_applied": n_applied,
+            "n_ties": n_ties,
+            "scores": scores_opt,
+            "answer": best_ans,
+            "fallback": fallback,
+            "lookahead": use_lookahead,
+        }
+        if use_lookahead:
+            rec["opponent_seat"] = opp_seat
+            rec["opponent_source"] = opp_source
+        return ans_obj, rec
+
+    # Family 4: Board Permutations (P1-P5)
+    if "perms" in st_row:
+        base_state = json.loads(st_row["state"])
+        orig_board = list(base_state["players"][seat]["board"])
+        use_lookahead = mode == "lookahead" and sc in LOOKAHEAD_SCENARIOS
+        opp_seat, opp_source = _resolve_opponent_seat(st_row["state"], seat) if use_lookahead else (None, None)
+        best_i = 0
+        best_key = None
+        scores = []
+        valid_keys = []
+        for i, perm in enumerate(st_row["perms"]):
+            st_copy = json.loads(st_row["state"])
+            st_copy["players"][seat]["board"] = [orig_board[idx] for idx in perm]
+            g = tb_engine.from_state(json.dumps(st_copy))
+            if use_lookahead:
+                pv = tb_engine.preview(g, a=seat, b=opp_seat, n=lookahead_sims)
+                primary = float(pv["win"] - pv["loss"])
+                key = (primary, -float(pv["dmg_taken"]))
+                scores.append(primary)
+            else:
+                v = _state_score(model, g, seat, adapter, device, value_readout=value_readout)
+                key = (v,)
+                scores.append(v)
+            valid_keys.append(key)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_i = i
+        n_cand = len(st_row["perms"])
+        n_ties = 0 if best_key is None else max(0, sum(1 for k in valid_keys if k == best_key) - 1)
+        ans_obj = {"answer": st_row["answers"][best_i]}
+        rec = {
+            "id": tid,
+            "scenario": sc,
+            "group": group,
+            "seat": seat,
+            "n_candidates": n_cand,
+            "n_legal": n_cand,
+            "n_applied": n_cand,
+            "n_ties": n_ties,
+            "scores": scores,
+            "answer": ans_obj["answer"],
+            "fallback": n_cand == 0,
+            "lookahead": use_lookahead,
+        }
+        if use_lookahead:
+            rec["opponent_seat"] = opp_seat
+            rec["opponent_source"] = opp_source
+        return ans_obj, rec
+
+    # Family 5: Combat Outcome Prediction (B1-B6, R2) using simulator combat preview
+    g = tb_engine.from_state(st_row["state"])
+    opp_seat, opp_source = _resolve_opponent_seat(st_row["state"], seat)
+    if sc == "B1":
+        me_len = len(tb_engine.me(g, seat)["board"])
+        opp_len = len(tb_engine.me(g, opp_seat)["board"])
+        ans = "you" if me_len > opp_len else ("opponent" if opp_len > me_len else "random")
+        ans_obj = {"answer": ans}
+    else:
+        pv = tb_engine.preview(g, a=seat, b=opp_seat, n=combat_rollouts)
+        if sc in ("B3", "B6"):
+            ans_obj = {
+                "win": round(pv["win"], 4),
+                "tie": round(pv["tie"], 4),
+                "loss": round(pv["loss"], 4),
+            }
+        elif sc in ("B2", "R2"):
+            ans = max(("win", "tie", "loss"), key=lambda k: pv[k])
+            ans_obj = {"answer": ans}
+        elif sc == "B4":
+            ans_obj = {"answer": round(pv["dmg_taken"], 3)}
+        elif sc == "B5":
+            r = tb_engine.dbg(g, cmd="combat_preview", a=seat, b=opp_seat, n=combat_rollouts, details=True)
+            trials = r.get("trials") or []
+            lethal_rate = sum(1 for t in trials if t.get("lethal_loss")) / max(1, len(trials))
+            ans_obj = {"answer": round(lethal_rate, 4)}
+        else:
+            raise ValueError(f"Unsupported TavernBench scenario: {sc}")
+
+    rec = {
+        "id": tid,
+        "scenario": sc,
+        "group": group,
+        "seat": seat,
+        "n_candidates": 1,
+        "n_legal": 1,
+        "n_applied": 1,
+        "n_ties": 0,
+        "scores": [],
+        "answer": ans_obj["answer"] if "answer" in ans_obj else ans_obj,
+        "fallback": False,
+        "lookahead": False,
+        "opponent_seat": opp_seat,
+        "opponent_source": opp_source,
+    }
+    return ans_obj, rec
+
+
+@torch.no_grad()
 def _answer_state_task(
     sc: str,
     st_row: dict,
@@ -69,96 +363,24 @@ def _answer_state_task(
     device: torch.device,
     tb_engine,
     combat_rollouts: int = 256,
+    mode: str = "network",
+    lookahead_sims: int = 256,
+    value_readout: str = "scalar",
 ) -> dict:
     """Answer one state-backed TavernBench play task matching our verified 5-family spike."""
-    # Family 1: Action Map (D2, D4, N1, N2)
-    if "map" in st_row:
-        seat = int(st_row.get("seat", 0))
-        g = tb_engine.from_state(st_row["state"])
-        batch, mask_t, mask_np = _observe_game(g, seat, adapter, device)
-        logits, _, _ = model(batch, mask_t)
-        logits_np = logits[0].cpu().numpy()
-        best_a = None
-        best_score = -1e30
-        for a_str in st_row["map"]:
-            a_idx = int(a_str)
-            score = float(logits_np[a_idx]) if mask_np[a_idx] else -1e20
-            if score > best_score:
-                best_score = score
-                best_a = a_str
-        return {"answer": st_row["map"][best_a]}
-
-    # Family 2: Candidate States (D1 hero select)
-    if "states" in st_row:
-        best_i = 0
-        best_v = -1e30
-        for i, s_json in enumerate(st_row["states"]):
-            g = tb_engine.from_state(s_json)
-            v = _state_value(model, g, 0, adapter, device)
-            if v > best_v:
-                best_v = v
-                best_i = i
-        return {"answer": st_row["answers"][best_i]}
-
-    # Family 3: Option Action Sequences (D3, D5, E3, O1-O5, T1-T5)
-    if "options" in st_row:
-        base_g = tb_engine.from_state(st_row["state"])
-        best_ans = st_row["options"][0]["answer"]
-        best_v = -1e30
-        for opt in st_row["options"]:
-            g_copy = base_g.copy()
-            ok = tb_engine.apply_ops(g_copy, opt["ops"])
-            if not ok:
-                continue
-            v = _state_value(model, g_copy, 0, adapter, device)
-            if v > best_v:
-                best_v = v
-                best_ans = opt["answer"]
-        return {"answer": best_ans}
-
-    # Family 4: Board Permutations (P1-P5)
-    if "perms" in st_row:
-        base_state = json.loads(st_row["state"])
-        orig_board = list(base_state["players"][0]["board"])
-        best_i = 0
-        best_v = -1e30
-        for i, perm in enumerate(st_row["perms"]):
-            st_copy = json.loads(st_row["state"])
-            st_copy["players"][0]["board"] = [orig_board[idx] for idx in perm]
-            g = tb_engine.from_state(json.dumps(st_copy))
-            v = _state_value(model, g, 0, adapter, device)
-            if v > best_v:
-                best_v = v
-                best_i = i
-        return {"answer": st_row["answers"][best_i]}
-
-    # Family 5: Combat Outcome Prediction (B1-B6, R2) using simulator combat preview
-    g = tb_engine.from_state(st_row["state"])
-    if sc == "B1":
-        me_len = len(tb_engine.me(g, 0)["board"])
-        opp_len = len(tb_engine.me(g, 1)["board"])
-        ans = "you" if me_len > opp_len else ("opponent" if opp_len > me_len else "random")
-        return {"answer": ans}
-
-    pv = tb_engine.preview(g, a=0, b=1, n=combat_rollouts)
-    if sc in ("B3", "B6"):
-        return {
-            "win": round(pv["win"], 4),
-            "tie": round(pv["tie"], 4),
-            "loss": round(pv["loss"], 4),
-        }
-    if sc in ("B2", "R2"):
-        ans = max(("win", "tie", "loss"), key=lambda k: pv[k])
-        return {"answer": ans}
-    if sc == "B4":
-        return {"answer": round(pv["dmg_taken"], 3)}
-    if sc == "B5":
-        r = tb_engine.dbg(g, cmd="combat_preview", a=0, b=1, n=combat_rollouts, details=True)
-        trials = r.get("trials") or []
-        lethal_rate = sum(1 for t in trials if t.get("lethal_loss")) / max(1, len(trials))
-        return {"answer": round(lethal_rate, 4)}
-
-    raise ValueError(f"Unsupported TavernBench scenario: {sc}")
+    ans_obj, _ = _answer_state_task_with_record(
+        sc,
+        st_row,
+        model,
+        adapter,
+        device,
+        tb_engine,
+        combat_rollouts=combat_rollouts,
+        mode=mode,
+        lookahead_sims=lookahead_sims,
+        value_readout=value_readout,
+    )
+    return ans_obj
 
 
 @torch.no_grad()
@@ -171,8 +393,17 @@ def evaluate_tavernbench(
     device: torch.device = torch.device("cpu"),
     max_per_scenario: int | None = None,
     combat_rollouts: int = 256,
-) -> dict[str, float]:
+    mode: str = "network",
+    lookahead_sims: int = 256,
+    value_readout: str = "scalar",
+    out_items: Path | None = None,
+) -> dict[str, Any]:
     """Evaluate policy on TavernBench state-backed play tasks and score via official `tavernbench.score`."""
+    if mode not in ("network", "lookahead"):
+        raise ValueError(f"Unsupported mode: {mode!r} (expected 'network' or 'lookahead')")
+    if value_readout not in ("scalar", "placement"):
+        raise ValueError(f"Unsupported value_readout: {value_readout!r} (expected 'scalar' or 'placement')")
+
     tb_engine, tb_score = _load_tavernbench_modules(bench_root)
     set_dir = bench_root / "data" / split
     labels = {
@@ -193,13 +424,18 @@ def evaluate_tavernbench(
     sc_counts: dict[str, int] = defaultdict(int)
     sc_correct: dict[str, int] = defaultdict(int)
     sc_graded: dict[str, float] = defaultdict(float)
+    grp_counts: dict[str, int] = {g: 0 for g in _GROUP_ORDER}
+    grp_correct: dict[str, int] = {g: 0 for g in _GROUP_ORDER}
+    grp_graded: dict[str, float] = {g: 0.0 for g in _GROUP_ORDER}
     rows: list[dict] = []
+    item_records: list[dict[str, Any]] = []
     decision_correct = 0
     decision_graded = 0.0
     decision_n = 0
     combat_correct = 0
     combat_graded = 0.0
     combat_n = 0
+    fallback_count = 0
 
     try:
         for st_row in states:
@@ -210,7 +446,18 @@ def evaluate_tavernbench(
             sc_counts[sc] += 1
 
             t0 = time.perf_counter()
-            ans_obj = _answer_state_task(sc, st_row, raw_model, adapter, device, tb_engine, combat_rollouts)
+            ans_obj, rec = _answer_state_task_with_record(
+                sc,
+                st_row,
+                raw_model,
+                adapter,
+                device,
+                tb_engine,
+                combat_rollouts=combat_rollouts,
+                mode=mode,
+                lookahead_sims=lookahead_sims,
+                value_readout=value_readout,
+            )
             dt = time.perf_counter() - t0
             row = {
                 "id": tid,
@@ -222,15 +469,30 @@ def evaluate_tavernbench(
             rows.append(row)
 
             ok, graded = tb_score.score_answer(labels[tid], row)
-            sc_correct[sc] += ok
-            sc_graded[sc] += graded
+            ok_int = int(ok)
+            graded_f = float(graded)
+            sc_correct[sc] += ok_int
+            sc_graded[sc] += graded_f
+
+            grp = rec["group"]
+            grp_counts[grp] += 1
+            grp_correct[grp] += ok_int
+            grp_graded[grp] += graded_f
+            if rec["fallback"]:
+                fallback_count += 1
+
+            rec["correct"] = bool(ok_int)
+            rec["graded"] = graded_f
+            rec["latency_s"] = round(dt, 4)
+            item_records.append(rec)
+
             if sc in _COMBAT_SCENARIOS:
-                combat_correct += ok
-                combat_graded += graded
+                combat_correct += ok_int
+                combat_graded += graded_f
                 combat_n += 1
             else:
-                decision_correct += ok
-                decision_graded += graded
+                decision_correct += ok_int
+                decision_graded += graded_f
                 decision_n += 1
     finally:
         if was_training:
@@ -242,11 +504,49 @@ def evaluate_tavernbench(
             for r in rows:
                 f.write(json.dumps(r) + "\n")
 
+    if out_items is not None:
+        out_items.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_items, "w", encoding="utf-8") as f:
+            for rec in item_records:
+                f.write(json.dumps(rec) + "\n")
+
     by_scenario = {sc: sc_correct[sc] / sc_counts[sc] for sc in sorted(sc_counts)}
     by_scenario_graded = {sc: sc_graded[sc] / sc_counts[sc] for sc in sorted(sc_counts)}
     dec_scs = [sc for sc in by_scenario if sc not in _COMBAT_SCENARIOS]
     cmb_scs = [sc for sc in by_scenario if sc in _COMBAT_SCENARIOS]
     total_n = max(1, decision_n + combat_n)
+
+    groups: dict[str, dict[str, Any]] = {}
+    for g in _GROUP_ORDER:
+        n_g = grp_counts[g]
+        c_g = grp_correct[g]
+        acc_g = float(c_g / n_g) if n_g > 0 else 0.0
+        lo_g, hi_g = binom_ci(c_g, n_g)
+        groups[g] = {
+            "correct": c_g,
+            "n": n_g,
+            "acc": acc_g,
+            "acc_lo": lo_g,
+            "acc_hi": hi_g,
+            "graded": float(grp_graded[g] / n_g) if n_g > 0 else 0.0,
+        }
+
+    manifest = build_manifest(
+        kind="tavernbench",
+        model_cfg=getattr(raw_model, "cfg", None),
+        train_cfg=None,
+        model=raw_model,
+        seedset=None,
+        n_gpus=1 if device.type == "cuda" else 0,
+        extra={
+            "split": split,
+            "mode": mode,
+            "value_readout": value_readout,
+            "lookahead_sims": lookahead_sims if mode == "lookahead" else None,
+            "combat_rollouts": combat_rollouts,
+            "max_per_scenario": max_per_scenario,
+        },
+    )
 
     return {
         "decision_accuracy": sum(by_scenario[sc] for sc in dec_scs) / max(1, len(dec_scs)),
@@ -259,6 +559,11 @@ def evaluate_tavernbench(
         "full_play_graded": sum(by_scenario_graded.values()) / max(1, len(by_scenario_graded)),
         "micro_full_play_accuracy": (decision_correct + combat_correct) / total_n,
         "by_scenario": by_scenario,
+        "groups": groups,
+        "fallback_count": fallback_count,
+        "mode": mode,
+        "value_readout": value_readout,
+        "manifest": manifest,
     }
 
 
@@ -479,6 +784,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--text-emb-cache", default=None)
     ap.add_argument("--bench-root", default=None)
     ap.add_argument("--split", default="eval")
+    ap.add_argument("--tb-mode", default="network", choices=("network", "lookahead"))
+    ap.add_argument("--value-readout", default="scalar", choices=("scalar", "placement"))
+    ap.add_argument("--lookahead-sims", type=int, default=256)
+    ap.add_argument("--out-items", default=None)
     ap.add_argument("--out-json", default=None)
     ap.add_argument(
         "--push-run",
@@ -512,7 +821,22 @@ def main(argv: list[str] | None = None) -> None:
         model.load_state_dict(state["model"] if "model" in state else state)
 
     res: dict[str, Any] = {
-        "vs_bots": evaluate_vs_bots(
+        "manifest": build_manifest(
+            kind="eval_bench",
+            model_cfg=model_cfg,
+            train_cfg=None,
+            model=model,
+            seedset=None,
+            n_gpus=1 if device.type == "cuda" else 0,
+            extra={
+                "bot_games": args.bot_games,
+                "tb_mode": args.tb_mode,
+                "value_readout": args.value_readout,
+            },
+        )
+    }
+    if args.bot_games > 0:
+        res["vs_bots"] = evaluate_vs_bots(
             model,
             adapter,
             n_games=args.bot_games,
@@ -521,33 +845,48 @@ def main(argv: list[str] | None = None) -> None:
             deterministic=True,
             greedy_mode="joint",
         )
-    }
-    if args.compare_stochastic:
-        res["vs_bots_hierarchical"] = evaluate_vs_bots(
-            model,
-            adapter,
-            n_games=args.bot_games,
-            threads=args.threads,
-            device=device,
-            deterministic=True,
-            greedy_mode="hierarchical",
-        )
-        res["vs_bots_stochastic"] = evaluate_vs_bots(
-            model,
-            adapter,
-            n_games=args.bot_games,
-            threads=args.threads,
-            device=device,
-            deterministic=False,
-        )
+        if args.compare_stochastic:
+            res["vs_bots_hierarchical"] = evaluate_vs_bots(
+                model,
+                adapter,
+                n_games=args.bot_games,
+                threads=args.threads,
+                device=device,
+                deterministic=True,
+                greedy_mode="hierarchical",
+            )
+            res["vs_bots_stochastic"] = evaluate_vs_bots(
+                model,
+                adapter,
+                n_games=args.bot_games,
+                threads=args.threads,
+                device=device,
+                deterministic=False,
+            )
     if args.bench_root:
         out_ans = Path(args.out_json).with_suffix(".answers.jsonl") if args.out_json else None
+        out_items = (
+            Path(args.out_items)
+            if args.out_items
+            else (Path(args.out_json).with_suffix(".items.jsonl") if args.out_json else None)
+        )
         res["tavernbench"] = evaluate_tavernbench(
-            model, adapter, Path(args.bench_root), split=args.split, out_answers=out_ans, device=device
+            model,
+            adapter,
+            Path(args.bench_root),
+            split=args.split,
+            out_answers=out_ans,
+            device=device,
+            mode=args.tb_mode,
+            lookahead_sims=args.lookahead_sims,
+            value_readout=args.value_readout,
+            out_items=out_items,
         )
     print(json.dumps(res, indent=2))
     if args.out_json:
-        Path(args.out_json).write_text(json.dumps(res, indent=2), encoding="utf-8")
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
     if args.push_run:
         ok = push_eval_json_if_configured(args.push_run, res)
         print(f"[eval_bench] VPS eval push ({args.push_run}): {'OK' if ok else 'SKIPPED_OR_FAILED'}", file=sys.stderr)
