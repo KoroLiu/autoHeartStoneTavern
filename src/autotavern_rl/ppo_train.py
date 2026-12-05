@@ -27,7 +27,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from autotavern_rl import artifact_sync
 from autotavern_rl.card_text_emb import load_or_build_card_tables
-from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
+from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError, _sha256_file
 from autotavern_rl.dashboard import (
     format_duration,
     push_dashboard_if_configured,
@@ -91,6 +91,8 @@ class TrainConfig:
     value_coef: float = 0.5
     aux_coef: float = 0.1
     lr: float = 3.0e-4
+    lr_warmup_iters: int = 0
+    lr_warmup_start: float | None = None
     grad_norm_clip: float = 1.0
     minibatch_size: int = 8192
     micro_batch_size: int = 512
@@ -121,13 +123,13 @@ class TrainConfig:
     keep_slim: int = 4  # newest slim checkpoints always kept; older ones pruned only once uploaded
     timing_breakdown: bool = True  # CUDA-synchronised backward/optimizer timers
 
-    # Reserved for Stage 2B (opponent mixer, KL anchor, --init-from): must stay None in Stage 2A.
+    # Stage 2B features: init_from is active; opponent_mix & kl_anchor remain reserved until Tasks 5-6.
     opponent_mix: dict | None = None
     kl_anchor: dict | None = None
     init_from: str | None = None
 
     def check_reserved(self) -> None:
-        for name in ("opponent_mix", "kl_anchor", "init_from"):
+        for name in ("opponent_mix", "kl_anchor"):
             if getattr(self, name) is not None:
                 raise NotImplementedError(f"Stage 2B: TrainConfig.{name} is reserved and not implemented yet")
 
@@ -858,6 +860,76 @@ def _run_periodic_eval_rank0(
     return out
 
 
+def _scheduled_lr(it: int, cfg: TrainConfig) -> float:
+    """Linear LR warmup from `lr_warmup_start` (default 0.2 * lr) at it=1 to `cfg.lr` at it=lr_warmup_iters."""
+    warmup_iters = int(cfg.lr_warmup_iters)
+    if warmup_iters < 0:
+        raise ValueError(f"lr_warmup_iters must be >= 0, got {warmup_iters}")
+    target_lr = float(cfg.lr)
+    if cfg.lr_warmup_start is not None and float(cfg.lr_warmup_start) < 0.0:
+        raise ValueError(f"lr_warmup_start must be >= 0, got {cfg.lr_warmup_start}")
+    if warmup_iters == 0 or int(it) > warmup_iters:
+        return target_lr
+    if warmup_iters == 1:
+        return target_lr
+    start_lr = float(cfg.lr_warmup_start) if cfg.lr_warmup_start is not None else float(0.2 * target_lr)
+    frac = max(0.0, min(1.0, (int(it) - 1) / float(warmup_iters - 1)))
+    return float(start_lr + frac * (target_lr - start_lr))
+
+
+_INIT_FROM_COMPAT_KEYS: tuple[str, ...] = (
+    "d_model",
+    "n_layers",
+    "n_heads",
+    "d_ff",
+    "factored",
+    "text_emb_dim",
+)
+
+
+def _load_init_from_weights(
+    init_from_path: Path,
+    base_model: EntityTransformerPolicy,
+    model_cfg: ModelConfig,
+    device: torch.device,
+) -> dict[str, str]:
+    """Load policy weights + buffers only (never optimizer/iter), preserving zero->nonzero text_emb safety."""
+    path = Path(init_from_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"init_from checkpoint not found: {path}")
+    sha = _sha256_file(path)
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    if not isinstance(ckpt, dict) or not isinstance(ckpt.get("model"), dict):
+        raise ValueError(f"init_from checkpoint {path.name} missing valid 'model' state_dict")
+
+    ckpt_mcfg = ckpt.get("model_cfg")
+    if isinstance(ckpt_mcfg, dict):
+        mismatches = []
+        for k in _INIT_FROM_COMPAT_KEYS:
+            if k in ckpt_mcfg and ckpt_mcfg[k] != getattr(model_cfg, k):
+                mismatches.append(f"{k}: ckpt={ckpt_mcfg[k]!r} != target={getattr(model_cfg, k)!r}")
+        if mismatches:
+            raise ValueError(
+                f"Incompatible model_cfg in init_from {path.name}: " + ", ".join(mismatches)
+            )
+
+    # Stage 1 -> Stage 2 text_emb transition guard (AGENTS.md §3):
+    # If target run loaded a non-zero card text table while the source checkpoint trained with all-zero
+    # text_emb, preserve the target text_emb table and zero-init text_proj.weight for exact step-0 parity.
+    target_text_emb = base_model.card_enc.text_emb.detach().clone()
+    target_has_text = bool(torch.any(target_text_emb != 0.0).item())
+    src_text_emb = ckpt["model"].get("card_enc.text_emb")
+    src_is_zero = src_text_emb is not None and not bool(torch.any(src_text_emb != 0.0).item())
+
+    base_model.load_state_dict(ckpt["model"])
+    if target_has_text and src_is_zero:
+        with torch.no_grad():
+            base_model.card_enc.text_emb.copy_(target_text_emb)
+            torch.nn.init.zeros_(base_model.card_enc.text_proj.weight)
+
+    return {"init_from_name": path.name, "init_from_sha256": sha}
+
+
 def _write_run_manifest(
     run_dir: Path,
     model_cfg: ModelConfig,
@@ -865,6 +937,7 @@ def _write_run_manifest(
     base_model: EntityTransformerPolicy,
     world_size: int,
     start_iter: int,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     """Write the allowlisted provenance manifest at every launch (a resume gets its own file)."""
     run_dir = Path(run_dir)
@@ -879,6 +952,7 @@ def _write_run_manifest(
             model=base_model,
             seedset=None,
             n_gpus=world_size,
+            extra=extra,
         )
         write_manifest(target, manifest)
     except Exception as exc:  # provenance must never kill a training run
@@ -956,6 +1030,7 @@ def run_training(
 ) -> Path:
     """Main single-process or torchrun DDP training loop with PPO watchdog and periodic eval."""
     train_cfg.check_reserved()
+    _scheduled_lr(1, train_cfg)
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -1035,6 +1110,8 @@ def run_training(
         turn_action_caps=train_cfg.turn_action_caps,
     )
 
+    resumed_from_ckpt = False
+    manifest_extra: dict[str, Any] = {}
     if resume:
         ckpt = ckpt_mgr.load_latest(map_location=device)
         if ckpt is not None:
@@ -1047,6 +1124,7 @@ def run_training(
                 runner.load_state_dict({"wave_counter": int(ckpt["runner_waves"])})
             if rank == 0 and "watchdog_state" in ckpt:
                 watchdog.load_state_dict(ckpt["watchdog_state"])
+            resumed_from_ckpt = True
             if rank == 0:
                 print(
                     f"[ppo_train] Resumed from iteration {start_iter} "
@@ -1054,8 +1132,26 @@ def run_training(
                     flush=True,
                 )
 
+    if not resumed_from_ckpt and train_cfg.init_from:
+        init_info = _load_init_from_weights(Path(train_cfg.init_from), base_model, model_cfg, device)
+        manifest_extra.update(init_info)
+        if rank == 0:
+            print(
+                f"[ppo_train] Initialized weights from {init_info['init_from_name']} "
+                f"(sha256={init_info['init_from_sha256'][:12]}, optimizer & iter reset)",
+                flush=True,
+            )
+
     if rank == 0:
-        _write_run_manifest(run_dir, model_cfg, train_cfg, base_model, world_size, start_iter)
+        _write_run_manifest(
+            run_dir,
+            model_cfg,
+            train_cfg,
+            base_model,
+            world_size,
+            start_iter,
+            extra=manifest_extra or None,
+        )
 
     model: torch.nn.Module = base_model
     if train_cfg.compile and device.type == "cuda":
@@ -1230,6 +1326,10 @@ def run_training(
                 break
             assert batch is not None
 
+            current_lr = _scheduled_lr(it, train_cfg)
+            for pg in optimizer.param_groups:
+                pg["lr"] = current_lr
+
             t_upd0 = time.perf_counter()
             upd = ppo_update_step(
                 model=model,
@@ -1314,6 +1414,7 @@ def run_training(
                     "iter_s": round(dt, 2),
                     "rollout_s": round(t_roll, 2),
                     "update_s": round(t_upd, 2),
+                    "lr": current_lr,
                     "total_decisions": total_decisions,
                     "raw_iter_decisions": g_raw_dec,
                     "decisions_per_sec": iter_decisions / dt,
@@ -1513,14 +1614,18 @@ def main() -> None:
     ap.add_argument("--train-cfg", required=True)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--text-emb-cache", default=None)
+    ap.add_argument("--init-from", default=None)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
 
     run_dir = Path(args.run_dir)
+    train_cfg = TrainConfig.from_yaml(args.train_cfg)
+    if args.init_from:
+        train_cfg.init_from = args.init_from
     run_training(
         model_cfg=ModelConfig.from_yaml(args.model_cfg),
-        train_cfg=TrainConfig.from_yaml(args.train_cfg),
+        train_cfg=train_cfg,
         run_dir=run_dir,
         text_emb_cache=Path(args.text_emb_cache) if args.text_emb_cache else None,
         resume=args.resume,
