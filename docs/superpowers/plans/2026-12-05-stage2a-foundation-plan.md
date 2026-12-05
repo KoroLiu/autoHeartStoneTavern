@@ -34,7 +34,7 @@
 
 ## Global Constraints
 
-- 工作树与分支：`D:\agy-worktrees\HeartStone-stage2a`，分支 `agy/stage2a`，从 `claude/stage2-design` 拉出；小步提交，每个任务至少一次提交。
+- 工作树与分支：执行者自己的独立工作树，分支 `agy/stage2a`，从 `claude/stage2-design` 拉出；小步提交，每个任务至少一次提交；按上面的里程碑开 PR。
 - 测试命令：conda 环境 `autoHeartStoneTavern`；`PYTHONPATH=<repo>/src`，`AUTOTAVERN_BENCH_ROOT=<AutoTavern>/tavernbench`；`pytest -v` 全绿，不跳过 DDP / 数值一致性测试。
 - 不变量（`AGENTS.md` §3）：`factored: true` + `ActionFilter(move_cap=6, no_refreeze=True, cancel_cap=2)` 在 rollout 与所有评估中一致，`record()` 只在 `env.step()` 之后对未被拒动作调用；首 minibatch `max|ratio−1| < 1e-4`；先 `keep_idx` 均匀抽样再对齐；三道 rollout 保险丝（全零 mask、连续被拒、`max_wave_steps`）在每个新 rollout/评估循环里都要有。
 - 模拟器固定 37.0.2：所有产物写 `sim_version = taverngym.game_version()`（应为 `37.0.2.256589`）和 `sim_source_hash = taverngym.source_hash()`。
