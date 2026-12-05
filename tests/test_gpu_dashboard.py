@@ -1,0 +1,564 @@
+"""TDD tests for occupied-GPU tracking, dashboard GPU visualization, and standalone VPS receiver routes."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import threading
+import urllib.error
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+from autotavern_rl import dashboard, ppo_train, resource_monitor
+from autotavern_rl.model import ModelConfig
+from autotavern_rl.ppo_train import TrainConfig
+
+
+def _load_receiver_module():
+    spec = importlib.util.spec_from_file_location(
+        "dashboard_receiver_gpu_test",
+        Path(__file__).resolve().parents[1] / "scripts" / "dashboard_receiver.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _AnchorNestingChecker(HTMLParser):
+    """Checks that no <a> element is ever nested inside another <a> element."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.nested_found = False
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag.lower() == "a":
+            if self.depth > 0:
+                self.nested_found = True
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a":
+            self.depth = max(0, self.depth - 1)
+
+
+def _make_8gpu_resource_samples(
+    *,
+    active_ids=(4, 5, 6, 7),
+    foreign_ids=(),
+    n_samples: int = 6,
+    base_t: float = 1796472400.0,
+) -> list[dict]:
+    samples = []
+    for k in range(n_samples):
+        gpus = []
+        for gid in range(8):
+            if gid in active_ids:
+                util = 88.0 if k % 2 == 1 else 28.0
+                mem_used = 8781.0 + gid * 10.0
+                power = 390.0 if k % 2 == 1 else 150.0
+                temp = 58.0 + (gid % 4)
+                fpids = 1 if gid in foreign_ids else 0
+            elif gid in foreign_ids:
+                util = 95.0
+                mem_used = 24000.0
+                power = 410.0
+                temp = 72.0
+                fpids = 1
+            else:
+                util = 0.0
+                mem_used = 638.0
+                power = 18.0
+                temp = 29.0
+                fpids = 0
+            gpus.append(
+                {
+                    "id": gid,
+                    "util": util,
+                    "mem_used_mb": mem_used,
+                    "mem_total_mb": 49140.0,
+                    "power_w": power,
+                    "temp_c": temp,
+                    "foreign_pids": fpids,
+                }
+            )
+        samples.append(
+            {
+                "t": base_t + k * 10.0,
+                "gpus": gpus,
+                "cpu_pct": 115.0,
+                "rss_gb": 2.75,
+                "disk_free_gb": 234.5,
+            }
+        )
+    return samples
+
+
+def _make_8gpu_metrics_rows(
+    *,
+    active_ids=(4, 5, 6, 7),
+    foreign_ids=(),
+    n_iters: int = 4,
+    world_size: int = 4,
+) -> list[dict]:
+    rows = []
+    for it in range(1, n_iters + 1):
+        gpus = []
+        for gid in range(8):
+            if gid in active_ids:
+                gpus.append(
+                    {
+                        "id": gid,
+                        "util_mean": 55.0 + it,
+                        "util_max": 92.0,
+                        "mem_used_mb_mean": 8780.0,
+                        "mem_used_mb_max": 8800.0,
+                        "mem_total_mb_mean": 49140.0,
+                        "mem_total_mb_max": 49140.0,
+                        "power_w_mean": 270.0 + it * 2,
+                        "power_w_max": 405.0,
+                        "temp_c_mean": 52.0,
+                        "temp_c_max": 62.0,
+                        "foreign_pids_max": 1.0 if gid in foreign_ids else 0.0,
+                    }
+                )
+            elif gid in foreign_ids:
+                gpus.append(
+                    {
+                        "id": gid,
+                        "util_mean": 96.0,
+                        "util_max": 100.0,
+                        "mem_used_mb_mean": 28000.0,
+                        "mem_used_mb_max": 28000.0,
+                        "mem_total_mb_mean": 49140.0,
+                        "mem_total_mb_max": 49140.0,
+                        "power_w_mean": 410.0,
+                        "power_w_max": 430.0,
+                        "temp_c_mean": 74.0,
+                        "temp_c_max": 76.0,
+                        "foreign_pids_max": 1.0,
+                    }
+                )
+            else:
+                gpus.append(
+                    {
+                        "id": gid,
+                        "util_mean": 0.0,
+                        "util_max": 0.0,
+                        "mem_used_mb_mean": 638.0,
+                        "mem_used_mb_max": 638.0,
+                        "mem_total_mb_mean": 49140.0,
+                        "mem_total_mb_max": 49140.0,
+                        "power_w_mean": 18.0,
+                        "power_w_max": 20.0,
+                        "temp_c_mean": 29.0,
+                        "temp_c_max": 29.0,
+                        "foreign_pids_max": 0.0,
+                    }
+                )
+        rows.append(
+            {
+                "iteration": it,
+                "wall_time_s": 1796472400.0 + it * 20.0,
+                "elapsed_s": it * 20.0,
+                "iter_s": 20.0,
+                "rollout_s": 13.0,
+                "update_s": 7.0,
+                "total_decisions": it * 65536,
+                "decisions_per_sec": 3276.8,
+                "decisions_per_game": 290.0,
+                "world_size": world_size,
+                "precision": "fp32",
+                "mode": "mixed",
+                "completed_games": 256.0,
+                "avg_placement": 3.6 - it * 0.05,
+                "top1_rate": 0.15,
+                "top4_rate": 0.65,
+                "explained_variance": 0.6,
+                "placement_acc": 0.38,
+                "entropy": 0.58,
+                "norm_entropy": 0.18,
+                "approx_kl": 0.002,
+                "resources": {
+                    "n_samples": 2,
+                    "gpus": gpus,
+                    "cpu_pct_mean": 112.0,
+                    "cpu_pct_max": 120.0,
+                    "rss_gb_mean": 2.6,
+                    "rss_gb_max": 2.8,
+                    "disk_free_gb_min": 234.5,
+                },
+            }
+        )
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# 1. parse_visible_gpu_ids & ppo_train wiring
+# ---------------------------------------------------------------------------
+
+
+def test_parse_visible_gpu_ids_valid_and_invalid(monkeypatch):
+    parse_fn = resource_monitor.parse_visible_gpu_ids
+    assert parse_fn("4,5,6,7") == [4, 5, 6, 7]
+    assert parse_fn(" 2 , 0 , 2 ") == [2, 0]
+    assert parse_fn("") is None
+    assert parse_fn("   ") is None
+    assert parse_fn("-1") is None
+    assert parse_fn("GPU-1234abcd-5678") is None
+    assert parse_fn("0,MIG-GPU-1234") is None
+    assert parse_fn("0,abc") is None
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    assert parse_fn() == [4, 5, 6, 7]
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert parse_fn() is None
+
+
+def test_ppo_train_passes_parsed_gpu_ids_to_resource_monitor(tmp_path, monkeypatch):
+    captured: dict = {}
+
+    class _StubMonitor:
+        def __init__(self, out_path, interval_s=10.0, gpu_ids=None, sampler=None, own_pids=None):
+            captured["gpu_ids"] = gpu_ids
+            captured["own_pids"] = own_pids
+
+        def start(self):
+            pass
+
+        def window_summary(self):
+            return {"n_samples": 0, "gpus": []}
+
+        def stop(self, timeout=30.0):
+            pass
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    monkeypatch.setattr(ppo_train, "ResourceMonitor", _StubMonitor)
+
+    run_dir = tmp_path / "runs" / "gpu_id_wire_smoke"
+    model_cfg = ModelConfig.from_yaml("configs/model_small.yaml")
+    train_cfg = TrainConfig(
+        seed=7,
+        n_games_per_rank=1,
+        threads_per_rank=1,
+        target_decisions_per_iter=64,
+        total_iterations=1,
+        minibatch_size=64,
+        micro_batch_size=64,
+        epochs=1,
+        checkpoint_every_iters=0,
+        eval_every_iters=0,
+        max_runs_gb=2.0,
+        min_partition_free_gb=0.001,
+    )
+    ppo_train.run_training(model_cfg, train_cfg, run_dir, device_override="cpu")
+    assert captured["gpu_ids"] == [4, 5, 6, 7]
+
+
+# ---------------------------------------------------------------------------
+# 2. select_task_gpu_ids across all 4 priority levels (both dashboard & receiver)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("impl_name", ["dashboard", "receiver"])
+def test_select_task_gpu_ids_all_priorities(impl_name):
+    receiver = _load_receiver_module()
+    selector = dashboard.select_task_gpu_ids if impl_name == "dashboard" else receiver.select_task_gpu_ids
+
+    samples = _make_8gpu_resource_samples(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1))
+    metrics = _make_8gpu_metrics_rows(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1), world_size=4)
+
+    # Priority 1: explicit_gpu_ids overrides everything (filtered to observed IDs, sorted)
+    assert selector(
+        metrics,
+        samples,
+        world_size=4,
+        status_reason="已分配 GPU [4, 5, 6, 7]，训练运行中",
+        explicit_gpu_ids=[6, 2, 99],
+    ) == [2, 6]
+
+    # Priority 2: status_reason GPU list overrides heuristics
+    assert selector(
+        metrics,
+        samples,
+        world_size=4,
+        status_reason="已分配 GPU [4, 5, 6, 7]，训练运行中",
+    ) == [4, 5, 6, 7]
+    assert selector(
+        metrics,
+        samples,
+        world_size=2,
+        status_reason="collision recovery GPU [2, 3] running",
+    ) == [2, 3]
+
+    # Priority 3: already filtered telemetry (observed <= world_size)
+    filtered_samples = [
+        {**s, "gpus": [g for g in s["gpus"] if g["id"] in (4, 5, 6, 7)]}
+        for s in samples
+    ]
+    assert selector([], filtered_samples, world_size=4, status_reason="") == [4, 5, 6, 7]
+
+    # Priority 4: 8-GPU fallback excludes BOTH idle GPUs (2,3) AND foreign-user busy GPUs (0,1)
+    assert selector(metrics, samples, world_size=4, status_reason="") == [4, 5, 6, 7]
+    # Also works with metrics-only (no resource_samples)
+    assert selector(metrics, [], world_size=4, status_reason="") == [4, 5, 6, 7]
+    # Also works with resource_samples-only and world_size=None
+    assert selector([], samples, world_size=None, status_reason="") == [4, 5, 6, 7]
+
+    # Empty telemetry
+    assert selector([], [], world_size=4, status_reason="") == []
+
+
+# ---------------------------------------------------------------------------
+# 3. dashboard.py summary & rendering
+# ---------------------------------------------------------------------------
+
+
+def test_dashboard_renders_only_occupied_gpus_and_summary_metrics(tmp_path):
+    run_dir = tmp_path / "runs" / "stage2b_demo"
+    run_dir.mkdir(parents=True)
+    samples = _make_8gpu_resource_samples(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1), n_samples=8)
+    metrics = _make_8gpu_metrics_rows(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1), n_iters=4, world_size=4)
+    (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in metrics) + "\n", encoding="utf-8")
+    (run_dir / "resources.jsonl").write_text("\n".join(json.dumps(s) for s in samples) + "\n", encoding="utf-8")
+    dashboard.write_run_status(run_dir, "running", reason="已分配 GPU [4, 5, 6, 7]，训练运行中")
+
+    _, doc, summary = dashboard.write_dashboard(run_dir)
+
+    assert summary["gpu_ids"] == [4, 5, 6, 7]
+    assert summary["gpu_util_mean"] is not None and 40.0 <= summary["gpu_util_mean"] <= 95.0
+    assert summary["gpu_util_max"] == pytest.approx(88.0)
+    assert summary["gpu_mem_used_gb"] is not None and 8.0 <= summary["gpu_mem_used_gb"] <= 9.5
+    assert summary["gpu_mem_total_gb"] is not None and 47.0 <= summary["gpu_mem_total_gb"] <= 49.0
+    assert summary["gpu_power_w_mean"] is not None and summary["gpu_power_w_mean"] > 100.0
+    assert summary["gpu_temp_c_max"] is not None and summary["gpu_temp_c_max"] >= 58.0
+
+    assert 'id="gpu-monitor-section"' in doc
+    for gid in (4, 5, 6, 7):
+        assert f'data-gpu-id="{gid}"' in doc
+    for idle_or_foreign in (0, 1, 2, 3):
+        assert f'data-gpu-id="{idle_or_foreign}"' not in doc
+    assert "stage2b_demo.gpu.html" in doc
+    # No foreign warning pill element since occupied GPUs 4..7 have foreign_pids == 0
+    assert 'class="gpu-pill-warn"' not in doc
+    assert "外来进程" not in doc
+
+    # Now simulate a foreign process intruding on occupied GPU 5 -> red warning pill MUST appear
+    samples_intruded = _make_8gpu_resource_samples(active_ids=(4, 5, 6, 7), foreign_ids=(5,), n_samples=4)
+    (run_dir / "resources.jsonl").write_text(
+        "\n".join(json.dumps(s) for s in samples_intruded) + "\n", encoding="utf-8"
+    )
+    _, doc_warn, _ = dashboard.write_dashboard(run_dir)
+    assert 'class="gpu-pill-warn"' in doc_warn
+    assert "外来进程 1" in doc_warn
+
+
+def test_dashboard_backward_compat_without_resources(tmp_path):
+    run_dir = tmp_path / "runs" / "legacy_no_gpu"
+    run_dir.mkdir(parents=True)
+    rec = {
+        "iteration": 1,
+        "wall_time_s": 1700000000.0,
+        "elapsed_s": 10.0,
+        "total_decisions": 1024,
+        "decisions_per_sec": 102.4,
+        "decisions_per_game": 128.0,
+        "world_size": 1,
+        "completed_games": 8.0,
+        "avg_placement": 4.5,
+        "top1_rate": 0.1,
+        "top4_rate": 0.5,
+        "explained_variance": 0.2,
+        "placement_acc": 0.3,
+        "entropy": 1.2,
+        "approx_kl": 0.001,
+    }
+    (run_dir / "metrics.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    _, doc, summary = dashboard.write_dashboard(run_dir)
+    assert summary["gpu_ids"] == []
+    assert summary["gpu_util_mean"] is None
+    assert summary["gpu_util_max"] is None
+    assert summary["gpu_mem_used_gb"] is None
+    assert summary["gpu_mem_total_gb"] is None
+    assert summary["gpu_power_w_mean"] is None
+    assert summary["gpu_temp_c_max"] is None
+    assert 'id="gpu-monitor-section"' not in doc
+
+
+# ---------------------------------------------------------------------------
+# 4. scripts/dashboard_receiver.py standalone purity, .gpu.html, live injection, index
+# ---------------------------------------------------------------------------
+
+
+def test_dashboard_receiver_remains_stdlib_only():
+    src_path = Path(__file__).resolve().parents[1] / "scripts" / "dashboard_receiver.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("autotavern_rl"), f"Forbidden import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith("autotavern_rl"), f"Forbidden from-import: {mod}"
+
+
+def test_receiver_gpu_page_live_injection_and_index(tmp_path):
+    receiver = _load_receiver_module()
+    data_dir = tmp_path / "vps_data"
+    data_dir.mkdir()
+
+    run_legacy = "stage2b_legacy_live"
+    samples = _make_8gpu_resource_samples(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1), n_samples=10)
+    metrics = _make_8gpu_metrics_rows(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1), n_iters=5, world_size=4)
+
+    # Seed legacy run: metadata (no gpu_ids!), metrics.jsonl, resources.jsonl, and legacy HTML (no gpu-monitor-section)
+    (data_dir / f"{run_legacy}.json").write_text(
+        json.dumps(
+            {
+                "run_name": run_legacy,
+                "status": "running",
+                "status_reason": "已分配 GPU [4, 5, 6, 7]，训练运行中",
+                "health": "HEALTHY",
+                "iteration": 5,
+                "world_size": 4,
+                "avg_placement": 3.4,
+                "best_placement": 3.3,
+                "top4_rate": 0.68,
+                "decisions_per_game": 288.0,
+                "decisions_per_sec": 3250.0,
+                "elapsed_s": 100.0,
+                "updated_at_cn": "2026-12-05 20:00:00 CST",
+                "received_at": 1796472500.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / f"{run_legacy}.metrics.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in metrics) + "\n", encoding="utf-8"
+    )
+    res_dir = data_dir / "files" / run_legacy / "resources"
+    res_dir.mkdir(parents=True)
+    (res_dir / "resources.jsonl").write_text(
+        "\n".join(json.dumps(s) for s in samples) + "\n", encoding="utf-8"
+    )
+    legacy_html = (
+        "<!doctype html><html><head><title>Legacy</title><style>body{background:#0f141e;}</style></head>"
+        "<body><div class=\"wrap\"><header><h1>Legacy</h1>"
+        "<div class=\"meta\">Updated: now | <a href=\"/\">All Runs</a></div></header>"
+        "<section class=\"grid\"><div class=\"card\">Old Chart</div></section>"
+        "</div></body></html>"
+    )
+    (data_dir / f"{run_legacy}.html").write_text(legacy_html, encoding="utf-8")
+
+    # Seed a modern run that ALREADY has id="gpu-monitor-section" -> must NOT be double-injected
+    run_modern = "stage2b_modern"
+    (data_dir / f"{run_modern}.json").write_text(
+        json.dumps(
+            {
+                "run_name": run_modern,
+                "status": "running",
+                "health": "HEALTHY",
+                "iteration": 2,
+                "world_size": 4,
+                "gpu_ids": [4, 5, 6, 7],
+                "gpu_util_mean": 63.5,
+                "received_at": 1796472600.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / f"{run_modern}.metrics.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in metrics) + "\n", encoding="utf-8"
+    )
+    modern_html = (
+        "<!doctype html><html><head><title>Modern</title></head>"
+        '<body><section id="gpu-monitor-section">existing</section><section class="grid"></section></body></html>'
+    )
+    (data_dir / f"{run_modern}.html").write_text(modern_html, encoding="utf-8")
+
+    srv = receiver.create_server("127.0.0.1", 0, data_dir, upload_token="up-tok", view_token="vk-123")
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        # 1. Auth required on .gpu.html
+        with pytest.raises(urllib.error.HTTPError) as exc_auth:
+            direct.open(f"http://127.0.0.1:{port}/runs/{run_legacy}.gpu.html")
+        assert exc_auth.value.code == 401
+
+        # 2. Invalid run name rejected with 400
+        with pytest.raises(urllib.error.HTTPError) as exc_bad:
+            direct.open(f"http://127.0.0.1:{port}/runs/.hidden.gpu.html?key=vk-123")
+        assert exc_bad.value.code == 400
+
+        # 3. Missing run returns 404
+        with pytest.raises(urllib.error.HTTPError) as exc_404:
+            direct.open(f"http://127.0.0.1:{port}/runs/nonexistent_run.gpu.html?key=vk-123")
+        assert exc_404.value.code == 404
+
+        # 4. Valid dedicated GPU page renders ONLY GPUs 4,5,6,7 + 15s refresh + back links with ?key=
+        gpu_doc = direct.open(
+            f"http://127.0.0.1:{port}/runs/{run_legacy}.gpu.html?key=vk-123"
+        ).read().decode("utf-8")
+        assert 'content="15"' in gpu_doc
+        assert f"/runs/{run_legacy}.html?key=vk-123" in gpu_doc
+        assert "/?key=vk-123" in gpu_doc
+        for gid in (4, 5, 6, 7):
+            assert f'data-gpu-id="{gid}"' in gpu_doc
+        for excluded in (0, 1, 2, 3):
+            assert f'data-gpu-id="{excluded}"' not in gpu_doc
+        assert "<svg" in gpu_doc
+        assert "CPU" in gpu_doc and "RSS" in gpu_doc and "Disk" in gpu_doc
+
+        # 5. Live injection into legacy /runs/<run>.html
+        injected_doc = direct.open(
+            f"http://127.0.0.1:{port}/runs/{run_legacy}.html?key=vk-123"
+        ).read().decode("utf-8")
+        assert injected_doc.count('id="gpu-monitor-section"') == 1
+        assert injected_doc.index('id="gpu-monitor-section"') < injected_doc.index('<section class="grid">')
+        assert f"{run_legacy}.gpu.html" in injected_doc
+        for gid in (4, 5, 6, 7):
+            assert f'data-gpu-id="{gid}"' in injected_doc
+        for excluded in (0, 1, 2, 3):
+            assert f'data-gpu-id="{excluded}"' not in injected_doc
+
+        # 6. Modern HTML already having gpu-monitor-section must NOT be double-injected
+        modern_served = direct.open(
+            f"http://127.0.0.1:{port}/runs/{run_modern}.html?key=vk-123"
+        ).read().decode("utf-8")
+        assert modern_served.count('id="gpu-monitor-section"') == 1
+
+        # 7. Index page shows GPU count + util, GPU link with ?key=, and has NO nested <a> tags
+        idx_doc = direct.open(f"http://127.0.0.1:{port}/?key=vk-123").read().decode("utf-8")
+        checker = _AnchorNestingChecker()
+        checker.feed(idx_doc)
+        assert checker.nested_found is False, "Index HTML must not nest <a> inside <a>"
+        assert f"/runs/{run_legacy}.gpu.html?key=vk-123" in idx_doc
+        assert f"/runs/{run_modern}.gpu.html?key=vk-123" in idx_doc
+        assert "4 GPU" in idx_doc or "4x" in idx_doc
+        assert "63.5%" in idx_doc or "64%" in idx_doc
+
+        # 8. Legacy run without GPU telemetry is served untouched (no gpu-monitor-section)
+        run_cpu = "cpu_only_run"
+        (data_dir / f"{run_cpu}.json").write_text(
+            json.dumps({"run_name": run_cpu, "status": "completed", "status_reason": "<script>xss</script>"}),
+            encoding="utf-8",
+        )
+        (data_dir / f"{run_cpu}.html").write_text(legacy_html, encoding="utf-8")
+        cpu_served = direct.open(f"http://127.0.0.1:{port}/runs/{run_cpu}.html?key=vk-123").read().decode("utf-8")
+        assert 'id="gpu-monitor-section"' not in cpu_served
+        cpu_gpu_page = direct.open(
+            f"http://127.0.0.1:{port}/runs/{run_cpu}.gpu.html?key=vk-123"
+        ).read().decode("utf-8")
+        assert "&lt;script&gt;xss&lt;/script&gt;" in cpu_gpu_page
+        assert "<script>xss</script>" not in cpu_gpu_page
+    finally:
+        srv.shutdown()
+        srv.server_close()

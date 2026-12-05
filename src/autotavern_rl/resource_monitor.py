@@ -35,6 +35,33 @@ def _num(x: str) -> float | None:
         return None  # "[N/A]", "[Not Supported]", ...
 
 
+def parse_visible_gpu_ids(raw: str | None = None) -> list[int] | None:
+    """Parse integer GPU IDs from `CUDA_VISIBLE_DEVICES` (e.g. '4,5,6,7' -> [4, 5, 6, 7]).
+
+    Returns None when unset, blank, or containing non-integer / negative tokens (such as UUIDs,
+    MIG IDs, or '-1'), so callers fall back to unfiltered GPU enumeration.
+    """
+    text = os.environ.get("CUDA_VISIBLE_DEVICES") if raw is None else raw
+    if text is None:
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    ids: list[int] = []
+    seen: set[int] = set()
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if not tok.isdigit():
+            return None
+        gid = int(tok)
+        if gid not in seen:
+            seen.add(gid)
+            ids.append(gid)
+    return ids or None
+
+
 def parse_nvidia_smi_resources(
     gpu_csv: str,
     apps_csv: str,
