@@ -132,3 +132,34 @@ All measurements below were run on `TavernGym 37.0.2.256589`, `SEEDSET_ACCEPT = 
 
 - **`paper18m` bottleneck diagnosis**: `model_and_update_frac = 73.0%` (`update_other` 30.0% + `backward` 25.3% + `inference` 17.6% + `optimizer` 0.2%), with `torch.profiler` top CUDA ops dominated by FP32 GEMM (`aten::addmm`, `ampere_sgemm_128x128_tn`, `aten::mm`). Unlike `small` (rollout-bound at 70.5%), `paper18m` is clearly **GPU FP32 compute-bound**, making `bf16` + `torch.compile` (spec §5.5 ablation #5, keeping master weights/logits/loss/ratio in fp32) high-leverage for 18M training.
 
+---
+
+## 6. Stage 2B Milestone B1 Empirical Diagnostics & Precision Decision (2026-12-05, `b18fd1f`)
+
+Archived in `results/stage2b_b1/r2_dual_readout.json` and `results/stage2b_b1/precision_bench.json` (zero fallbacks, zero NaNs, `TavernGym 37.0.2.256589`).
+
+### 6.1 R2 Dual Readout (`scalar` vs `-E[placement]`, all 288 tasks) & Policy-Map Breakdown
+
+| Model | Decision Acc (`scalar` → `placement`) | Value-Rank (`scalar` → `placement`) | Policy-Map (80) | `D2` / `D4` | `N1` / `N2` | `E3` `mean_graded` (`scalar` → `placement`) |
+|---|---|---|---|---|---|---|
+| `S-200` | `37.39% → 39.02%` | `54/152 → 57/152` (`+3`) | `35/80` (`43.8%`) | `50.0%` / `56.2%` | `37.9%` / `40.7%` | `0.227 → 0.227` |
+| `L-600` | `32.53% → 31.99%` | `50/152 → 49/152` (`-1`) | `20/80` (`25.0%`) | `50.0%` / `37.5%` | **`17.2%` / `18.5%`** | **`0.002 → 0.186`** |
+| `L-575` | `28.38% → 26.75%` | `43/152 → 40/152` (`-3`) | `17/80` (`21.2%`) | `50.0%` / `43.8%` | `10.3%` / `11.1%` | `0.146 → 0.263` |
+| `rung1_v2-875` | `37.33% → 36.24%` | `57/152 → 55/152` (`-2`) | `28/80` (`35.0%`) | `37.5%` / `43.8%` | `24.1%` / `40.7%` | `0.333 → 0.369` |
+
+- **Value-Rank readout hypothesis refuted**: switching from `scalar V(s)` to `-E[placement]` does not rescue `L-600` (`50 → 49/152`).
+- **Policy-Map collapse localized**: across all 80 Policy-Map tasks there are **zero** multi-action-to-same-answer duplicates (`n_with_duplicate_answers = 0`). Of `L-600`'s `-15` deficit vs `S-200` (`20/80` vs `35/80`), **`-12` tasks concentrate in `N1` (`-6`) and `N2` (`-6`)**, while `D2` ties (`50.0%`). On `E3` economy tasks, `L-600`'s scalar value head degrades to `mean_graded = 0.002` (vs `0.186` from `placement_head`). This confirms late-Stage-1 low-entropy weak-opponent overfitting as the primary target for Stage 2B's PFSP pool + KL Anchor + LR warmup.
+
+### 6.2 18M 4-Cell Precision × Compile Benchmark (`2 × RTX 4090 DDP`, 30 iters/cell, `lr = 7.5e-5`)
+
+| Cell | Steady iter (s) | Steady aligned (samp/s) | 400-iter amortized speedup | `max_first_mb_ratio_err` | `mean_kl_vs_fp32` | `p99_kl_vs_fp32` | `bf16_to_master_ratio` | Parity Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`fp32_eager`** | `19.20s` | `4,095` | **`1.00×`** | `1.43e-6` | `0.0` | `0.0` | `55.1%` | **PASS** |
+| `fp32_compile` | `20.30s` | `3,987` | `0.97×` | `1.19e-6` | `0.0` | `0.0` | `54.2%` | PASS |
+| `bf16_eager` | `13.74s` | `6,130` | `1.50×` | **`3.02e-3`** | `4.12e-8` | `5.52e-8` | `53.3%` | **FAIL** (ratio gate) |
+| `bf16_compile` | `12.44s` | `6,376` | `1.54×` | **`2.66e-3`** | `8.48e-8` | `1.12e-7` | `52.0%` | **FAIL** (ratio gate) |
+
+- **`torch.compile` eliminated**: `fp32_compile` is slower than `fp32_eager` (`0.97×`, `166s` cold start) and `bf16_compile` adds only `+2.6%` amortized over `bf16_eager` while doubling cold start (`133s` vs `68s`).
+- **Precision decision locked (`fp32_eager`)**: `bf16_eager` achieves `1.50×` speedup with `mean_kl_vs_fp32 = 4.12e-8` and `0` NaNs, but variable-batch rollout vs fixed `micro_bs = 512` update under 7-bit BF16 mantissa yields `max_first_mb_ratio_err = 3.02e-3 > 1e-4`, failing the pre-registered `< 1e-4` parity gate. Per user decision, Stage 2B Run 1 and ablations lock **`precision: fp32, compile: false`** (400 iters ≈ 2.5–3 hours on 2 × RTX 4090, preserving strict `< 1e-4` on-policy parity and zero low-LR warmup rounding risk).
+
+
