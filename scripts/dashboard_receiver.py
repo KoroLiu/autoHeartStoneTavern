@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -29,10 +30,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 _RUN_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
@@ -162,6 +164,1040 @@ def _format_duration(seconds: float) -> str:
     h, rem = divmod(secs, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+_BEIJING_TZ = timezone(timedelta(hours=8))
+_GPU_COLORS: tuple[str, ...] = (
+    "#38bdf8",
+    "#4ade80",
+    "#facc15",
+    "#f472b6",
+    "#a78bfa",
+    "#fb923c",
+    "#22d3ee",
+    "#f87171",
+)
+_STATUS_GPU_RE = re.compile(r"GPU\s*\[([0-9,\s]+)\]", re.IGNORECASE)
+
+_GPU_MONITOR_CSS = """
+  .gpu-section { margin-bottom:16px; background:#121824; border:1px solid #243044; border-radius:12px; padding:14px; }
+  .gpu-sec-hd { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
+  .gpu-sec-title { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .gpu-sec-title h2 { font-size:15px; margin:0; color:#f8fafc; }
+  .gpu-badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:11px; font-weight:700; background:#1e3a5f; color:#7dd3fc; }
+  .gpu-sec-right { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
+  .gpu-host { font-size:12px; color:#94a3b8; }
+  .gpu-host b { color:#e2e8f0; }
+  .gpu-open-link { font-size:12px; font-weight:600; padding:4px 10px; border-radius:7px; background:#1b283d; border:1px solid #2e4363; color:#7dd3fc; text-decoration:none; }
+  .gpu-open-link:hover { border-color:#38bdf8; color:#e0f2fe; }
+  .gpu-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:10px; margin-bottom:12px; }
+  .gpu-card { background:#161d2b; border:1px solid #242c3c; border-top:3px solid #38bdf8; border-radius:10px; padding:11px 12px; }
+  .gpu-card-hd { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px; }
+  .gpu-name { font-size:13px; font-weight:700; color:#f8fafc; display:inline-flex; align-items:center; gap:6px; }
+  .gpu-dot { display:inline-block; width:8px; height:8px; border-radius:50%; }
+  .gpu-hd-right { display:inline-flex; align-items:center; gap:6px; }
+  .gpu-util-val { font-size:18px; font-weight:800; color:#f8fafc; }
+  .gpu-pill-warn { display:inline-block; padding:2px 7px; border-radius:999px; font-size:10px; font-weight:700; background:#dc2626; color:#fff; }
+  .gpu-metric-row { display:flex; justify-content:space-between; align-items:center; font-size:11px; color:#cbd5e1; margin-top:6px; margin-bottom:4px; }
+  .gpu-muted { color:#94a3b8; }
+  .gpu-bar { width:100%; height:6px; border-radius:999px; background:#232b3b; overflow:hidden; }
+  .gpu-bar-fill { height:100%; border-radius:999px; }
+  .gpu-foot { display:flex; justify-content:space-between; align-items:center; font-size:11px; color:#94a3b8; margin-top:9px; padding-top:7px; border-top:1px solid #222a3a; }
+  .gpu-foot b { color:#e2e8f0; }
+  .gpu-temp-warm { color:#fbbf24; }
+  .gpu-temp-hot { color:#f87171; }
+  .gpu-wave-card { margin-bottom:12px; background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:12px; }
+  .gpu-iter-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:10px; }
+  .gpu-section .card { background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:12px; }
+  .gpu-section .card-hd { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; }
+  .gpu-section .card h3 { font-size:13px; margin:0; color:#cbd5e1; }
+  .gpu-section .legend { display:flex; flex-wrap:wrap; gap:10px; font-size:11px; color:#cbd5e1; }
+  .gpu-section .leg i { display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:4px; vertical-align:middle; }
+  .gpu-section svg.chart { width:100%; height:auto; display:block; }
+  .gpu-section .empty { padding:28px 12px; text-align:center; color:#64748b; font-size:13px; }
+"""
+
+
+def _is_finite(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if not _is_finite(val):
+        return default
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _as_gpu_id(val: Any) -> int | None:
+    if not _is_finite(val):
+        return None
+    try:
+        fv = float(val)
+        if not fv.is_integer():
+            return None
+        gid = int(fv)
+        return gid if gid >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _gpu_list(obj: Any) -> list[dict[str, Any]]:
+    if not isinstance(obj, dict):
+        return []
+    raw = obj.get("gpus")
+    if not isinstance(raw, list):
+        return []
+    return [g for g in raw if isinstance(g, dict)]
+
+
+def _gpu_page_href(run_name: str, view_qs: str = "", *, data_dir: Path | None = None) -> str:
+    quoted = urllib.parse.quote(run_name, safe="")
+    if run_name.endswith(".gpu") or (data_dir is not None and (data_dir / f"{run_name}.gpu.html").is_file()):
+        return f"/runs/{quoted}/gpu.html{view_qs}"
+    return f"/runs/{quoted}.gpu.html{view_qs}"
+
+
+def _format_ts_cn(epoch_s: float | None) -> str:
+    if not epoch_s:
+        return "-"
+    try:
+        return datetime.fromtimestamp(float(epoch_s), tz=_BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+    except (OSError, OverflowError, ValueError):
+        return "-"
+
+
+def _format_hms_cn(epoch_s: float | None) -> str:
+    if not epoch_s:
+        return "-"
+    try:
+        return datetime.fromtimestamp(float(epoch_s), tz=_BEIJING_TZ).strftime("%H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return "-"
+
+
+def _load_jsonl_tail(
+    path: Path,
+    *,
+    max_lines: int = 360,
+    max_read_bytes: int = 4 * 1024 * 1024,
+) -> list[dict[str, Any]]:
+    """Safely tail-read a JSONL file using bounded FD reads and reverse parsing."""
+    if not path.is_file():
+        return []
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            seeked = size > max_read_bytes
+            if seeked:
+                f.seek(size - max_read_bytes)
+            raw_bytes = f.read(max_read_bytes)
+    except OSError:
+        return []
+    if seeked:
+        nl = raw_bytes.find(b"\n")
+        raw_bytes = raw_bytes[nl + 1 :] if nl != -1 else b""
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    out: list[dict[str, Any]] = []
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+                if max_lines > 0 and len(out) >= max_lines:
+                    break
+        except ValueError:
+            continue
+    out.reverse()
+    return out
+
+
+def _load_run_metrics(
+    data_dir: Path,
+    run_name: str,
+    *,
+    max_lines: int = 1000,
+    max_read_bytes: int = 8 * 1024 * 1024,
+) -> list[dict[str, Any]]:
+    candidates = [
+        data_dir / f"{run_name}.metrics.jsonl",
+        data_dir / "files" / run_name / "metrics" / "metrics.jsonl",
+    ]
+    existing: list[tuple[float, Path]] = []
+    for p in candidates:
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                existing.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    if not existing:
+        return []
+    existing.sort(key=lambda item: item[0], reverse=True)
+    return _load_jsonl_tail(existing[0][1], max_lines=max_lines, max_read_bytes=max_read_bytes)
+
+
+def _load_run_resources(
+    data_dir: Path,
+    run_name: str,
+    *,
+    max_samples: int = 360,
+    max_read_bytes: int = 4 * 1024 * 1024,
+) -> list[dict[str, Any]]:
+    candidates = [
+        data_dir / "files" / run_name / "resources" / "resources.jsonl",
+        data_dir / f"{run_name}.resources.jsonl",
+    ]
+    existing: list[tuple[float, Path]] = []
+    for p in candidates:
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                existing.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    existing.sort(key=lambda item: item[0], reverse=True)
+    for _, p in existing:
+        rows = _load_jsonl_tail(p, max_lines=max_samples, max_read_bytes=max_read_bytes)
+        if rows:
+            return rows
+    return []
+
+
+def _run_exists(data_dir: Path, run_name: str) -> bool:
+    return any(
+        p.is_file()
+        for p in (
+            data_dir / f"{run_name}.json",
+            data_dir / f"{run_name}.html",
+            data_dir / f"{run_name}.metrics.jsonl",
+            data_dir / f"{run_name}.resources.jsonl",
+            data_dir / "files" / run_name / "metrics" / "metrics.jsonl",
+            data_dir / "files" / run_name / "resources" / "resources.jsonl",
+        )
+    )
+
+
+def select_task_gpu_ids(
+    metrics_rows: Sequence[dict[str, Any]] | None = None,
+    resource_samples: Sequence[dict[str, Any]] | None = None,
+    *,
+    world_size: int | None = None,
+    status_reason: str = "",
+    explicit_gpu_ids: Sequence[int] | None = None,
+) -> list[int]:
+    """Standalone occupied-GPU selector matching `autotavern_rl.dashboard.select_task_gpu_ids`."""
+    m_rows = metrics_rows or ()
+    r_samples = resource_samples or ()
+    stats: dict[int, dict[str, Any]] = {}
+
+    def _slot(gid: int) -> dict[str, Any]:
+        return stats.setdefault(
+            gid,
+            {
+                "max_foreign_pids": 0.0,
+                "max_mem_used_mb": 0.0,
+                "max_util": 0.0,
+                "res_mem": [],
+                "res_util": [],
+                "met_mem": [],
+                "met_util": [],
+            },
+        )
+
+    for s in r_samples:
+        for g in _gpu_list(s):
+            gid = _as_gpu_id(g.get("id"))
+            if gid is None:
+                continue
+            st = _slot(gid)
+            if _is_finite(g.get("foreign_pids")):
+                st["max_foreign_pids"] = max(st["max_foreign_pids"], float(g["foreign_pids"]))
+            if _is_finite(g.get("mem_used_mb")):
+                mv = float(g["mem_used_mb"])
+                st["max_mem_used_mb"] = max(st["max_mem_used_mb"], mv)
+                st["res_mem"].append(mv)
+            if _is_finite(g.get("util")):
+                uv = float(g["util"])
+                st["max_util"] = max(st["max_util"], uv)
+                st["res_util"].append(uv)
+
+    for r in m_rows:
+        if not isinstance(r, dict):
+            continue
+        for g in _gpu_list(r.get("resources")):
+            gid = _as_gpu_id(g.get("id"))
+            if gid is None:
+                continue
+            st = _slot(gid)
+            if _is_finite(g.get("foreign_pids_max")):
+                st["max_foreign_pids"] = max(st["max_foreign_pids"], float(g["foreign_pids_max"]))
+            for mk in ("mem_used_mb_max", "mem_used_mb_mean"):
+                if _is_finite(g.get(mk)):
+                    st["max_mem_used_mb"] = max(st["max_mem_used_mb"], float(g[mk]))
+            if _is_finite(g.get("mem_used_mb_mean")):
+                st["met_mem"].append(float(g["mem_used_mb_mean"]))
+            for uk in ("util_max", "util_mean"):
+                if _is_finite(g.get(uk)):
+                    st["max_util"] = max(st["max_util"], float(g[uk]))
+            if _is_finite(g.get("util_mean")):
+                st["met_util"].append(float(g["util_mean"]))
+
+    observed = set(stats.keys())
+    if not observed:
+        return []
+
+    if explicit_gpu_ids is not None:
+        matched = sorted({gid for x in explicit_gpu_ids if (gid := _as_gpu_id(x)) is not None and gid in observed})
+        if matched:
+            return matched
+
+    if status_reason:
+        m = _STATUS_GPU_RE.search(status_reason)
+        if m:
+            parsed = [
+                gid
+                for tok in m.group(1).split(",")
+                if tok.strip().isdigit() and (gid := int(tok.strip())) in observed
+            ]
+            if parsed:
+                return sorted(set(parsed))
+
+    eff_ws: int | None = None
+    if _is_finite(world_size):
+        ws_val = _safe_int(world_size, 0)
+        if ws_val > 0:
+            eff_ws = ws_val
+    if eff_ws is None:
+        for r in reversed(m_rows):
+            if isinstance(r, dict) and _is_finite(r.get("world_size")):
+                ws_val = _safe_int(r["world_size"], 0)
+                if ws_val > 0:
+                    eff_ws = ws_val
+                    break
+
+    def _is_active(gid: int) -> bool:
+        st = stats[gid]
+        return st["max_mem_used_mb"] >= 1024.0 or st["max_util"] > 1.0
+
+    eligible = [g for g in observed if stats[g]["max_foreign_pids"] == 0.0 and _is_active(g)]
+    if not eligible:
+        return []
+    if eff_ws is not None and len(eligible) <= eff_ws:
+        return sorted(eligible)
+
+    def _gpu_score(gid: int) -> tuple[bool, float, int]:
+        st = stats[gid]
+        mem_vals = st["res_mem"] or st["met_mem"]
+        util_vals = st["res_util"] or st["met_util"]
+        mean_mem = (sum(mem_vals) / len(mem_vals)) if mem_vals else 0.0
+        mean_util = (sum(util_vals) / len(util_vals)) if util_vals else 0.0
+        return (
+            st["max_mem_used_mb"] >= 1024.0,
+            mean_mem + 20.0 * mean_util,
+            -gid,
+        )
+
+    ranked = sorted(eligible, key=_gpu_score, reverse=True)
+    if eff_ws is not None:
+        return sorted(ranked[:eff_ws])
+    return sorted(ranked)
+
+
+def _compute_gpu_summary(
+    task_gpu_ids: Sequence[int],
+    metrics_rows: Sequence[dict[str, Any]],
+    resource_samples: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    empty = {
+        "gpu_ids": [],
+        "gpu_util_mean": None,
+        "gpu_util_max": None,
+        "gpu_mem_used_gb": None,
+        "gpu_mem_total_gb": None,
+        "gpu_power_w_mean": None,
+        "gpu_temp_c_max": None,
+    }
+    if not task_gpu_ids:
+        return empty
+    wanted = set(task_gpu_ids)
+    matched_samples: list[list[dict[str, Any]]] = []
+    for s in resource_samples:
+        gs = [g for g in _gpu_list(s) if _as_gpu_id(g.get("id")) in wanted]
+        if gs:
+            matched_samples.append(gs)
+    if matched_samples:
+        recent = matched_samples[-6:]
+        latest = matched_samples[-1]
+        utils = [float(g["util"]) for gs in recent for g in gs if _is_finite(g.get("util"))]
+        powers = [float(g["power_w"]) for gs in recent for g in gs if _is_finite(g.get("power_w"))]
+        temps = [float(g["temp_c"]) for gs in recent for g in gs if _is_finite(g.get("temp_c"))]
+        mem_used = [float(g["mem_used_mb"]) / 1024.0 for g in latest if _is_finite(g.get("mem_used_mb"))]
+        mem_tot = [float(g["mem_total_mb"]) / 1024.0 for g in latest if _is_finite(g.get("mem_total_mb"))]
+        return {
+            "gpu_ids": list(task_gpu_ids),
+            "gpu_util_mean": round(sum(utils) / len(utils), 1) if utils else None,
+            "gpu_util_max": round(max(utils), 1) if utils else None,
+            "gpu_mem_used_gb": round(sum(mem_used) / len(mem_used), 2) if mem_used else None,
+            "gpu_mem_total_gb": round(sum(mem_tot) / len(mem_tot), 2) if mem_tot else None,
+            "gpu_power_w_mean": round(sum(powers) / len(powers), 1) if powers else None,
+            "gpu_temp_c_max": round(max(temps), 1) if temps else None,
+        }
+    for r in reversed(metrics_rows):
+        res = r.get("resources") if isinstance(r, dict) else None
+        gs = [g for g in _gpu_list(res) if _as_gpu_id(g.get("id")) in wanted]
+        if not gs:
+            continue
+        u_mean = [float(g["util_mean"]) for g in gs if _is_finite(g.get("util_mean"))]
+        u_max = [float(g["util_max"]) for g in gs if _is_finite(g.get("util_max"))]
+        m_used = [
+            float(g["mem_used_mb_max"] if _is_finite(g.get("mem_used_mb_max")) else g["mem_used_mb_mean"]) / 1024.0
+            for g in gs
+            if _is_finite(g.get("mem_used_mb_max")) or _is_finite(g.get("mem_used_mb_mean"))
+        ]
+        m_tot = [
+            float(g["mem_total_mb_mean"] if _is_finite(g.get("mem_total_mb_mean")) else g["mem_total_mb_max"]) / 1024.0
+            for g in gs
+            if _is_finite(g.get("mem_total_mb_mean")) or _is_finite(g.get("mem_total_mb_max"))
+        ]
+        p_mean = [float(g["power_w_mean"]) for g in gs if _is_finite(g.get("power_w_mean"))]
+        t_max = [float(g["temp_c_max"]) for g in gs if _is_finite(g.get("temp_c_max"))]
+        return {
+            "gpu_ids": list(task_gpu_ids),
+            "gpu_util_mean": round(sum(u_mean) / len(u_mean), 1) if u_mean else None,
+            "gpu_util_max": round(max(u_max), 1) if u_max else None,
+            "gpu_mem_used_gb": round(sum(m_used) / len(m_used), 2) if m_used else None,
+            "gpu_mem_total_gb": round(sum(m_tot) / len(m_tot), 2) if m_tot else None,
+            "gpu_power_w_mean": round(sum(p_mean) / len(p_mean), 1) if p_mean else None,
+            "gpu_temp_c_max": round(max(t_max), 1) if t_max else None,
+        }
+    return empty
+
+
+def _svg_line_chart(
+    title: str,
+    xs: Sequence[float],
+    series: Sequence[tuple[str, Sequence[float | None], str]],
+    *,
+    y_min: float | None = None,
+    y_max: float | None = None,
+    unit: str = "",
+    empty_text: str = "Waiting for metrics...",
+) -> str:
+    width, height = 560, 210
+    pad_l, pad_r, pad_t, pad_b = 52, 16, 20, 30
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - pad_b
+
+    finite_xs = [float(x) for x in xs if _is_finite(x)]
+    all_ys = [float(v) for _, ys, _ in series for x, v in zip(xs, ys) if _is_finite(x) and _is_finite(v)]
+    if not finite_xs or not all_ys:
+        return (
+            f'<div class="card"><h3>{html.escape(title)}</h3>'
+            f'<div class="empty">{html.escape(empty_text)}</div></div>'
+        )
+    lo = min(all_ys) if y_min is None else y_min
+    hi = max(all_ys) if y_max is None else y_max
+    if hi <= lo:
+        hi = lo + 1.0
+    margin = (hi - lo) * 0.08
+    if y_min is None:
+        lo -= margin
+    if y_max is None:
+        hi += margin
+    x_lo, x_hi = min(finite_xs), max(finite_xs)
+    if x_hi <= x_lo:
+        x_hi = x_lo + 1.0
+
+    def px(x: float) -> float:
+        return pad_l + (x - x_lo) / (x_hi - x_lo) * plot_w
+
+    def py(y: float) -> float:
+        clamped = min(max(y, lo), hi)
+        return pad_t + (1.0 - (clamped - lo) / (hi - lo)) * plot_h
+
+    grid_svg: list[str] = []
+    for k in range(5):
+        frac = k / 4.0
+        yv = lo + (hi - lo) * (1.0 - frac)
+        gy = pad_t + frac * plot_h
+        grid_svg.append(
+            f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{width - pad_r}" y2="{gy:.1f}" '
+            f'stroke="#2a3140" stroke-width="1"/>'
+            f'<text x="{pad_l - 6}" y="{gy + 4:.1f}" text-anchor="end" '
+            f'fill="#9aa4b2" font-size="10">{yv:.1f}{html.escape(unit)}</text>'
+        )
+    for xv in (x_lo, (x_lo + x_hi) * 0.5, x_hi):
+        gx = px(xv)
+        grid_svg.append(
+            f'<text x="{gx:.1f}" y="{height - 8}" text-anchor="middle" '
+            f'fill="#9aa4b2" font-size="10">iter {int(round(xv))}</text>'
+        )
+
+    paths_svg: list[str] = []
+    legend_parts: list[str] = []
+    for name, ys, color in series:
+        valid_pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if _is_finite(x) and _is_finite(y)]
+        pts = [f"{px(x):.1f},{py(y):.1f}" for x, y in valid_pairs]
+        if len(pts) == 1:
+            cx, cy = pts[0].split(",")
+            paths_svg.append(f'<circle cx="{cx}" cy="{cy}" r="3.5" fill="{color}"/>')
+        elif len(pts) > 1:
+            paths_svg.append(
+                f'<polyline fill="none" stroke="{color}" stroke-width="2" '
+                f'stroke-linejoin="round" points="{" ".join(pts)}"/>'
+            )
+            lx, ly = pts[-1].split(",")
+            paths_svg.append(f'<circle cx="{lx}" cy="{ly}" r="3" fill="{color}"/>')
+        last_val = f"{valid_pairs[-1][1]:.1f}{unit}" if valid_pairs else "-"
+        legend_parts.append(
+            f'<span class="leg"><i style="background:{color}"></i>'
+            f'{html.escape(name)}: <b>{html.escape(last_val)}</b></span>'
+        )
+    svg = (
+        f'<svg viewBox="0 0 {width} {height}" class="chart" role="img" aria-label="{html.escape(title)}">'
+        f'{"".join(grid_svg)}{"".join(paths_svg)}</svg>'
+    )
+    return (
+        f'<div class="card"><div class="card-hd"><h3>{html.escape(title)}</h3>'
+        f'<div class="legend">{"".join(legend_parts)}</div></div>{svg}</div>'
+    )
+
+
+def _svg_gpu_waveform(
+    samples: Sequence[dict[str, Any]],
+    task_gpu_ids: Sequence[int],
+    *,
+    max_points: int = 180,
+) -> str:
+    wanted = set(task_gpu_ids)
+    filtered: list[tuple[float, dict[int, float]]] = []
+    for s in samples:
+        if not isinstance(s, dict) or not _is_finite(s.get("t")):
+            continue
+        gpu_map: dict[int, float] = {}
+        for g in _gpu_list(s):
+            gid = _as_gpu_id(g.get("id"))
+            if gid in wanted and _is_finite(g.get("util")):
+                gpu_map[gid] = float(g["util"])
+        if gpu_map:
+            filtered.append((float(s["t"]), gpu_map))
+    if not filtered:
+        return ""
+    filtered = filtered[-max_points:]
+
+    width, height = 920, 220
+    pad_l, pad_r, pad_t, pad_b = 48, 18, 18, 30
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - pad_b
+
+    ts = [t for t, _ in filtered]
+    t_lo, t_hi = ts[0], ts[-1]
+    if t_hi <= t_lo:
+        t_hi = t_lo + 1.0
+
+    def px(t: float) -> float:
+        return pad_l + (t - t_lo) / (t_hi - t_lo) * plot_w
+
+    def py(y: float) -> float:
+        clamped = min(max(y, 0.0), 100.0)
+        return pad_t + (1.0 - clamped / 100.0) * plot_h
+
+    grid_svg: list[str] = []
+    for pct in (100, 75, 50, 25, 0):
+        gy = py(float(pct))
+        grid_svg.append(
+            f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{width - pad_r}" y2="{gy:.1f}" '
+            f'stroke="#2a3140" stroke-width="1"/>'
+            f'<text x="{pad_l - 6}" y="{gy + 4:.1f}" text-anchor="end" '
+            f'fill="#9aa4b2" font-size="10">{pct}%</text>'
+        )
+
+    n_pts = len(ts)
+    if n_pts == 1:
+        tick_idxs = [0]
+    else:
+        n_ticks = min(5, n_pts)
+        tick_idxs = sorted({int(round(i * (n_pts - 1) / (n_ticks - 1))) for i in range(n_ticks)})
+    for idx in tick_idxs:
+        tv = ts[idx]
+        gx = px(tv)
+        anchor = "start" if idx == 0 else ("end" if idx == n_pts - 1 else "middle")
+        grid_svg.append(
+            f'<text x="{gx:.1f}" y="{height - 8}" text-anchor="{anchor}" '
+            f'fill="#9aa4b2" font-size="10">{html.escape(_format_hms_cn(tv))}</text>'
+        )
+
+    paths_svg: list[str] = []
+    legend_parts: list[str] = []
+    for idx, gid in enumerate(task_gpu_ids):
+        color = _GPU_COLORS[idx % len(_GPU_COLORS)]
+        pairs = [(t, gm[gid]) for t, gm in filtered if gid in gm]
+        pts = [f"{px(t):.1f},{py(u):.1f}" for t, u in pairs]
+        if len(pts) == 1:
+            cx, cy = pts[0].split(",")
+            paths_svg.append(f'<circle cx="{cx}" cy="{cy}" r="3.5" fill="{color}"/>')
+        elif len(pts) > 1:
+            paths_svg.append(
+                f'<polyline fill="none" stroke="{color}" stroke-width="1.8" '
+                f'stroke-linejoin="round" points="{" ".join(pts)}"/>'
+            )
+            lx, ly = pts[-1].split(",")
+            paths_svg.append(f'<circle cx="{lx}" cy="{ly}" r="3" fill="{color}"/>')
+        last_u = f"{pairs[-1][1]:.0f}%" if pairs else "-"
+        legend_parts.append(
+            f'<span class="leg"><i style="background:{color}"></i>'
+            f'GPU {gid}: <b>{last_u}</b></span>'
+        )
+
+    span_min = max(0.0, (ts[-1] - ts[0]) / 60.0)
+    subtitle = f"10s GPU Utilization Waveform (last {len(filtered)} samples · {span_min:.1f} min, CST)"
+    svg = (
+        f'<svg viewBox="0 0 {width} {height}" class="chart" role="img" aria-label="{html.escape(subtitle)}">'
+        f'{"".join(grid_svg)}{"".join(paths_svg)}</svg>'
+    )
+    return (
+        f'<div class="card gpu-wave-card"><div class="card-hd">'
+        f'<h3>{html.escape(subtitle)}</h3>'
+        f'<div class="legend">{"".join(legend_parts)}</div></div>{svg}</div>'
+    )
+
+
+def _render_gpu_monitor_section(
+    run_name: str,
+    task_gpu_ids: Sequence[int],
+    metrics_rows: Sequence[dict[str, Any]],
+    resource_samples: Sequence[dict[str, Any]],
+    *,
+    view_qs: str = "",
+    show_standalone_link: bool = True,
+    data_dir: Path | None = None,
+) -> str:
+    if not task_gpu_ids:
+        return ""
+    wanted = set(task_gpu_ids)
+
+    per_gpu_res: dict[int, list[dict[str, Any]]] = {gid: [] for gid in task_gpu_ids}
+    for s in resource_samples[-180:]:
+        for g in _gpu_list(s):
+            gid = _as_gpu_id(g.get("id"))
+            if gid in per_gpu_res:
+                per_gpu_res[gid].append(g)
+
+    latest_met_gpu: dict[int, dict[str, Any]] = {}
+    for r in reversed(metrics_rows):
+        res = r.get("resources") if isinstance(r, dict) else None
+        for g in _gpu_list(res):
+            gid = _as_gpu_id(g.get("id"))
+            if gid in wanted and gid not in latest_met_gpu:
+                latest_met_gpu[gid] = g
+        if len(latest_met_gpu) == len(wanted):
+            break
+
+    host_cpu: float | None = None
+    host_rss: float | None = None
+    host_disk: float | None = None
+    for s in reversed(resource_samples):
+        if not isinstance(s, dict):
+            continue
+        if host_cpu is None and _is_finite(s.get("cpu_pct")):
+            host_cpu = float(s["cpu_pct"])
+        if host_rss is None and _is_finite(s.get("rss_gb")):
+            host_rss = float(s["rss_gb"])
+        if host_disk is None and _is_finite(s.get("disk_free_gb")):
+            host_disk = float(s["disk_free_gb"])
+        if host_cpu is not None and host_rss is not None and host_disk is not None:
+            break
+    if host_cpu is None or host_rss is None or host_disk is None:
+        for r in reversed(metrics_rows):
+            res = r.get("resources") if isinstance(r, dict) else None
+            if not isinstance(res, dict):
+                continue
+            if host_cpu is None and _is_finite(res.get("cpu_pct_mean")):
+                host_cpu = float(res["cpu_pct_mean"])
+            if host_rss is None and _is_finite(res.get("rss_gb_max")):
+                host_rss = float(res["rss_gb_max"])
+            if host_disk is None and _is_finite(res.get("disk_free_gb_min")):
+                host_disk = float(res["disk_free_gb_min"])
+            break
+
+    host_bits: list[str] = []
+    if host_cpu is not None:
+        host_bits.append(f"CPU <b>{host_cpu:.0f}%</b>")
+    if host_rss is not None:
+        host_bits.append(f"RSS <b>{host_rss:.2f} GB</b>")
+    if host_disk is not None:
+        host_bits.append(f"Disk Free <b>{host_disk:.1f} GB</b>")
+    host_html = f'<div class="gpu-host">{" · ".join(host_bits)}</div>' if host_bits else ""
+
+    gpu_cards: list[str] = []
+    for idx, gid in enumerate(task_gpu_ids):
+        color = _GPU_COLORS[idx % len(_GPU_COLORS)]
+        gs = per_gpu_res[gid]
+        mg = latest_met_gpu.get(gid)
+
+        util_latest: float | None = None
+        util_mean: float | None = None
+        util_peak: float | None = None
+        mem_used_gb: float | None = None
+        mem_tot_gb: float | None = None
+        power_latest: float | None = None
+        power_peak: float | None = None
+        temp_latest: float | None = None
+        foreign_pids: int = 0
+
+        if gs:
+            recent = gs[-18:]
+            u_vals = [float(x["util"]) for x in recent if _is_finite(x.get("util"))]
+            p_vals = [float(x["power_w"]) for x in recent if _is_finite(x.get("power_w"))]
+            t_vals = [float(x["temp_c"]) for x in recent if _is_finite(x.get("temp_c"))]
+            m_used_vals = [float(x["mem_used_mb"]) / 1024.0 for x in gs[-6:] if _is_finite(x.get("mem_used_mb"))]
+            m_tot_vals = [float(x["mem_total_mb"]) / 1024.0 for x in gs[-6:] if _is_finite(x.get("mem_total_mb"))]
+            fp_vals = [int(float(x["foreign_pids"])) for x in gs[-3:] if _is_finite(x.get("foreign_pids"))]
+            if u_vals:
+                util_latest = u_vals[-1]
+                util_mean = sum(u_vals) / len(u_vals)
+                util_peak = max(u_vals)
+            if m_used_vals:
+                mem_used_gb = m_used_vals[-1]
+            if m_tot_vals:
+                mem_tot_gb = m_tot_vals[-1]
+            if p_vals:
+                power_latest = p_vals[-1]
+                power_peak = max(p_vals)
+            if t_vals:
+                temp_latest = t_vals[-1]
+            if fp_vals:
+                foreign_pids = max(fp_vals)
+        elif mg:
+            if _is_finite(mg.get("util_mean")):
+                util_latest = float(mg["util_mean"])
+                util_mean = util_latest
+            if _is_finite(mg.get("util_max")):
+                util_peak = float(mg["util_max"])
+            if _is_finite(mg.get("mem_used_mb_max")):
+                mem_used_gb = float(mg["mem_used_mb_max"]) / 1024.0
+            elif _is_finite(mg.get("mem_used_mb_mean")):
+                mem_used_gb = float(mg["mem_used_mb_mean"]) / 1024.0
+            if _is_finite(mg.get("mem_total_mb_mean")):
+                mem_tot_gb = float(mg["mem_total_mb_mean"]) / 1024.0
+            if _is_finite(mg.get("power_w_mean")):
+                power_latest = float(mg["power_w_mean"])
+            if _is_finite(mg.get("power_w_max")):
+                power_peak = float(mg["power_w_max"])
+            if _is_finite(mg.get("temp_c_max")):
+                temp_latest = float(mg["temp_c_max"])
+            elif _is_finite(mg.get("temp_c_mean")):
+                temp_latest = float(mg["temp_c_mean"])
+            if _is_finite(mg.get("foreign_pids_max")):
+                foreign_pids = int(float(mg["foreign_pids_max"]))
+
+        u_pct = min(max(util_latest or 0.0, 0.0), 100.0)
+        u_str = f"{util_latest:.0f}%" if util_latest is not None else "-"
+        u_sub_parts = []
+        if util_mean is not None:
+            u_sub_parts.append(f"avg {util_mean:.0f}%")
+        if util_peak is not None:
+            u_sub_parts.append(f"peak {util_peak:.0f}%")
+        u_sub = " · ".join(u_sub_parts) if u_sub_parts else "-"
+
+        if mem_used_gb is not None and mem_tot_gb and mem_tot_gb > 0:
+            vram_pct = min(max(mem_used_gb / mem_tot_gb * 100.0, 0.0), 100.0)
+            vram_str = f"{mem_used_gb:.1f} / {mem_tot_gb:.1f} GB ({vram_pct:.1f}%)"
+        elif mem_used_gb is not None:
+            vram_pct = 0.0
+            vram_str = f"{mem_used_gb:.1f} GB"
+        else:
+            vram_pct = 0.0
+            vram_str = "-"
+        vram_bar_color = "#ef4444" if vram_pct >= 90.0 else ("#f59e0b" if vram_pct >= 75.0 else "#a78bfa")
+
+        if power_latest is not None and power_peak is not None:
+            pwr_str = f"{power_latest:.0f}W (peak {power_peak:.0f}W)"
+        elif power_latest is not None:
+            pwr_str = f"{power_latest:.0f}W"
+        else:
+            pwr_str = "-"
+
+        if temp_latest is not None:
+            temp_cls = "gpu-temp-hot" if temp_latest >= 82.0 else ("gpu-temp-warm" if temp_latest >= 72.0 else "")
+            temp_str = f'<span class="{temp_cls}">{temp_latest:.0f}°C</span>'
+        else:
+            temp_str = "-"
+
+        warn_pill = (
+            f'<span class="gpu-pill-warn">外来进程 {foreign_pids}</span>'
+            if foreign_pids > 0
+            else ""
+        )
+        gpu_cards.append(
+            f'<div class="gpu-card" data-gpu-id="{gid}" style="border-top-color:{color}">'
+            f'<div class="gpu-card-hd">'
+            f'<span class="gpu-name"><i class="gpu-dot" style="background:{color}"></i>GPU {gid}</span>'
+            f'<span class="gpu-hd-right">{warn_pill}<span class="gpu-util-val">{u_str}</span></span>'
+            f'</div>'
+            f'<div class="gpu-metric-row"><span>Util</span><span class="gpu-muted">{html.escape(u_sub)}</span></div>'
+            f'<div class="gpu-bar"><div class="gpu-bar-fill" style="width:{u_pct:.1f}%;background:{color}"></div></div>'
+            f'<div class="gpu-metric-row"><span>VRAM</span><span class="gpu-muted">{html.escape(vram_str)}</span></div>'
+            f'<div class="gpu-bar"><div class="gpu-bar-fill" style="width:{vram_pct:.1f}%;background:{vram_bar_color}"></div></div>'
+            f'<div class="gpu-foot"><span>Power <b>{html.escape(pwr_str)}</b></span><span>Temp <b>{temp_str}</b></span></div>'
+            f'</div>'
+        )
+
+    wave_html = _svg_gpu_waveform(resource_samples, task_gpu_ids)
+
+    iter_xs: list[float] = []
+    it_u_mean: list[float | None] = []
+    it_u_max: list[float | None] = []
+    it_m_mean: list[float | None] = []
+    it_m_max: list[float | None] = []
+    it_p_mean: list[float | None] = []
+    it_p_max: list[float | None] = []
+    it_t_mean: list[float | None] = []
+    it_t_max: list[float | None] = []
+    for idx, r in enumerate(metrics_rows):
+        res = r.get("resources") if isinstance(r, dict) else None
+        gs = [g for g in _gpu_list(res) if _as_gpu_id(g.get("id")) in wanted]
+        if not gs:
+            continue
+        iter_xs.append(float(r["iteration"]) if _is_finite(r.get("iteration")) else float(idx + 1))
+        um = [float(g["util_mean"]) for g in gs if _is_finite(g.get("util_mean"))]
+        ux = [float(g["util_max"]) for g in gs if _is_finite(g.get("util_max"))]
+        mm = [float(g["mem_used_mb_mean"]) / 1024.0 for g in gs if _is_finite(g.get("mem_used_mb_mean"))]
+        mx = [float(g["mem_used_mb_max"]) / 1024.0 for g in gs if _is_finite(g.get("mem_used_mb_max"))]
+        pm = [float(g["power_w_mean"]) for g in gs if _is_finite(g.get("power_w_mean"))]
+        px_v = [float(g["power_w_max"]) for g in gs if _is_finite(g.get("power_w_max"))]
+        tm = [float(g["temp_c_mean"]) for g in gs if _is_finite(g.get("temp_c_mean"))]
+        tx = [float(g["temp_c_max"]) for g in gs if _is_finite(g.get("temp_c_max"))]
+        it_u_mean.append(sum(um) / len(um) if um else None)
+        it_u_max.append(max(ux) if ux else None)
+        it_m_mean.append(sum(mm) / len(mm) if mm else None)
+        it_m_max.append(max(mx) if mx else None)
+        it_p_mean.append(sum(pm) / len(pm) if pm else None)
+        it_p_max.append(max(px_v) if px_v else None)
+        it_t_mean.append(sum(tm) / len(tm) if tm else None)
+        it_t_max.append(max(tx) if tx else None)
+
+    iter_charts: list[str] = []
+    if iter_xs:
+        iter_charts = [
+            _svg_line_chart(
+                "Occupied GPU Utilization per Iteration (%)",
+                iter_xs,
+                [("mean %", it_u_mean, "#38bdf8"), ("peak %", it_u_max, "#4ade80")],
+                y_min=0.0,
+                y_max=100.0,
+                unit="%",
+            ),
+            _svg_line_chart(
+                "Occupied GPU VRAM per Iteration (GB)",
+                iter_xs,
+                [("mean GB", it_m_mean, "#a78bfa"), ("peak GB", it_m_max, "#f472b6")],
+                y_min=0.0,
+                unit=" GB",
+            ),
+            _svg_line_chart(
+                "Occupied GPU Power per Iteration (W)",
+                iter_xs,
+                [("mean W", it_p_mean, "#fbbf24"), ("peak W", it_p_max, "#fb923c")],
+                y_min=0.0,
+                unit="W",
+            ),
+            _svg_line_chart(
+                "Occupied GPU Temperature per Iteration (°C)",
+                iter_xs,
+                [("mean °C", it_t_mean, "#22d3ee"), ("peak °C", it_t_max, "#f87171")],
+                y_min=0.0,
+                unit="°C",
+            ),
+        ]
+    iter_grid_html = f'<div class="gpu-iter-grid">{"".join(iter_charts)}</div>' if iter_charts else ""
+
+    gpu_list_label = ", ".join(f"#{gid}" for gid in task_gpu_ids)
+    gpu_href = _gpu_page_href(run_name, view_qs, data_dir=data_dir)
+    standalone_btn = (
+        f'<a class="gpu-open-link" href="{html.escape(gpu_href)}">独立 GPU 实时页 &rarr;</a>'
+        if show_standalone_link
+        else ""
+    )
+    return (
+        f'<section id="gpu-monitor-section" class="gpu-section">'
+        f'<div class="gpu-sec-hd">'
+        f'<div class="gpu-sec-title"><h2>Occupied GPU Monitor</h2>'
+        f'<span class="gpu-badge">{len(task_gpu_ids)} GPUs: {html.escape(gpu_list_label)}</span></div>'
+        f'<div class="gpu-sec-right">{host_html}{standalone_btn}</div>'
+        f'</div>'
+        f'<div class="gpu-cards">{"".join(gpu_cards)}</div>'
+        f'{wave_html}'
+        f'{iter_grid_html}'
+        f'</section>'
+    )
+
+
+def _inject_gpu_into_legacy_html(
+    html_text: str,
+    data_dir: Path,
+    run_name: str,
+    view_qs: str = "",
+) -> str:
+    """Dynamically inject occupied-GPU visualization into legacy `<run>.html` without duplicating."""
+    if 'id="gpu-monitor-section"' in html_text:
+        return html_text
+    try:
+        meta = _read_json(data_dir / f"{run_name}.json") or {}
+        metrics_rows = _load_run_metrics(data_dir, run_name)
+        resource_samples = _load_run_resources(data_dir, run_name)
+        allocated_ids = meta.get("allocated_gpu_ids") if isinstance(meta.get("allocated_gpu_ids"), list) else None
+        task_gpu_ids = select_task_gpu_ids(
+            metrics_rows,
+            resource_samples,
+            world_size=meta.get("world_size"),
+            status_reason=str(meta.get("status_reason") or ""),
+            explicit_gpu_ids=allocated_ids,
+        )
+        if not task_gpu_ids:
+            return html_text
+
+        section_html = _render_gpu_monitor_section(
+            run_name,
+            task_gpu_ids,
+            metrics_rows,
+            resource_samples,
+            view_qs=view_qs,
+            show_standalone_link=True,
+            data_dir=data_dir,
+        )
+    except Exception as exc:
+        print(f"[dashboard_receiver] GPU injection skipped for {run_name} (non-fatal): {exc}", flush=True)
+        return html_text
+
+    style_tag = f'<style id="gpu-monitor-style">{_GPU_MONITOR_CSS}</style>'
+    out = html_text
+    if "</head>" in out:
+        out = out.replace("</head>", f"{style_tag}\n</head>", 1)
+    else:
+        section_html = style_tag + section_html
+
+    gpu_href = _gpu_page_href(run_name, view_qs, data_dir=data_dir)
+    quoted_run = urllib.parse.quote(run_name, safe="")
+    if (
+        f"{quoted_run}.gpu.html" not in out
+        and f"{run_name}.gpu.html" not in out
+        and f"{quoted_run}/gpu.html" not in out
+    ):
+        meta_idx = out.find('<div class="meta">')
+        if meta_idx != -1:
+            end_div = out.find("</div>", meta_idx)
+            if end_div != -1:
+                link_html = f' | <a href="{html.escape(gpu_href)}">GPU 实时监控</a>'
+                out = out[:end_div] + link_html + out[end_div:]
+
+    if '<section class="grid">' in out:
+        out = out.replace('<section class="grid">', f'{section_html}\n  <section class="grid">', 1)
+    elif "</body>" in out:
+        out = out.replace("</body>", f"{section_html}\n</body>", 1)
+    else:
+        out = out + section_html
+    return out
+
+
+def render_gpu_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> bytes:
+    """Render dedicated 15s auto-refresh GPU monitoring page for `/runs/<run>.gpu.html`."""
+    meta = _read_json(data_dir / f"{run_name}.json") or {}
+    metrics_rows = _load_run_metrics(data_dir, run_name)
+    resource_samples = _load_run_resources(data_dir, run_name)
+    allocated_ids = meta.get("allocated_gpu_ids") if isinstance(meta.get("allocated_gpu_ids"), list) else None
+    task_gpu_ids = select_task_gpu_ids(
+        metrics_rows,
+        resource_samples,
+        world_size=meta.get("world_size"),
+        status_reason=str(meta.get("status_reason") or ""),
+        explicit_gpu_ids=allocated_ids,
+    )
+
+    latest_ts: float | None = None
+    for s in reversed(resource_samples):
+        if _is_finite(s.get("t")):
+            latest_ts = float(s["t"])
+            break
+    updated_cn = _format_ts_cn(latest_ts) if latest_ts else str(meta.get("updated_at_cn") or "-")
+    status = str(meta.get("status") or ("running" if (metrics_rows or resource_samples) else "unknown")).upper()
+    reason = str(meta.get("status_reason") or "")
+    iteration = _safe_int(meta.get("iteration"), len(metrics_rows))
+
+    quoted_run = urllib.parse.quote(run_name, safe="")
+    dash_href = f"/runs/{quoted_run}.html{view_qs}"
+    index_href = f"/{view_qs}"
+
+    if task_gpu_ids:
+        body_section = _render_gpu_monitor_section(
+            run_name,
+            task_gpu_ids,
+            metrics_rows,
+            resource_samples,
+            view_qs=view_qs,
+            show_standalone_link=False,
+        )
+    else:
+        body_section = (
+            '<section id="gpu-monitor-section" class="gpu-section">'
+            '<div class="empty">Waiting for occupied GPU telemetry samples (resources.jsonl / metrics.jsonl)...</div>'
+            '</section>'
+        )
+
+    reason_html = f'<div class="sub-reason">{html.escape(reason)}</div>' if reason else ""
+    page = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="15">
+<title>GPU Monitor - {html.escape(run_name)}</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f141e; color:#e5e7eb; }}
+  .wrap {{ max-width:1240px; margin:0 auto; padding:16px; }}
+  header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:12px; border-bottom:1px solid #242c3c; padding-bottom:10px; }}
+  h1 {{ font-size:20px; margin:0; color:#f8fafc; }}
+  .meta {{ font-size:12px; color:#94a3b8; display:flex; flex-wrap:wrap; align-items:center; gap:10px; }}
+  .nav-btn {{ padding:4px 10px; border-radius:7px; background:#161d2b; border:1px solid #243044; color:#7dd3fc; text-decoration:none; font-weight:600; }}
+  .nav-btn:hover {{ border-color:#38bdf8; color:#e0f2fe; }}
+  .sub-bar {{ display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-bottom:12px; font-size:12px; color:#cbd5e1; }}
+  .pill {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; background:#1e3a5f; color:#7dd3fc; }}
+  .sub-reason {{ color:#93c5fd; }}
+  a {{ color:#38bdf8; text-decoration:none; }}
+  {_GPU_MONITOR_CSS}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>GPU Monitor &mdash; {html.escape(run_name)}</h1>
+    <div class="meta">
+      <span>Updated: {html.escape(updated_cn)} | Auto-refresh 15s</span>
+      <a class="nav-btn" href="{html.escape(dash_href)}">&larr; Training Dashboard</a>
+      <a class="nav-btn" href="{html.escape(index_href)}">All Runs</a>
+    </div>
+  </header>
+  <div class="sub-bar">
+    <span class="pill">{html.escape(status)}</span>
+    <span>iter <b>{iteration}</b></span>
+    {reason_html}
+  </div>
+  {body_section}
+</div>
+</body>
+</html>
+"""
+    return page.encode("utf-8")
 
 
 def _build_run_url(run_name: str, public_base_url: str = "", view_token: str = "") -> str:
@@ -392,7 +1428,7 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
     cards = []
     for r in rows:
         name = str(r.get("run_name", "unknown"))
-        if not _RUN_NAME_RE.match(name):
+        if not _RUN_NAME_RE.match(name) or name.startswith("."):
             continue
         href = f"/runs/{name}.html{view_qs}"
         status = str(r.get("status", "running")).upper()
@@ -418,25 +1454,64 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
         if (data_dir / "evals" / f"{name}.eval.json").exists():
             badges += '<span class="pill p-data">eval.json</span>'
 
-        place = f"{r['avg_placement']:.2f}" if r.get("avg_placement") is not None else "-"
-        best = f"{r['best_placement']:.2f}" if r.get("best_placement") is not None else "-"
-        top4 = f"{r['top4_rate'] * 100:.1f}%" if r.get("top4_rate") is not None else "-"
-        dpg = f"{r['decisions_per_game']:.0f}" if r.get("decisions_per_game") is not None else "-"
-        fps = f"{r['decisions_per_sec']:.0f}" if r.get("decisions_per_sec") is not None else "-"
-        nent = f" | n_ent <b>{r['norm_entropy']:.2f}</b>" if r.get("norm_entropy") is not None else ""
-        tb = f" | TB <b>{r['tb_decision_acc'] * 100:.1f}%</b>" if r.get("tb_decision_acc") is not None else ""
-        elapsed = _format_duration(float(r.get("elapsed_s", 0.0)))
+        place = f"{float(r['avg_placement']):.2f}" if _is_finite(r.get("avg_placement")) else "-"
+        best = f"{float(r['best_placement']):.2f}" if _is_finite(r.get("best_placement")) else "-"
+        top4 = f"{float(r['top4_rate']) * 100:.1f}%" if _is_finite(r.get("top4_rate")) else "-"
+        dpg = f"{float(r['decisions_per_game']):.0f}" if _is_finite(r.get("decisions_per_game")) else "-"
+        fps = f"{float(r['decisions_per_sec']):.0f}" if _is_finite(r.get("decisions_per_sec")) else "-"
+        nent = f" | n_ent <b>{float(r['norm_entropy']):.2f}</b>" if _is_finite(r.get("norm_entropy")) else ""
+        tb = f" | TB <b>{float(r['tb_decision_acc']) * 100:.1f}%</b>" if _is_finite(r.get("tb_decision_acc")) else ""
+        elapsed = _format_duration(float(r["elapsed_s"]) if _is_finite(r.get("elapsed_s")) else 0.0)
         updated = html.escape(str(r.get("updated_at_cn", "-")))
         reason = str(r.get("status_reason") or "")
         reason_html = f'<div class="reason">{html.escape(reason)}</div>' if reason else ""
+
+        gpu_ids_val = r.get("gpu_ids") if isinstance(r.get("gpu_ids"), list) else None
+        gpu_util_val = float(r["gpu_util_mean"]) if _is_finite(r.get("gpu_util_mean")) else None
+        if not gpu_ids_val:
+            # Lightweight tail probe for already-running / legacy runs whose <run>.json predates gpu_ids
+            probe_res = _load_run_resources(data_dir, name, max_samples=12, max_read_bytes=128 * 1024)
+            probe_met = (
+                []
+                if probe_res
+                else _load_run_metrics(data_dir, name, max_lines=4, max_read_bytes=256 * 1024)
+            )
+            if probe_res or probe_met:
+                allocated_ids = r.get("allocated_gpu_ids") if isinstance(r.get("allocated_gpu_ids"), list) else None
+                probe_ids = select_task_gpu_ids(
+                    probe_met,
+                    probe_res,
+                    world_size=r.get("world_size"),
+                    status_reason=reason,
+                    explicit_gpu_ids=allocated_ids,
+                )
+                if probe_ids:
+                    gpu_ids_val = probe_ids
+                    gpu_util_val = _compute_gpu_summary(probe_ids, probe_met, probe_res).get("gpu_util_mean")
+
+        gpu_stat_html = ""
+        gpu_link_html = ""
+        if gpu_ids_val:
+            n_gpus = len(gpu_ids_val)
+            util_part = f" ({gpu_util_val:.1f}%)" if gpu_util_val is not None else ""
+            gpu_stat_html = f" | GPU <b>{n_gpus}x{util_part}</b>"
+            gpu_href = _gpu_page_href(name, view_qs, data_dir=data_dir)
+            gpu_link_html = f'<a class="act-btn act-gpu" href="{html.escape(gpu_href)}">GPU 监控</a>'
+
         cards.append(
-            f'<a class="row" href="{html.escape(href)}">'
-            f'<div class="hd"><span class="name">{html.escape(name)}</span><span class="pills">{badges}</span></div>'
-            f'<div class="stats">iter <b>{int(r.get("iteration", 0))}</b> | '
+            f'<div class="row">'
+            f'<div class="hd">'
+            f'<a class="name" href="{html.escape(href)}">{html.escape(name)}</a>'
+            f'<span class="pills">{badges}</span>'
+            f'</div>'
+            f'<div class="stats">iter <b>{_safe_int(r.get("iteration"), 0)}</b> | '
             f'place <b>{place}</b> (best {best}) | top4 <b>{top4}</b> | '
-            f'dec/g <b>{dpg}</b>{nent}{tb} | fps {fps} | elapsed {elapsed}</div>'
+            f'dec/g <b>{dpg}</b>{nent}{tb}{gpu_stat_html} | fps {fps} | elapsed {elapsed}</div>'
             f'{reason_html}'
-            f'<div class="ts">Updated: {updated}</div></a>'
+            f'<div class="row-foot">'
+            f'<span class="ts">Updated: {updated}</span>'
+            f'<span class="row-actions"><a class="act-btn" href="{html.escape(href)}">训练看板</a>{gpu_link_html}</span>'
+            f'</div></div>'
         )
 
     body_html = "".join(cards) if cards else '<div class="empty">No runs uploaded yet.</div>'
@@ -448,10 +1523,11 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
   body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f141e; color:#e5e7eb; }}
   .wrap {{ max-width:960px; margin:0 auto; padding:20px 16px; }}
   h1 {{ font-size:20px; margin:0 0 14px 0; }}
-  .row {{ display:block; background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:14px; margin-bottom:10px; color:inherit; text-decoration:none; }}
+  .row {{ display:block; background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:14px; margin-bottom:10px; color:inherit; }}
   .row:hover {{ border-color:#38bdf8; }}
   .hd {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }}
-  .name {{ font-size:16px; font-weight:700; color:#38bdf8; }}
+  .name {{ font-size:16px; font-weight:700; color:#38bdf8; text-decoration:none; }}
+  .name:hover {{ text-decoration:underline; }}
   .pills {{ display:flex; flex-wrap:wrap; gap:6px; }}
   .pill {{ display:inline-block; padding:2px 7px; border-radius:999px; font-size:10px; font-weight:700; }}
   .p-run {{ background:#1e3a5f; color:#7dd3fc; }}
@@ -463,7 +1539,13 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
   .p-data {{ background:#334155; color:#e2e8f0; }}
   .stats {{ font-size:13px; color:#cbd5e1; line-height:1.5; }}
   .reason {{ font-size:12px; color:#93c5fd; margin-top:4px; }}
-  .ts {{ font-size:11px; color:#94a3b8; margin-top:6px; }}
+  .row-foot {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-top:8px; }}
+  .ts {{ font-size:11px; color:#94a3b8; }}
+  .row-actions {{ display:inline-flex; flex-wrap:wrap; gap:6px; }}
+  .act-btn {{ display:inline-block; padding:3px 9px; border-radius:6px; font-size:11px; font-weight:600; background:#1f293d; border:1px solid #2e3b55; color:#cbd5e1; text-decoration:none; }}
+  .act-btn:hover {{ border-color:#38bdf8; color:#f8fafc; }}
+  .act-gpu {{ background:#132a3e; border-color:#1e4d72; color:#7dd3fc; }}
+  .act-gpu:hover {{ border-color:#38bdf8; color:#e0f2fe; }}
   .empty {{ padding:40px; text-align:center; color:#64748b; background:#161d2b; border-radius:10px; }}
 </style></head><body><div class="wrap"><h1>AutoTavern RL Training Runs</h1>{body_html}</div></body></html>"""
     return page.encode("utf-8")
@@ -735,7 +1817,7 @@ def make_handler(
             if parsed.path.startswith("/files/"):
                 self._serve_file(parsed.path[len("/files/") :])
                 return
-            view_qs = f"?key={view_token}" if view_token else ""
+            view_qs = f"?key={urllib.parse.quote(view_token, safe='')}" if view_token else ""
             if parsed.path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, _render_index(data_dir, view_qs), "text/html; charset=utf-8")
                 return
@@ -771,16 +1853,49 @@ def make_handler(
                     "application/json; charset=utf-8",
                 )
                 return
+            if parsed.path.startswith("/runs/") and parsed.path.endswith("/gpu.html"):
+                name = parsed.path[len("/runs/") : -len("/gpu.html")]
+                if not _RUN_NAME_RE.match(name) or name.startswith("."):
+                    self._send(HTTPStatus.BAD_REQUEST, b"Invalid run name\n")
+                    return
+                if not _run_exists(data_dir, name):
+                    self._send(HTTPStatus.NOT_FOUND, b"Run not found\n")
+                    return
+                self._send(HTTPStatus.OK, render_gpu_page_html(data_dir, name, view_qs), "text/html; charset=utf-8")
+                return
+            if parsed.path.startswith("/runs/") and parsed.path.endswith(".gpu.html"):
+                full_name = parsed.path[len("/runs/") : -len(".html")]
+                base_name = parsed.path[len("/runs/") : -len(".gpu.html")]
+                # Never shadow a legitimate run literally named `<base>.gpu` if its dashboard HTML exists.
+                if (
+                    _RUN_NAME_RE.match(full_name)
+                    and not full_name.startswith(".")
+                    and (data_dir / f"{full_name}.html").is_file()
+                ):
+                    raw_html = (data_dir / f"{full_name}.html").read_text(encoding="utf-8", errors="replace")
+                    injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, full_name, view_qs)
+                    self._send(HTTPStatus.OK, injected_html.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                if not _RUN_NAME_RE.match(base_name) or base_name.startswith("."):
+                    self._send(HTTPStatus.BAD_REQUEST, b"Invalid run name\n")
+                    return
+                if not _run_exists(data_dir, base_name):
+                    self._send(HTTPStatus.NOT_FOUND, b"Run not found\n")
+                    return
+                self._send(HTTPStatus.OK, render_gpu_page_html(data_dir, base_name, view_qs), "text/html; charset=utf-8")
+                return
             if parsed.path.startswith("/runs/") and parsed.path.endswith(".html"):
                 name = parsed.path[len("/runs/") : -len(".html")]
-                if not _RUN_NAME_RE.match(name):
+                if not _RUN_NAME_RE.match(name) or name.startswith("."):
                     self._send(HTTPStatus.BAD_REQUEST, b"Invalid run name\n")
                     return
                 target = data_dir / f"{name}.html"
                 if not target.exists():
                     self._send(HTTPStatus.NOT_FOUND, b"Run not found\n")
                     return
-                self._send(HTTPStatus.OK, target.read_bytes(), "text/html; charset=utf-8")
+                raw_html = target.read_text(encoding="utf-8", errors="replace")
+                injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, name, view_qs)
+                self._send(HTTPStatus.OK, injected_html.encode("utf-8"), "text/html; charset=utf-8")
                 return
             if parsed.path.startswith("/runs/") and parsed.path.endswith(".metrics.jsonl"):
                 name = parsed.path[len("/runs/") : -len(".metrics.jsonl")]
