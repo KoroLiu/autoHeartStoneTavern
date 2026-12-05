@@ -1077,12 +1077,14 @@ def run_training(
             return
         try:
             # Reserve room for the next full checkpoint so un-uploaded slims can never starve it of quota:
-            # size of the latest full checkpoint, else ~3x model bytes (weights + two Adam moments).
+            # size of the latest full checkpoint, else ~3x model bytes (weights + two Adam moments) plus a
+            # 10% + 64 MiB margin for Adam step tensors, cfg/watchdog state and serialization overhead.
             latest_full = ckpt_mgr.latest_path()
             if latest_full is not None and latest_full.exists():
                 reserve = int(latest_full.stat().st_size)
             else:
-                reserve = 3 * sum(int(t.numel() * t.element_size()) for t in base_model.state_dict().values())
+                model_bytes = sum(int(t.numel() * t.element_size()) for t in base_model.state_dict().values())
+                reserve = int(3.3 * model_bytes) + (64 << 20)
             saved = ckpt_mgr.save_slim(
                 step_iter,
                 base_model.state_dict(),
