@@ -214,3 +214,118 @@ def test_kl_anchor_zero_update_parity_on_init_from_same_ckpt(tmp_path: Path, tin
     manifest = json.loads((dst_dir / "run_manifest.json").read_text(encoding="utf-8"))
     assert str(src_ckpt.parent) not in json.dumps(manifest)
     assert manifest["extra"]["kl_anchor_ref_sha256"] == manifest["extra"]["init_from_sha256"]
+
+
+def test_kl_anchor_pre_step_parity_gate_aborts_before_optimizer_step(tiny_model, tiny_adapter):
+    device = torch.device("cpu")
+    runner = EnvRunner(n_games=4, seed=SEEDSET_SMOKE, threads=1)
+    batch = collect_complete_episodes(
+        runner=runner,
+        model=tiny_model,
+        adapter=tiny_adapter,
+        target_decisions=256,
+        device=device,
+    )
+    assert batch is not None
+
+    ref_model = copy.deepcopy(tiny_model).eval()
+    with torch.no_grad():
+        for p in ref_model.parameters():
+            p.add_(0.3 * torch.randn_like(p))
+
+    params_before = {k: v.detach().clone() for k, v in tiny_model.named_parameters()}
+    opt = torch.optim.AdamW(tiny_model.parameters(), lr=1e-3)
+    cfg = TrainConfig(seed=SEEDSET_SMOKE, minibatch_size=128, micro_batch_size=64, epochs=1, lr=1e-3)
+
+    with pytest.raises(RuntimeError, match="Zero-update KL anchor parity check failed"):
+        ppo_update_step(
+            tiny_model,
+            opt,
+            batch,
+            tiny_adapter,
+            cfg,
+            device,
+            iteration=1,
+            ref_model=ref_model,
+            kl_anchor_beta=0.03,
+            max_first_mb_kl_anchor=1e-6,
+        )
+
+    # Pre-step gate must NOT mutate weights
+    for k, v in tiny_model.named_parameters():
+        assert torch.equal(params_before[k], v.detach()), f"Parameter {k} mutated despite pre-step KL gate abort"
+
+
+def test_resume_rejects_mismatched_kl_ref_and_skips_after_end_iters(tmp_path: Path, tiny_model_cfg):
+    base_cfg = TrainConfig(
+        seed=SEEDSET_SMOKE,
+        n_games_per_rank=4,
+        threads_per_rank=1,
+        target_decisions_per_iter=128,
+        total_iterations=1,
+        minibatch_size=64,
+        micro_batch_size=32,
+        epochs=1,
+        checkpoint_every_iters=1,
+        eval_every_iters=0,
+        slim_every_iters=0,
+        diag_sample_frac=0.0,
+        max_runs_gb=2.0,
+        min_partition_free_gb=0.001,
+    )
+    src_a = tmp_path / "runs" / "src_a"
+    src_b = tmp_path / "runs" / "src_b"
+    run_training(tiny_model_cfg, base_cfg, src_a, device_override="cpu")
+    run_training(tiny_model_cfg, TrainConfig(**{**base_cfg.__dict__, "seed": SEEDSET_SMOKE + 11}), src_b, device_override="cpu")
+    ckpt_a = CheckpointManager(src_a).latest_path()
+    ckpt_b = CheckpointManager(src_b).latest_path()
+    assert ckpt_a is not None and ckpt_b is not None
+
+    # 1. Start run with ckpt_a as KL ref (end_iters=5) -> iter 1
+    dst_dir = tmp_path / "runs" / "dst_kl_resume"
+    cfg_1 = TrainConfig(
+        **{
+            **base_cfg.__dict__,
+            "total_iterations": 1,
+            "init_from": str(ckpt_a),
+            "kl_anchor": {"coef": 0.03, "hold_iters": 1, "end_iters": 5},
+        }
+    )
+    run_training(tiny_model_cfg, cfg_1, dst_dir, device_override="cpu")
+
+    # 2. Attempt resume with a DIFFERENT ref_ckpt (ckpt_b) while KL is still active -> must raise ValueError
+    cfg_mismatch = TrainConfig(
+        **{
+            **base_cfg.__dict__,
+            "total_iterations": 2,
+            "init_from": str(ckpt_b),
+            "kl_anchor": {"coef": 0.03, "hold_iters": 1, "end_iters": 5},
+        }
+    )
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        run_training(tiny_model_cfg, cfg_mismatch, dst_dir, resume=True, device_override="cpu")
+
+    # 3. Run past end_iters=1, delete ckpt_a, and resume iter 2 -> must skip loading ref_model and succeed!
+    dst_expired = tmp_path / "runs" / "dst_kl_expired"
+    cfg_exp1 = TrainConfig(
+        **{
+            **base_cfg.__dict__,
+            "total_iterations": 1,
+            "init_from": str(ckpt_a),
+            "kl_anchor": {"coef": 0.03, "hold_iters": 1, "end_iters": 1},
+        }
+    )
+    run_training(tiny_model_cfg, cfg_exp1, dst_expired, device_override="cpu")
+    ckpt_a.unlink()  # remove external source file completely
+    cfg_exp2 = TrainConfig(
+        **{
+            **base_cfg.__dict__,
+            "total_iterations": 2,
+            "init_from": str(ckpt_a),
+            "kl_anchor": {"coef": 0.03, "hold_iters": 1, "end_iters": 1},
+        }
+    )
+    metrics_path = run_training(tiny_model_cfg, cfg_exp2, dst_expired, resume=True, device_override="cpu")
+    rows = [json.loads(l) for l in metrics_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert [r["iteration"] for r in rows] == [1, 2]
+    assert rows[1]["kl_anchor_beta"] == pytest.approx(0.0)

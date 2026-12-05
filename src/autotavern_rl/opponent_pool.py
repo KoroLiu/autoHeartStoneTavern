@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from autotavern_rl.arena import HELD_OUT, assert_not_held_out, load_policy
+from autotavern_rl.arena import HELD_OUT, HELD_OUT_SHA256, assert_not_held_out, load_policy
 from autotavern_rl.checkpoint import _sha256_file
 from autotavern_rl.model import EntityTransformerPolicy
 
@@ -75,10 +75,31 @@ class OpponentPool:
         self.uniform_weight = float(uniform_weight) / w_sum
         self.latest_weight = float(latest_weight) / w_sum
         self.max_copies_per_table = int(max_copies_per_table)
-        self._blocked_sha256: set[str] = {str(h).strip().lower() for h in blocked_sha256 if str(h).strip()}
+        self._blocked_sha256: set[str] = set(HELD_OUT_SHA256) | {
+            str(h).strip().lower() for h in blocked_sha256 if str(h).strip()
+        }
         self._entries: dict[str, _PoolEntry] = {}
         self._next_order: int = 0
         self._last_evicted: list[dict[str, Any]] = []
+
+    @property
+    def blocked_sha256(self) -> frozenset[str]:
+        return frozenset(self._blocked_sha256)
+
+    def assert_allowed_file(self, name: str, path: Path | str) -> str:
+        """Validate a checkpoint file against HELD_OUT names/stems and blocked SHA-256 digests; return sha256."""
+        p = Path(path)
+        assert_not_held_out([name, p.stem])
+        if p.name in HELD_OUT:
+            raise ValueError(f"held-out R3 references must not enter a training pool: {[p.name]}")
+        if not p.is_file():
+            raise FileNotFoundError(f"Snapshot checkpoint not found: {p}")
+        sha = _sha256_file(p).lower()
+        if sha in self._blocked_sha256:
+            raise ValueError(
+                f"Snapshot {name!r} ({p.name}) matches blocked/held-out sha256 {sha[:12]}"
+            )
+        return sha
 
     def _ordered_entries(self) -> list[_PoolEntry]:
         return sorted(self._entries.values(), key=lambda e: (e.step, e.registered_order))
@@ -122,24 +143,20 @@ class OpponentPool:
         *,
         step: int,
         protected: bool = False,
+        stored_path: str | None = None,
     ) -> str:
-        """Register a snapshot into the active pool; reject HELD_OUT names/stems and blocked sha256."""
-        path = Path(ckpt_path)
-        assert_not_held_out([name, path.stem])
-        if path.name in HELD_OUT:
-            raise ValueError(f"held-out R3 references must not enter a training pool: {[path.name]}")
-        if not path.is_file():
-            raise FileNotFoundError(f"Snapshot checkpoint not found: {path}")
+        """Register a snapshot into the active pool; reject HELD_OUT names/stems and blocked sha256.
 
-        sha = _sha256_file(path).lower()
-        if sha in self._blocked_sha256:
-            raise ValueError(
-                f"Snapshot {name!r} ({path.name}) matches blocked/held-out sha256 {sha[:12]}"
-            )
+        `stored_path` optionally overrides the path serialized in the pool entry (e.g. a filename
+        relative to `checkpoints/pool/`) while `ckpt_path` is the actual file hashed & validated.
+        """
+        path = Path(ckpt_path)
+        sha = self.assert_allowed_file(name, path)
+        entry_path = str(stored_path) if stored_path is not None else str(path)
 
         if name in self._entries:
             existing = self._entries[name]
-            existing.ckpt_path = str(path)
+            existing.ckpt_path = entry_path
             existing.sha256 = sha
             existing.step = int(step)
             existing.protected = bool(existing.protected or protected)
@@ -147,7 +164,7 @@ class OpponentPool:
 
         self._entries[name] = _PoolEntry(
             name=str(name),
-            ckpt_path=str(path),
+            ckpt_path=entry_path,
             sha256=sha,
             step=int(step),
             protected=bool(protected),
@@ -317,14 +334,28 @@ class OpponentPool:
         self.uniform_weight = float(state["uniform_weight"])
         self.latest_weight = float(state["latest_weight"])
         self.max_copies_per_table = int(state["max_copies_per_table"])
-        self._blocked_sha256 = {str(h).lower() for h in state.get("blocked_sha256", ())}
-        self._next_order = int(state["next_order"])
-        self._entries.clear()
+        # Preserve current & authoritative HELD_OUT blocked digests alongside restored ones
+        merged_blocked = (
+            set(self._blocked_sha256)
+            | set(HELD_OUT_SHA256)
+            | {str(h).strip().lower() for h in state.get("blocked_sha256", ()) if str(h).strip()}
+        )
+        new_entries: dict[str, _PoolEntry] = {}
         for raw in state.get("entries", ()):
-            e = _PoolEntry(
-                name=str(raw["name"]),
-                ckpt_path=str(raw["ckpt_path"]),
-                sha256=str(raw["sha256"]).lower(),
+            e_name = str(raw["name"])
+            e_path = str(raw["ckpt_path"])
+            e_sha = str(raw["sha256"]).strip().lower()
+            assert_not_held_out([e_name, Path(e_path).stem])
+            if Path(e_path).name in HELD_OUT:
+                raise ValueError(f"held-out R3 references must not enter a training pool: {[Path(e_path).name]}")
+            if e_sha in merged_blocked:
+                raise ValueError(
+                    f"Restored pool entry {e_name!r} matches blocked/held-out sha256 {e_sha[:12]}"
+                )
+            new_entries[e_name] = _PoolEntry(
+                name=e_name,
+                ckpt_path=e_path,
+                sha256=e_sha,
                 step=int(raw["step"]),
                 protected=bool(raw["protected"]),
                 registered_order=int(raw["registered_order"]),
@@ -332,7 +363,9 @@ class OpponentPool:
                 total_tables=int(raw.get("total_tables", 0)),
                 total_seats=int(raw.get("total_seats", 0)),
             )
-            self._entries[e.name] = e
+        self._blocked_sha256 = merged_blocked
+        self._next_order = int(state["next_order"])
+        self._entries = new_entries
         self._last_evicted.clear()
 
 
@@ -358,6 +391,7 @@ class OpponentSeatMixer:
         n_bots: int,
         device: torch.device,
         seed: int = 0,
+        pool_dir: Path | str | None = None,
     ) -> None:
         if int(n_learners) < 1 or int(n_snapshots) < 0 or int(n_bots) < 0:
             raise ValueError(f"Invalid seat counts: learners={n_learners}, snapshots={n_snapshots}, bots={n_bots}")
@@ -371,7 +405,14 @@ class OpponentSeatMixer:
         self.n_bots = int(n_bots)
         self.device = device
         self.seed = int(seed)
+        self.pool_dir = Path(pool_dir) if pool_dir is not None else None
         self._models_by_sha: dict[str, EntityTransformerPolicy] = {}
+
+    def resolve_path(self, ckpt_path: str | Path) -> Path:
+        p = Path(ckpt_path)
+        if not p.is_absolute() and self.pool_dir is not None:
+            return self.pool_dir / p
+        return p
 
     def sync_cache(self) -> None:
         """Drop cached snapshot models whose sha256 is no longer active in the pool."""
@@ -381,13 +422,23 @@ class OpponentSeatMixer:
                 del self._models_by_sha[sha]
 
     def get_model(self, sha256: str, ckpt_path: str | Path) -> EntityTransformerPolicy:
-        model = self._models_by_sha.get(sha256)
+        expected_sha = str(sha256).strip().lower()
+        if expected_sha in self.pool.blocked_sha256:
+            raise ValueError(f"Refusing to load blocked/held-out snapshot sha256 {expected_sha[:12]}")
+        model = self._models_by_sha.get(expected_sha)
         if model is None:
-            loaded, _, _ = load_policy(Path(ckpt_path), self.device)
+            resolved = self.resolve_path(ckpt_path)
+            actual_sha = self.pool.assert_allowed_file(resolved.stem, resolved)
+            if actual_sha != expected_sha:
+                raise ValueError(
+                    f"Snapshot integrity check failed for {resolved.name}: "
+                    f"expected sha256={expected_sha[:12]}, actual={actual_sha[:12]}"
+                )
+            loaded, _, _ = load_policy(resolved, self.device)
             loaded.eval()
             for p in loaded.parameters():
                 p.requires_grad_(False)
-            self._models_by_sha[sha256] = loaded
+            self._models_by_sha[expected_sha] = loaded
             model = loaded
         return model
 

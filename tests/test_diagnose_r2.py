@@ -61,9 +61,10 @@ def test_diagnose_r2_compares_scalar_and_placement_readouts(
     pm = m["policy_map_multi_action"]
     assert {"n_tasks", "n_with_duplicate_answers", "argmax_correct", "probsum_correct", "n_disagree"} <= set(pm)
     assert pm["n_tasks"] == 4
-    if pm["n_with_duplicate_answers"] == 0 and pm["n_all_illegal"] == 0:
-        assert pm["argmax_correct"] == m["scalar"]["groups"]["policy_map"]["correct"]
-        assert pm["probsum_correct"] == m["scalar"]["groups"]["policy_map"]["correct"]
+    assert pm["n_with_duplicate_answers"] == 0
+    assert pm["n_all_illegal"] == 0
+    assert pm["argmax_correct"] == m["scalar"]["groups"]["policy_map"]["correct"]
+    assert pm["probsum_correct"] == m["scalar"]["groups"]["policy_map"]["correct"]
 
 
 def test_diagnose_r2_push_run_fails_nonzero_when_unconfigured(

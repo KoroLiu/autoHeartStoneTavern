@@ -34,6 +34,16 @@ from autotavern_rl.stats import mean_ci, seed_for
 # against them (L-575), the full leaderboard is reference only.
 HELD_OUT = ("S-200", "L-575", "rung1_v2-875")
 
+# Authoritative file SHA-256 digests of the frozen HELD_OUT R3 reference checkpoints
+# (verified in results/stage2a_baselines/*/manifest.json).
+HELD_OUT_SHA256: frozenset[str] = frozenset(
+    {
+        "c3ea4c3b53c0d2a2fb51206f6631db9a93a9ce7642f8de85b788b9e4d1d6bf55",  # S-200
+        "20bd9038c41523b1c6a6d802cc8c0403ecd30fba3dbd3068ce627caa1686e60b",  # L-575
+        "787847ebaecba1645151e3aa9212072e54473ffe6b061ac049a40742bdbd2026",  # rung1_v2-875
+    }
+)
+
 
 def assert_not_held_out(names: Iterable[str]) -> None:
     """For Stage 2B opponent-pool loading: refuse any held-out R3 reference."""

@@ -24,3 +24,7 @@
 - **[P2，Codex 记为 P1，作者有异议] 采样出牌的随机流按 chunk 播种**：`eval_r1.evaluate_r1` / `arena.play_tables` 用每个 chunk 第一局的种子初始化 Torch RNG。同一 chunk 大小下结果可完全复现（`r1_chunk`/`r3_chunk` 写进 summary 的 config，改了会被拒绝续跑），两个模型之间本来就不共享策略随机性，配对靠的是种子、座位和库席对手（已按局/回合/座位独立）。若以后需要"单独重跑某一局得到同样轨迹"，可改为每局（R3 每桌每席）独立的 Gumbel 噪声流。
 - **[P2] 大库时库席抽样是线性扫描**：`src/autotavern_rl/opponent_library.py` `LibrarySeatController._pick` 每次对该回合全部条目算对数距离再排序。条目已按 `board_stats` 排好，可改为二分查找目标值、向两侧取最近 k 条。本机 400 局库（考试库每回合约 760 条）单次注入（7 席）约 6–11 ms；node01 用 2000 局库时每回合约 3,800 条，预计再增加约 10 ms/次。（作者自记，非 Codex 提出）
 - **[P2] 缩放比例统计的测试偏弱**：`tests/test_eval_r1.py` 只断言比例在 [0, 1]。建议用两块不同分母、含一次回滚的已知计数，断言合并后的分子分母。（Codex 相对阶梯审阅）
+
+## Stage 2B B2（Codex 审阅 2026-12-05，`docs/audits/2026-12-05_codex_stage2b_b2.md`）
+
+- **[P2] `masked_kl_divergence` 三项独立 FP32 求和与截断**：`src/autotavern_rl/model.py` `EntityTransformerPolicy.masked_kl_divergence` 分别计算 245 项 `kl_total` 与各组 `kl_type` / `kl_target` 并各自 `clamp_min(0.0)`，FP32 舍入下三者满足 `< 1e-5` 数值恒等而非逐位相等。当前按计划单测 `atol=1e-5` 已验证；如后续需要严格逐位相等，可由 `kl_type + kl_target` 构造返回总值并保留直接 245 项 KL 做数值对照。

@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from autotavern_rl.opponent_pool import OpponentPool
+from autotavern_rl.arena import HELD_OUT_SHA256
+from autotavern_rl.opponent_pool import OpponentPool, OpponentSeatMixer
 
 
 def _make_fake_ckpt(path: Path, payload: bytes) -> Path:
@@ -116,3 +117,37 @@ def test_pool_state_dict_round_trip(tmp_path: Path):
     assert restored.win_rates() == pytest.approx(pool.win_rates())
     assert restored.exposure_counts() == pool.exposure_counts()
     assert restored.state_dict() == state
+
+
+def test_default_pool_includes_authoritative_held_out_sha256_and_load_state_dict_preserves_blocks(tmp_path: Path):
+    pool = OpponentPool()
+    assert HELD_OUT_SHA256 <= pool.blocked_sha256
+
+    f1 = _make_fake_ckpt(tmp_path / "good.pt", b"good-snap-bytes")
+    f2 = _make_fake_ckpt(tmp_path / "later_blocked.pt", b"later-blocked-bytes")
+    sha2 = hashlib.sha256(f2.read_bytes()).hexdigest()
+
+    pool.register("init", f1, step=0, protected=True)
+    pool.register("snap2", f2, step=10)
+    saved_state = pool.state_dict()
+
+    # Restoring into a pool that now blocks sha2 MUST preserve the current blocklist and reject snap2
+    strict_pool = OpponentPool(blocked_sha256=[sha2])
+    with pytest.raises(ValueError, match="blocked|held-out"):
+        strict_pool.load_state_dict(saved_state)
+
+
+def test_seat_mixer_get_model_verifies_file_sha256_on_load(tmp_path: Path, tiny_model, tiny_model_cfg):
+    import torch
+    from dataclasses import asdict
+
+    snap_path = tmp_path / "snap_a.pt"
+    torch.save({"model": tiny_model.state_dict(), "model_cfg": asdict(tiny_model_cfg)}, snap_path)
+    pool = OpponentPool()
+    sha = pool.register("init", snap_path, step=0, protected=True)
+
+    # Tamper with file content on disk after registration
+    snap_path.write_bytes(snap_path.read_bytes() + b"tampered")
+    mixer = OpponentSeatMixer(pool=pool, n_learners=2, n_snapshots=4, n_bots=2, device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="integrity|mismatch"):
+        mixer.get_model(sha, snap_path)
