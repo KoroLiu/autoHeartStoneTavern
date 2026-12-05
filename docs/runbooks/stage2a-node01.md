@@ -124,10 +124,10 @@ export AUTOTAVERN_ROOT="$HOME/autoHeartStoneTavern"
 source "$AUTOTAVERN_ROOT/env_node01.sh"
 PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"
 
-# 1) 逐个确认 R3 留出参照池的符号链接都指向可读非空文件
+# 1) 逐个确认 R3 留出参照池的符号链接都指向可读非空的常规文件
 for name in S-200 L-575 rung1_v2-875; do
   p="$AUTOTAVERN_ROOT/data/r3_pool/$name.pt"
-  test -r "$p" && test -s "$p" || { echo "BROKEN R3 LINK: $p"; exit 1; }
+  test -f "$p" && test -r "$p" && test -s "$p" || { echo "BROKEN R3 LINK: $p"; exit 1; }
   echo "OK R3 ref: $name.pt -> $(readlink -f "$p")"
 done
 
@@ -142,7 +142,8 @@ curves = json.loads(curves_p.read_text(encoding='utf-8'))
 assert curves.get('curve_source') == 'sim_bot_relative', curves.get('curve_source')
 assert str(curves.get('sim_version', '')).startswith('37.0.2'), curves.get('sim_version')
 recorded = curves.get('library_sha256') or {}
-assert recorded, 'curves missing library_sha256'
+need_libs = {'r1v0_exam.jsonl.gz', 'r1v0_train.jsonl.gz'}
+assert need_libs <= set(recorded), f'missing library digests: {sorted(need_libs - set(recorded))}'
 for fname, want in sorted(recorded.items()):
     got = hashlib.sha256((r1 / fname).read_bytes()).hexdigest()
     assert got == want, f'{fname} sha256 mismatch: disk={got} vs curves={want}'
