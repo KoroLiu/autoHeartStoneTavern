@@ -297,3 +297,70 @@ def test_unsafe_names_are_refused(suite_inputs, tmp_path, bench_root, bad):  # #
     argv[argv.index("--name") + 1] = bad
     with pytest.raises(SystemExit, match="name"):
         eval_suite.main(argv)
+
+
+# ---------------------------------------------------------------- post-R2 fixes (Codex R2 NOT FIXED items)
+def test_inputs_are_snapshotted_per_checkpoint(suite_inputs, tmp_path, bench_root, tiny_model_cfg, tiny_adapter, static_meta_table):
+    # Codex R2 #2 / NEW-P0: a watcher must not record start-up digests for inputs replaced later
+    import shutil
+
+    pool = tmp_path / "pool"
+    shutil.copytree(suite_inputs["pool"], pool)
+    bench = tmp_path / "bench"
+    shutil.copytree(bench_root / "data" / "eval", bench / "data" / "eval")
+    inp = {**suite_inputs, "pool": pool}
+    argv = _argv(inp, tmp_path / "out", bench)
+    argv[argv.index("--r1-tiers") + 1] = "T0"
+    argv[argv.index("--r1-games") + 1] = "8"
+    argv[argv.index("--r3-tables") + 1] = "2"
+    args = eval_suite.build_parser().parse_args(argv)
+    suite = eval_suite._Suite(args, eval_suite._Stop())
+    assert suite.run_one(inp["cand"], "first") == 0
+    _tiny_ckpt(pool / "L-575.pt", replace(tiny_model_cfg, d_model=48, d_ff=96), tiny_adapter, static_meta_table, 77)
+    with open(bench / "data" / "eval" / "labels.jsonl", "a", encoding="utf-8") as f:
+        f.write("\n")
+    assert suite.run_one(inp["cand"], "second") == 0
+    c1 = json.loads((tmp_path / "out" / "first" / "summary.json").read_text(encoding="utf-8"))["config"]
+    c2 = json.loads((tmp_path / "out" / "second" / "summary.json").read_text(encoding="utf-8"))["config"]
+    assert c1["r3_pool"]["L-575"] != c2["r3_pool"]["L-575"] and c1["bench_sha256"] != c2["bench_sha256"]
+
+
+def test_library_swapped_during_last_chunk_is_not_committed(suite_inputs, tmp_path, bench_root, monkeypatch):  # R2 #8
+    lib = tmp_path / "lib.jsonl.gz"
+    lib.write_bytes(suite_inputs["lib"].read_bytes())
+    real = eval_suite.evaluate_r1
+
+    def _swap(*a, **k):
+        res = real(*a, **k)
+        save_library(lib, collect_entries(n_games=1, seed_base=7_400_000, threads=1), {"split": "exam"})
+        return res
+
+    monkeypatch.setattr(eval_suite, "evaluate_r1", _swap)
+    argv = _argv({**suite_inputs, "lib": lib}, tmp_path / "out", bench_root)
+    argv[argv.index("--r1-tiers") + 1] = "T1"
+    argv[argv.index("--r1-games") + 1] = "8"
+    with pytest.raises(SystemExit, match="changed"):
+        eval_suite.main(argv)
+    parts = tmp_path / "out" / "cand" / ".parts" / "r1_T1_sample"
+    assert not (parts / "chunk_0000.json").exists() and not (tmp_path / "out" / "cand" / "r1_T1_sample.json").exists()
+
+
+def test_sha_cache_sees_replacement_with_same_size_and_mtime(tmp_path):  # R2 #7
+    import os
+
+    p = tmp_path / "x.pt"
+    p.write_bytes(b"a" * 64)
+    st = p.stat()
+    h1 = eval_suite._sha256(p)
+    tmp = tmp_path / "y.pt"
+    tmp.write_bytes(b"b" * 64)
+    os.replace(tmp, p)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert eval_suite._sha256(p) != h1
+
+
+def test_progress_keeps_records_after_a_bad_middle_line(tmp_path):  # R2 #5
+    p = tmp_path / "progress.jsonl"
+    p.write_text('{"id": "a"}\ngarbage\n{"id": "b"}\n{"id": "c"', encoding="utf-8")
+    assert [r["id"] for r in eval_suite._load_progress(p)] == ["a", "b"]
+    assert p.read_text(encoding="utf-8") == '{"id": "a"}\ngarbage\n{"id": "b"}\n'

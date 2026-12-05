@@ -266,6 +266,7 @@ def evaluate_r1(
     max_consecutive_rejected: int = 10,
     k_offset: int = 0,
     should_stop: Callable[[], bool] | None = None,
+    condition: str | None = None,
 ) -> dict[str, Any]:
     """R1 exam on one tier, games k = k_offset .. k_offset + n_games - 1 (chunks merge exactly by k). T0: learner + 7 engine bots. T1-T4: 8 controlled seats, 7 of them
     library seats injected from the EXAM library and scaled to that tier's curve (sigma 0.25)."""
@@ -343,6 +344,7 @@ def evaluate_r1(
             "seat": int(seats[i]),
             "tier": tier,
             "decoding": decoding,
+            "condition": condition,  # opponent identity (e.g. library/curves digests); compare_r1 checks it
             "placement": int(placement[i]),
             "truncated": bool(truncated[i]),
         }
@@ -453,7 +455,9 @@ def compare_r1(games_a: Path, games_b: Path) -> dict[str, Any]:
     a, b = _read_games(games_a), _read_games(games_b)
     ks = sorted(set(a) & set(b))
     cond = {}
-    for field in ("tier", "decoding"):
+    for field in ("tier", "decoding", "condition"):
+        if any(field not in r for r in (*a.values(), *b.values())):
+            raise ValueError(f"games file rows lack {field!r}; cannot prove both sides ran the same exam")
         va = {r.get(field) for r in a.values()}
         vb = {r.get(field) for r in b.values()}
         if len(va) != 1 or va != vb:

@@ -90,9 +90,10 @@ def test_compare_r1_refuses_different_conditions(tiny_model, tiny_adapter, tmp_p
 
 def test_compare_r1_refuses_unpaired_files(tmp_path):
     a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
-    a.write_text(json.dumps({"k": 0, "seed": 1, "seat": 0, "placement": 3, "truncated": False}) + "\n")
-    b.write_text(json.dumps({"k": 0, "seed": 2, "seat": 0, "placement": 3, "truncated": False}) + "\n")
-    with pytest.raises(ValueError):
+    meta = {"tier": "T0", "decoding": "greedy", "condition": None}
+    a.write_text(json.dumps({"k": 0, "seed": 1, "seat": 0, "placement": 3, "truncated": False, **meta}) + "\n")
+    b.write_text(json.dumps({"k": 0, "seed": 2, "seat": 0, "placement": 3, "truncated": False, **meta}) + "\n")
+    with pytest.raises(ValueError, match="paired"):
         compare_r1(a, b)
 
 
@@ -146,3 +147,23 @@ def test_library_stall_fuse_truncates_game(tiny_model, tiny_adapter, monkeypatch
     monkeypatch.setattr(LibrarySeatController, "tick", lambda self, turn: True)
     r = _run(tiny_model, tiny_adapter, "T1", None, lib=exam_library, n=8)
     assert r["truncated"] == 8 and r["fuse"]["library_stall"] == 8
+
+
+def test_compare_r1_checks_opponent_condition_and_requires_metadata(tmp_path):  # Codex R2 #11
+    def _w(p, **kw):
+        row = {"k": 0, "seed": 1, "seat": 0, "placement": 3, "truncated": False, **kw}
+        p.write_text(json.dumps(row) + "\n")
+
+    base = {"tier": "T1", "decoding": "sample"}
+    _w(tmp_path / "a.jsonl", **base, condition="lib1:cur1")
+    _w(tmp_path / "b.jsonl", **base, condition="lib2:cur1")
+    with pytest.raises(ValueError, match="condition"):
+        compare_r1(tmp_path / "a.jsonl", tmp_path / "b.jsonl")
+    _w(tmp_path / "c.jsonl")
+    with pytest.raises(ValueError, match="tier"):
+        compare_r1(tmp_path / "c.jsonl", tmp_path / "c.jsonl")
+
+
+def test_condition_is_written_to_game_rows(tiny_model, tiny_adapter, tmp_path):
+    _run(tiny_model, tiny_adapter, "T0", tmp_path / "g.jsonl", n=8, condition="bots")
+    assert {r["condition"] for r in _games(tmp_path / "g.jsonl")} == {"bots"}

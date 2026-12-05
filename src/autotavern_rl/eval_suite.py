@@ -39,7 +39,7 @@ SEEDSETS = {"accept": SEEDSET_ACCEPT, "select": SEEDSET_SELECT, "smoke": SEEDSET
 EXIT_INTERRUPTED = 75  # EX_TEMPFAIL: stopped on request, safe to rerun the same command
 _SLIM_RE = re.compile(r"^slim_step_(\d{8})\.pt$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
-_SHA_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
+_SHA_CACHE: dict[str, tuple[tuple[int, ...], str]] = {}
 
 
 def _after_subtask(key: str) -> None:
@@ -60,7 +60,7 @@ class _Stop:
 def _sha256(path: Path) -> str:
     """sha256 of a file, cached by (size, mtime_ns) so watch polls do not re-hash unchanged checkpoints."""
     st = Path(path).stat()
-    key, sig = str(Path(path).resolve()), (st.st_size, st.st_mtime_ns)
+    key, sig = str(Path(path).resolve()), (st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns)
     hit = _SHA_CACHE.get(key)
     if hit is not None and hit[0] == sig:
         return hit[1]
@@ -102,19 +102,14 @@ def _load_progress(path: Path) -> list[dict]:
     """Append-only progress file: keep every complete record and cut a torn tail (killed writer)
     off the file, so the next append starts on a clean line."""
     data = Path(path).read_bytes()
-    recs, good = [], 0
-    pos = 0
-    while pos < len(data):
-        nl = data.find(b"\n", pos)
-        if nl < 0:
-            break
-        line = data[pos:nl].strip()
-        if line:
+    good = data.rfind(b"\n") + 1  # bytes after the last newline are an unterminated (torn) tail
+    recs = []
+    for line in data[:good].splitlines():
+        if line.strip():
             try:
                 recs.append(json.loads(line))
             except json.JSONDecodeError:
-                break
-        pos = good = nl + 1
+                print(f"[eval_suite] {Path(path).name}: skipping an unreadable progress line", flush=True)
     if good != len(data):
         with open(path, "r+b") as f:
             f.truncate(good)
@@ -144,6 +139,12 @@ class _Suite:
         self.stop = stop
         self.device = torch.device(args.device)
         self.seedset = SEEDSETS[args.seedset]
+        self._snapshot_inputs()
+
+    def _snapshot_inputs(self) -> None:
+        """Read / hash every external input once per evaluated checkpoint (a long watch picks up replaced
+        files for the next checkpoint and records the digests of what it actually used)."""
+        args = self.args
         self.curves, self.curve_meta, self.curves_sha = None, {}, None
         if args.curves:
             raw = Path(args.curves).read_bytes()
@@ -174,8 +175,16 @@ class _Suite:
         return h.hexdigest()
 
     def _check_inputs_unchanged(self) -> None:
+        """Called before and after every chunk: an input replaced mid-subtask aborts before the chunk commits."""
+        changed = []
         if self.args.library and _sha256(Path(self.args.library)) != self.library_sha:
-            raise SystemExit("eval_suite: the R1 library file changed during the run; restart with a new --name")
+            changed.append("R1 library")
+        if self.bench_sha is not None and self._bench_sha() != self.bench_sha:
+            changed.append("TavernBench split")
+        if any(_sha256(p) != self.pool_sha.get(p.stem) for p in self.pool):
+            changed.append("R3 pool")
+        if changed:
+            raise SystemExit(f"eval_suite: {', '.join(changed)} changed during the run; restart with a new --name")
 
     # ---------------------------------------------------------------- config / bookkeeping
     def _config(self, ckpt_sha: str) -> dict[str, Any]:
@@ -233,7 +242,15 @@ class _Suite:
                     curve_source=self.curve_meta.get("curve_source") or "37.2",
                     k_offset=k0,
                     should_stop=self.stop.is_set,
+                    condition=f"lib:{(self.library_sha or '-')[:12]}/curves:{(self.curves_sha or '-')[:12]}"
+                    if tier != "T0"
+                    else "bots",
                 )
+                try:
+                    self._check_inputs_unchanged()
+                except SystemExit:
+                    pg.unlink(missing_ok=True)  # never commit a chunk played against replaced inputs
+                    raise
                 _write_json(pj, res)
             parts.append(_read_json(pj))
             rows += _read_jsonl(pg)
@@ -277,6 +294,7 @@ class _Suite:
                 on_item=_on_item,
                 should_stop=self.stop.is_set,
             )
+        self._check_inputs_unchanged()
         _write_json(d / f"{key}.json", res)
         return {
             "decision_accuracy": res["decision_accuracy"],
@@ -302,6 +320,7 @@ class _Suite:
             if not pt.exists():
                 if self.stop.is_set():
                     raise EvalInterrupted("stop requested")
+                self._check_inputs_unchanged()  # pool weights loaded above must still match the recorded digests
                 play_tables(
                     policies,
                     n_tables=min(a.r3_chunk, a.r3_tables - k0),
@@ -353,6 +372,7 @@ class _Suite:
     # ---------------------------------------------------------------- one checkpoint
     def run_one(self, ckpt: Path, name: str) -> int:
         d = Path(self.args.out) / _safe_name(name)
+        self._snapshot_inputs()
         ckpt_sha = _sha256(ckpt)
         if name in self.pool_sha and self.pool_sha[name] != ckpt_sha:
             raise SystemExit(f"eval_suite: candidate name {name!r} collides with a different R3 pool checkpoint")
@@ -429,6 +449,7 @@ class _Suite:
     def watch(self, ckpt_dir: Path, prefix: str) -> int:
         polls = 0
         while not self.stop.is_set():
+            self._snapshot_inputs()
             for p in sorted(ckpt_dir.iterdir()):
                 m = _SLIM_RE.match(p.name)
                 if not m:
