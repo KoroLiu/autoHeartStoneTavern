@@ -26,13 +26,13 @@ _SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _SECRET_VALUE_RE = re.compile(
-    r"(?:\bBearer\s+\S+|\bgh[pousr]_[A-Za-z0-9_]+|\bsk-[A-Za-z0-9_-]{8,}|://[^/\s:@]+:[^/\s@]+@)",
+    r"(?:\bBearer\s+\S+|\bgh[pousr]_[A-Za-z0-9_]+|\bgithub_pat_[A-Za-z0-9_]+|\bsk-[A-Za-z0-9_-]{8,}|://[^/\s@]+@)",
     re.IGNORECASE,
 )
 _LOCAL_PATH_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*|"
     r"\\\\[^\\\s]+\\[^\s\"']*|"
-    r"(?<![A-Za-z0-9._:/-])/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]*)+)",
+    r"(?:^|[\s=:\"'(\[])/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]*)*)",
 )
 
 
@@ -48,18 +48,22 @@ def _sanitize_string(val: str, *, raw_hostname: str = "") -> str:
 
 def _sanitize_key(key: Any, *, raw_hostname: str = "") -> str:
     if isinstance(key, Path):
-        return "<REDACTED_PATH>" if key.is_absolute() else str(key)
+        return "<REDACTED_PATH>" if key.is_absolute() else _sanitize_string(str(key), raw_hostname=raw_hostname)
     return _sanitize_string(str(key), raw_hostname=raw_hostname)
 
 
 def _sanitize_value(obj: Any, *, key: str | None = None, raw_hostname: str = "") -> Any:
-    """Recursively redact secrets, raw hostnames, and absolute local paths before writing a manifest."""
+    """Recursively redact secret values, raw hostnames, and absolute local paths before writing a manifest.
+
+    Sensitive keys retain their key name with value replaced by `"[REDACTED]"`; colliding
+    sanitized mapping keys are disambiguated (`<key>#2`, ...) so entries are never overwritten.
+    """
     if key is not None and key not in _SAFE_KEYS and _SENSITIVE_KEY_RE.search(key):
         return "[REDACTED]"
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if isinstance(obj, Path):
-        return "<REDACTED_PATH>" if obj.is_absolute() else str(obj)
+        return "<REDACTED_PATH>" if obj.is_absolute() else _sanitize_string(str(obj), raw_hostname=raw_hostname)
     if isinstance(obj, str):
         return _sanitize_string(obj, raw_hostname=raw_hostname)
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
@@ -68,7 +72,12 @@ def _sanitize_value(obj: Any, *, key: str | None = None, raw_hostname: str = "")
         out: dict[str, Any] = {}
         for raw_k, v in obj.items():
             raw_k_str = str(raw_k)
-            clean_k = _sanitize_key(raw_k, raw_hostname=raw_hostname)
+            base_k = _sanitize_key(raw_k, raw_hostname=raw_hostname)
+            clean_k = base_k
+            suffix = 2
+            while clean_k in out:
+                clean_k = f"{base_k}#{suffix}"
+                suffix += 1
             out[clean_k] = _sanitize_value(v, key=raw_k_str, raw_hostname=raw_hostname)
         return out
     if isinstance(obj, (list, tuple)):

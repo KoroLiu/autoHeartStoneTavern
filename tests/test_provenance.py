@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+from pathlib import Path
 
 from autotavern_rl import provenance
 from autotavern_rl.provenance import build_manifest, text_emb_report, write_manifest
@@ -62,7 +63,9 @@ def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_te
     raw_host = socket.gethostname()
     posix_home = "/" + "home" + "/example/private/runs"
     posix_srv = "/srv/runs/private"
+    posix_other = "/var/log/other"
     win_drive = "X:" + "\\example\\data"
+    pat_val = "github_" + "pat_11ABCDEF123456"
     m = build_manifest(
         kind="train",
         model_cfg={"d_model": 32, "text_model": "BAAI/bge-small-en-v1.5"},
@@ -75,14 +78,19 @@ def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_te
                 "api_key": "audit-key-123",
                 "local_dir": posix_home,
                 "srv_dir": posix_srv,
+                "embedded_single_seg": "cache=/private",
+                "rel_path_with_host": Path("runs") / raw_host / "out",
                 "host_note": f"running on {raw_host}",
-                posix_srv: "mapped-val",
+                "remote_url": "https://opaque-url-tok@example.org/repo.git",
+                "gh_pat": pat_val,
+                posix_srv: "first-val",
+                posix_other: "second-val",
             },
         },
         model=tiny_model_zero_text,
         seedset=40_000,
         n_gpus=2,
-        extra={"api_token": "audit-marker", "win_path": win_drive},
+        extra={"api_token": "audit-marker", "win_path": win_drive, "https_ok": "https://example.org/docs"},
     )
     dumped = json.dumps(m)
     for forbidden in (
@@ -91,20 +99,31 @@ def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_te
         "opaque-auth-hdr",
         "audit-key-123",
         "audit-marker",
+        "opaque-url-tok",
+        pat_val,
         "example/private",
         "/srv/runs/private",
+        "/var/log/other",
+        "/private",
         "example\\\\data",
         raw_host,
     ):
         assert forbidden not in dumped
     assert m["model_cfg"]["text_model"] == "BAAI/bge-small-en-v1.5"
+    assert m["extra"]["https_ok"] == "https://example.org/docs"
     assert m["train_cfg"]["vps_token"] == "[REDACTED]"
     assert m["train_cfg"]["accessToken"] == "[REDACTED]"
     assert m["train_cfg"]["Authorization"] == "[REDACTED]"
     assert m["train_cfg"]["nested"]["api_key"] == "[REDACTED]"
     assert m["train_cfg"]["nested"]["local_dir"] == "<REDACTED_PATH>"
     assert m["train_cfg"]["nested"]["srv_dir"] == "<REDACTED_PATH>"
-    assert "<REDACTED_PATH>" in m["train_cfg"]["nested"]
+    assert m["train_cfg"]["nested"]["embedded_single_seg"] == "<REDACTED_PATH>"
+    assert "<REDACTED_HOST>" in m["train_cfg"]["nested"]["rel_path_with_host"]
+    assert m["train_cfg"]["nested"]["remote_url"] == "[REDACTED]"
+    assert m["train_cfg"]["nested"]["gh_pat"] == "[REDACTED]"
+    # Both colliding path keys must survive with disambiguated keys
+    assert m["train_cfg"]["nested"]["<REDACTED_PATH>"] == "first-val"
+    assert m["train_cfg"]["nested"]["<REDACTED_PATH>#2"] == "second-val"
     assert m["extra"]["api_token"] == "[REDACTED]"
     assert m["extra"]["win_path"] == "<REDACTED_PATH>"
     assert len(m["hostname_hash"]) == 12

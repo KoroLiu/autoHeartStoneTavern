@@ -96,6 +96,18 @@ def test_split_does_not_change_legacy_totals_and_writes_items(tmp_path, bench_ro
         assert row["group"] in {"policy_map", "value_rank", "engine_combat"}
         assert isinstance(row["fallback"], bool)
 
+    # Independently recompute legacy macro/micro totals from per-item `correct` flags
+    by_sc: dict[str, list[bool]] = {}
+    for row in rows:
+        by_sc.setdefault(row["scenario"], []).append(bool(row["correct"]))
+    sc_acc = {sc: sum(vals) / len(vals) for sc, vals in by_sc.items()}
+    dec_scs = [sc for sc in sc_acc if sc not in ENGINE_COMBAT]
+    cmb_scs = [sc for sc in sc_acc if sc in ENGINE_COMBAT]
+    assert r["decision_accuracy"] == pytest.approx(sum(sc_acc[sc] for sc in dec_scs) / len(dec_scs))
+    assert r["combat_accuracy"] == pytest.approx(sum(sc_acc[sc] for sc in cmb_scs) / len(cmb_scs))
+    assert r["full_play_accuracy"] == pytest.approx(sum(sc_acc.values()) / len(sc_acc))
+    assert r["micro_full_play_accuracy"] == pytest.approx(sum(bool(row["correct"]) for row in rows) / len(rows))
+
 
 def test_all_illegal_map_marks_fallback(monkeypatch, tiny_model, tiny_adapter):
     fake_state = json.dumps({"players": [{"board": []}]})
