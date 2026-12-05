@@ -45,6 +45,7 @@ TRAIN_CFG_ALLOWLIST: frozenset[str] = frozenset(
         "n_games_per_rank",
         "threads_per_rank",
         "target_decisions_per_iter",
+        "max_aligned_decisions_per_iter",
         "total_iterations",
         "turn_action_caps",
         "dashboard_every_iters",
