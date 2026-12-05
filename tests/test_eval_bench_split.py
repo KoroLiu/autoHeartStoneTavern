@@ -16,7 +16,9 @@ from autotavern_rl.eval_bench import (
     ENGINE_COMBAT,
     LOOKAHEAD_SCENARIOS,
     POLICY_MAP,
+    VALUE_RANK,
     _answer_state_task_with_record,
+    _scenario_group,
     evaluate_tavernbench,
 )
 
@@ -25,9 +27,15 @@ def test_scenario_constants_are_consistent():
     assert POLICY_MAP == frozenset({"D2", "D4", "N1", "N2"})
     assert ENGINE_COMBAT == frozenset({"B1", "B2", "B3", "B4", "B5", "B6", "R2"})
     assert len(LOOKAHEAD_SCENARIOS) == 18
-    assert LOOKAHEAD_SCENARIOS.isdisjoint(POLICY_MAP)
-    assert LOOKAHEAD_SCENARIOS.isdisjoint(ENGINE_COMBAT)
-    assert "D1" not in LOOKAHEAD_SCENARIOS
+    assert len(VALUE_RANK) == 19
+    assert POLICY_MAP.isdisjoint(VALUE_RANK)
+    assert POLICY_MAP.isdisjoint(ENGINE_COMBAT)
+    assert VALUE_RANK.isdisjoint(ENGINE_COMBAT)
+    assert len(POLICY_MAP | VALUE_RANK | ENGINE_COMBAT) == 30
+    assert LOOKAHEAD_SCENARIOS <= VALUE_RANK
+    assert "D1" in VALUE_RANK and "D1" not in LOOKAHEAD_SCENARIOS
+    with pytest.raises(ValueError):
+        _scenario_group("UNKNOWN_SC")
 
 
 def test_groups_partition_all_scenarios(bench_root, tiny_model, tiny_adapter):
@@ -136,6 +144,93 @@ def test_all_failed_options_marks_fallback(monkeypatch, tiny_model, tiny_adapter
     assert ans == {"answer": "opt0"}
     assert rec["fallback"] is True
     assert rec["n_applied"] == 0
+    assert rec["scores"] == [None, None]
+
+
+def test_mixed_applied_and_failed_options_preserve_index_with_null_score(monkeypatch, tiny_model, tiny_adapter):
+    fake_row = {
+        "id": "O1-998",
+        "seat": 0,
+        "state": json.dumps({"players": [{"board": [], "next_opponent": 1}, {"board": []}]}),
+        "options": [
+            {"ops": [{"kind": "fail"}], "answer": "bad"},
+            {"ops": [{"kind": "ok"}], "answer": "good"},
+        ],
+    }
+
+    class _FakeGame:
+        def copy(self):
+            return self
+
+    fake_engine = SimpleNamespace(
+        from_state=lambda s: _FakeGame(),
+        apply_ops=lambda g, ops: ops[0]["kind"] == "ok",
+    )
+    monkeypatch.setattr(eval_bench, "_state_score", lambda *a, **kw: 1.25)
+
+    ans, rec = _answer_state_task_with_record(
+        "O1", fake_row, tiny_model, tiny_adapter, torch.device("cpu"), fake_engine
+    )
+    assert ans == {"answer": "good"}
+    assert rec["fallback"] is False
+    assert rec["n_applied"] == 1
+    assert rec["scores"] == [None, 1.25]
+
+
+def test_engine_combat_preserves_legacy_opponent_while_lookahead_uses_next_opponent(tiny_model, tiny_adapter):
+    # Seat 0 has 2 minions, seat 1 has 1 minion, seat 3 (next_opponent) has 5 minions.
+    players = [{"board": []} for _ in range(8)]
+    players[0] = {"board": [{}, {}], "next_opponent": 3}
+    players[1] = {"board": [{}]}
+    players[3] = {"board": [{}, {}, {}, {}, {}]}
+    state_str = json.dumps({"players": players})
+
+    preview_calls: list[tuple[int, int]] = []
+
+    class _FakeGame:
+        def copy(self):
+            return self
+
+    def _fake_me(g, seat):
+        return players[seat]
+
+    def _fake_preview(g, a=0, b=1, n=256):
+        preview_calls.append((a, b))
+        return {"win": 0.6, "tie": 0.1, "loss": 0.3, "dmg_taken": 2.0}
+
+    fake_engine = SimpleNamespace(
+        from_state=lambda s: _FakeGame(),
+        me=_fake_me,
+        preview=_fake_preview,
+        apply_ops=lambda g, ops: True,
+    )
+
+    # B1 must compare seat 0 (2 minions) vs legacy opponent seat 1 (1 minion) -> "you" (not seat 3)
+    ans_b1, _ = _answer_state_task_with_record(
+        "B1", {"id": "B1-001", "state": state_str}, tiny_model, tiny_adapter, torch.device("cpu"), fake_engine
+    )
+    assert ans_b1 == {"answer": "you"}
+
+    # B2 must preview seat 0 vs legacy seat 1
+    _answer_state_task_with_record(
+        "B2", {"id": "B2-001", "state": state_str}, tiny_model, tiny_adapter, torch.device("cpu"), fake_engine
+    )
+    assert preview_calls[-1] == (0, 1)
+
+    # Lookahead on O1 must use next_opponent=3
+    _, rec_o1 = _answer_state_task_with_record(
+        "O1",
+        {"id": "O1-001", "state": state_str, "options": [{"ops": [], "answer": "opt0"}]},
+        tiny_model,
+        tiny_adapter,
+        torch.device("cpu"),
+        fake_engine,
+        mode="lookahead",
+        lookahead_sims=16,
+    )
+    assert preview_calls[-1] == (0, 3)
+    assert rec_o1["opponent_seat"] == 3
+    assert rec_o1["opponent_source"] == "next_opponent"
 
 
 def test_seat_read_from_row_for_value_tasks(monkeypatch, tiny_model, tiny_adapter):

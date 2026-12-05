@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -163,15 +164,24 @@ class TurnStatsAccumulator:
     def to_jsonl(self, path: Path | str, max_turn: int = 15) -> None:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         summ = self.summary(max_turn=max_turn)
+        tmp_path: Path | None = None
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(target.parent),
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                tmp_path = Path(f.name)
                 for turn, stats in summ.items():
                     f.write(json.dumps({"turn": turn, **stats}, sort_keys=True) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, target)
+            os.replace(tmp_path, target)
         except BaseException:
-            tmp.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             raise

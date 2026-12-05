@@ -6,8 +6,10 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +19,40 @@ import numpy as np
 import taverngym
 
 from autotavern_rl.model import EntityTransformerPolicy
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?:^|_)(?:token|secret|password|passwd|api_?key|auth|credential|cookie|private_?key|hostname)(?:$|_)",
+    re.IGNORECASE,
+)
+_LOCAL_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s]+|\\\\[^\\]+\\)",
+)
+
+
+def _sanitize_value(obj: Any, *, key: str | None = None, raw_hostname: str = "") -> Any:
+    """Recursively redact secrets, raw hostnames, and absolute local paths before writing a manifest."""
+    if key is not None and key != "hostname_hash" and _SENSITIVE_KEY_RE.search(key):
+        return "[REDACTED]"
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, Path):
+        return "<REDACTED_PATH>" if obj.is_absolute() else str(obj)
+    if isinstance(obj, str):
+        if _LOCAL_PATH_RE.search(obj):
+            return "<REDACTED_PATH>"
+        if raw_hostname and len(raw_hostname) >= 3 and raw_hostname in obj:
+            return obj.replace(raw_hostname, "<REDACTED_HOST>")
+        return obj
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        obj = dataclasses.asdict(obj)
+    if isinstance(obj, Mapping):
+        return {
+            str(k): _sanitize_value(v, key=str(k), raw_hostname=raw_hostname)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_value(v, raw_hostname=raw_hostname) for v in obj]
+    return str(obj)
 
 
 def text_emb_report(model: EntityTransformerPolicy) -> dict[str, Any]:
@@ -115,10 +151,6 @@ def _to_plain_dict(obj: Any) -> dict[str, Any] | None:
     raise TypeError(f"Expected mapping, dataclass, or None; got {type(obj).__name__}")
 
 
-def _hostname_hash() -> str:
-    return hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()[:12]
-
-
 def build_manifest(
     *,
     kind: str,
@@ -129,8 +161,9 @@ def build_manifest(
     n_gpus: int | None,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a JSON-serializable provenance manifest without leaking raw hostnames or local paths."""
+    """Build a JSON-serializable provenance manifest without leaking raw hostnames, secrets, or local paths."""
     git_commit, git_dirty = _git_info()
+    raw_hostname = socket.gethostname()
     manifest: dict[str, Any] = {
         "kind": str(kind),
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -139,30 +172,39 @@ def build_manifest(
         "sim_version": _sim_version(),
         "sim_source_hash": _sim_source_hash(),
         "sim_catalog_sha256": _sim_catalog_sha256(),
-        "model_cfg": _to_plain_dict(model_cfg),
-        "train_cfg": _to_plain_dict(train_cfg),
+        "model_cfg": _sanitize_value(_to_plain_dict(model_cfg), raw_hostname=raw_hostname),
+        "train_cfg": _sanitize_value(_to_plain_dict(train_cfg), raw_hostname=raw_hostname),
         "text_emb": text_emb_report(model) if model is not None else None,
         "seedset": int(seedset) if seedset is not None else None,
         "n_gpus": int(n_gpus) if n_gpus is not None else None,
-        "hostname_hash": _hostname_hash(),
+        "hostname_hash": hashlib.sha256(raw_hostname.encode("utf-8")).hexdigest()[:12],
     }
     if extra is not None:
-        manifest["extra"] = dict(extra)
+        manifest["extra"] = _sanitize_value(dict(extra), raw_hostname=raw_hostname)
     return manifest
 
 
 def write_manifest(path: Path | str, manifest: Mapping[str, Any]) -> None:
-    """Atomically write a provenance manifest JSON file via temp-file + os.replace."""
+    """Atomically write a provenance manifest JSON file via a unique temp file + os.replace."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     payload = json.dumps(dict(manifest), indent=2, sort_keys=True) + "\n"
+    tmp_path: Path | None = None
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, target)
+        os.replace(tmp_path, target)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise

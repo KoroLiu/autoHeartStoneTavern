@@ -155,4 +155,6 @@ def binom_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
     denom = 1.0 + z2 / n_i
     center = (p + z2 / (2.0 * n_i)) / denom
     half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n_i)) / n_i)) / denom
-    return (max(0.0, float(center - half)), min(1.0, float(center + half)))
+    lo = 0.0 if k_i == 0 else max(0.0, float(center - half))
+    hi = 1.0 if k_i == n_i else min(1.0, float(center + half))
+    return (lo, hi)

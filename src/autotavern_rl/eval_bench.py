@@ -29,6 +29,7 @@ _COMBAT_SCENARIOS = frozenset({"B1", "B2", "B3", "B4", "B5", "B6", "R2"})
 ENGINE_COMBAT = _COMBAT_SCENARIOS
 POLICY_MAP = frozenset({"D2", "D4", "N1", "N2"})
 LOOKAHEAD_SCENARIOS = frozenset({*(f"{c}{k}" for c in "POT" for k in range(1, 6)), "E3", "D3", "D5"})
+VALUE_RANK = frozenset({"D1"}) | LOOKAHEAD_SCENARIOS
 _GROUP_ORDER = ("policy_map", "value_rank", "engine_combat")
 
 
@@ -37,7 +38,9 @@ def _scenario_group(sc: str) -> str:
         return "policy_map"
     if sc in ENGINE_COMBAT:
         return "engine_combat"
-    return "value_rank"
+    if sc in VALUE_RANK:
+        return "value_rank"
+    raise ValueError(f"Unknown TavernBench scenario: {sc!r}")
 
 
 def _resolve_opponent_seat(state_json: str, seat: int) -> tuple[int, str]:
@@ -121,7 +124,11 @@ def _answer_state_task_with_record(
     lookahead_sims: int = 256,
     value_readout: str = "scalar",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Answer one state-backed TavernBench play task and return `(answer_obj, item_record)`."""
+    """Answer one state-backed TavernBench play task and return `(answer_obj, item_record)`.
+
+    `item_record["scores"]` is `list[float | None]` preserving candidate order (`None` marks
+    an option whose `apply_ops` failed).
+    """
     if mode not in ("network", "lookahead"):
         raise ValueError(f"Unsupported mode: {mode!r} (expected 'network' or 'lookahead')")
     if value_readout not in ("scalar", "placement"):
@@ -306,9 +313,10 @@ def _answer_state_task_with_record(
             rec["opponent_source"] = opp_source
         return ans_obj, rec
 
-    # Family 5: Combat Outcome Prediction (B1-B6, R2) using simulator combat preview
+    # Family 5: Combat Outcome Prediction (B1-B6, R2) using simulator combat preview.
+    # Preserves legacy opponent convention (seat 0 vs seat 1; or seat vs 0 when seat != 0).
     g = tb_engine.from_state(st_row["state"])
-    opp_seat, opp_source = _resolve_opponent_seat(st_row["state"], seat)
+    opp_seat = 1 if seat == 0 else 0
     if sc == "B1":
         me_len = len(tb_engine.me(g, seat)["board"])
         opp_len = len(tb_engine.me(g, opp_seat)["board"])
@@ -348,8 +356,6 @@ def _answer_state_task_with_record(
         "answer": ans_obj["answer"] if "answer" in ans_obj else ans_obj,
         "fallback": False,
         "lookahead": False,
-        "opponent_seat": opp_seat,
-        "opponent_source": opp_source,
     }
     return ans_obj, rec
 

@@ -75,6 +75,11 @@ def test_binom_ci_wilson_bounds():
     assert lo0 == 0.0 and 0.0 < hi0 < 0.05
     lo1, hi1 = binom_ci(100, 100)
     assert 0.95 < lo1 < 1.0 and hi1 == 1.0
+    # Regression for IEEE-754 rounding at k=n=19 where upper bound could be 0.9999999999999999 < 1.0
+    lo19, hi19 = binom_ci(19, 19)
+    assert lo19 < 1.0 and hi19 == 1.0
+    lo19_0, hi19_0 = binom_ci(0, 19)
+    assert lo19_0 == 0.0 and hi19_0 > 0.0
     assert binom_ci(0, 0) == (0.0, 1.0)
 
 

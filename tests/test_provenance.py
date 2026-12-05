@@ -57,6 +57,42 @@ def test_manifest_has_sim_version_and_no_raw_hostname(tiny_model_zero_text):
     assert "git_commit" in m and "git_dirty" in m and "created_at" in m
 
 
+def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_text):
+    raw_host = socket.gethostname()
+    posix_home = "/" + "home" + "/example/private/runs"
+    win_drive = "X:" + "\\example\\data"
+    m = build_manifest(
+        kind="train",
+        model_cfg={"d_model": 32},
+        train_cfg={
+            "lr": 1e-4,
+            "vps_token": "secret-token-xyz",
+            "nested": {
+                "api_key": "audit-key-123",
+                "local_dir": posix_home,
+                "host_note": f"running on {raw_host}",
+            },
+        },
+        model=tiny_model_zero_text,
+        seedset=40_000,
+        n_gpus=2,
+        extra={"api_token": "audit-marker", "win_path": win_drive},
+    )
+    dumped = json.dumps(m)
+    assert "secret-token-xyz" not in dumped
+    assert "audit-key-123" not in dumped
+    assert "audit-marker" not in dumped
+    assert "example/private" not in dumped
+    assert "example\\\\data" not in dumped
+    assert raw_host not in dumped
+    assert m["train_cfg"]["vps_token"] == "[REDACTED]"
+    assert m["train_cfg"]["nested"]["api_key"] == "[REDACTED]"
+    assert m["train_cfg"]["nested"]["local_dir"] == "<REDACTED_PATH>"
+    assert m["extra"]["api_token"] == "[REDACTED]"
+    assert m["extra"]["win_path"] == "<REDACTED_PATH>"
+    assert len(m["hostname_hash"]) == 12
+
+
 def test_write_manifest_is_atomic_and_valid_json(tmp_path, tiny_model_zero_text):
     out = tmp_path / "nested" / "manifest.json"
     m = build_manifest(
