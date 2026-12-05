@@ -324,6 +324,8 @@ def ppo_update_step(
     The KL circuit breaker is evaluated on each minibatch's (rank-averaged) pre-step KL *before*
     `optimizer.step()`: a tripped breaker discards that minibatch's gradients and ends the update.
     Optimisation metrics are rank-averaged (`UPDATE_AVG_KEYS`) and also kept per rank in `per_rank`.
+    Timing: `t_backward` includes DDP's gradient all-reduce (overlapped inside backward); `t_ddp_sync`
+    counts only the explicit control/metric collectives (0.0 in a single process).
     """
     amp_dt = _amp_dtype(cfg.precision, device)
     timing_on = bool(getattr(cfg, "timing_breakdown", True))
@@ -391,7 +393,6 @@ def ppo_update_step(
         has_pl_t = torch.from_numpy(batch.has_placement).to(device)
 
     # 2. Global cross-rank advantage normalization & explained variance
-    t0 = time.perf_counter()
     adv_t, g_adv_mean, g_adv_std = _global_normalize_advantages(raw_adv_t, device, world_size)
     explained_var = _compute_explained_variance(returns_t, values_t, device, world_size)
 
@@ -408,8 +409,9 @@ def ppo_update_step(
         )
     ).to(device)
     if _is_distributed(world_size):
+        t0 = time.perf_counter()
         dist.all_reduce(adv_vec, op=dist.ReduceOp.SUM)
-    t_ddp_sync += time.perf_counter() - t0
+        t_ddp_sync += time.perf_counter() - t0
     adv_arr = adv_vec.cpu().numpy().reshape(3, _N_GROUPS)
     adv_by_type: dict[str, dict[str, float]] = {}
     for gi, name in enumerate(ACTION_GROUP_NAMES):
@@ -456,7 +458,8 @@ def ppo_update_step(
             # Lockstep stop check before every optimizer step
             t0 = time.perf_counter()
             stop_now = _sync_stop_flag(stop_flag_fn, device, world_size)
-            t_ddp_sync += time.perf_counter() - t0
+            if _is_distributed(world_size):
+                t_ddp_sync += time.perf_counter() - t0
             if stop_now:
                 stopped_early = True
                 break
@@ -578,14 +581,14 @@ def ppo_update_step(
                 math.isfinite(x)
                 for x in (grad_norm, step_pi_sum, step_v_sum, step_pl_sum, step_ent_sum, step_kl_sum)
             )
-            t0 = time.perf_counter()
             if _is_distributed(world_size):
+                t0 = time.perf_counter()
                 bad_t = torch.tensor([1 if local_bad else 0], dtype=torch.int64, device=device)
                 dist.all_reduce(bad_t, op=dist.ReduceOp.MAX)
                 any_bad = bool(bad_t.item())
+                t_ddp_sync += time.perf_counter() - t0
             else:
                 any_bad = local_bad
-            t_ddp_sync += time.perf_counter() - t0
 
             if any_bad:
                 # Preserve existing weights: never apply non-finite gradients!
@@ -595,14 +598,14 @@ def ppo_update_step(
 
             # Rank-averaged KL of this minibatch, measured with the pre-step parameters
             step_kl = step_kl_sum / grad_accum
-            t0 = time.perf_counter()
             if _is_distributed(world_size):
+                t0 = time.perf_counter()
                 kl_t = torch.tensor([step_kl], dtype=torch.float64, device=device)
                 dist.all_reduce(kl_t, op=dist.ReduceOp.AVG)
                 global_step_kl = float(kl_t.item())
+                t_ddp_sync += time.perf_counter() - t0
             else:
                 global_step_kl = step_kl
-            t_ddp_sync += time.perf_counter() - t0
 
             n_measured += 1
             kl_pre_step_max = max(kl_pre_step_max, global_step_kl)
@@ -637,14 +640,14 @@ def ppo_update_step(
             break
 
     # Cross-rank exact aggregation for normalized entropy and per-group conditional entropy
-    t0 = time.perf_counter()
     ne_vec = torch.from_numpy(
         np.concatenate([[tot_norm_ent_sum, float(tot_norm_ent_cnt)], cond_ent_sum, cond_ent_cnt])
     ).to(device=device, dtype=torch.float64)
     if _is_distributed(world_size):
+        t0 = time.perf_counter()
         dist.all_reduce(ne_vec, op=dist.ReduceOp.SUM)
+        t_ddp_sync += time.perf_counter() - t0
     ne_arr = ne_vec.cpu().numpy()
-    t_ddp_sync += time.perf_counter() - t0
     g_ne_sum, g_ne_cnt = float(ne_arr[0]), float(ne_arr[1])
     norm_entropy = (g_ne_sum / g_ne_cnt) if g_ne_cnt > 0.0 else 0.0
     g_ce_sum = ne_arr[2 : 2 + _N_GROUPS]
@@ -654,10 +657,15 @@ def ppo_update_step(
         for gi, name in enumerate(ACTION_GROUP_NAMES)
     }
 
-    # Post-update KL(old || new) recomputed with the final parameters on the whole aligned sample
-    kl_post_update = _post_update_kl(
-        model, adapter, features, cards, masks, actions_t, old_lp_t, aligned_len, micro_bs, device, amp_dt, world_size
-    )
+    # Post-update KL(old || new) recomputed with the final parameters on the whole aligned sample.
+    # Skipped on a (lockstep-synced, hence rank-consistent) stop signal so shutdown reaches the save path fast.
+    if stopped_early:
+        kl_post_update = float("nan")
+    else:
+        kl_post_update = _post_update_kl(
+            model, adapter, features, cards, masks, actions_t, old_lp_t, aligned_len, micro_bs, device, amp_dt,
+            world_size,
+        )
 
     denom = max(1, n_measured)
     no_measure = nan_detected and n_measured == 0
@@ -1068,11 +1076,19 @@ def run_training(
         if rank != 0:
             return
         try:
+            # Reserve room for the next full checkpoint so un-uploaded slims can never starve it of quota:
+            # size of the latest full checkpoint, else ~3x model bytes (weights + two Adam moments).
+            latest_full = ckpt_mgr.latest_path()
+            if latest_full is not None and latest_full.exists():
+                reserve = int(latest_full.stat().st_size)
+            else:
+                reserve = 3 * sum(int(t.numel() * t.element_size()) for t in base_model.state_dict().values())
             saved = ckpt_mgr.save_slim(
                 step_iter,
                 base_model.state_dict(),
                 asdict(model_cfg),
                 {"iteration": step_iter, "total_decisions": total_decisions, "elapsed_s": elapsed_s},
+                reserve_bytes=reserve,
             )
             print(f"[ppo_train] Saved slim checkpoint: {saved.name}", flush=True)
             # TODO(Stage 2A Task 13, M3): upload `saved` via artifact_sync.upload_file(..., category="ckpt")

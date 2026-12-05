@@ -122,3 +122,28 @@ def test_run_training_saves_slim_and_never_prunes_unuploaded(tmp_path, tiny_mode
     assert _slim_names(run_dir) == [f"slim_step_{s:08d}.pt" for s in (1, 2, 3)]
     meta = torch.load(run_dir / "checkpoints" / "slim_step_00000003.pt", weights_only=False)["meta"]
     assert meta["iteration"] == 3 and meta["total_decisions"] > 0
+
+
+def test_overwritten_slim_loses_upload_mark_and_is_not_pruned(tmp_path):
+    # Codex M2 R1 P0: resume-replay rewrites slim_step_N with new weights; the old upload mark must not apply.
+    run_dir = tmp_path / "runs"
+    mgr = CheckpointManager(run_dir, max_runs_gb=1.0, min_free_gb=0.001)
+    p1 = mgr.save_slim(1, {"w": torch.tensor([1.0])}, {}, {})
+    for s in (2, 3):
+        mgr.save_slim(s, {"w": torch.tensor([float(s)])}, {}, {})
+    mgr.mark_uploaded(p1)
+    assert mgr.is_uploaded(p1)
+    mgr.save_slim(1, {"w": torch.tensor([99.0])}, {}, {})  # replayed step, different content
+    assert not mgr.is_uploaded(p1)
+    assert mgr.prune_slim(keep=1) == []
+    assert _slim_names(run_dir) == [f"slim_step_{s:08d}.pt" for s in (1, 2, 3)]
+
+
+def test_slim_save_reserves_room_for_next_full_checkpoint(tmp_path):
+    # Codex M2 R1 P1: un-uploaded slims must not consume the quota a later full checkpoint needs.
+    run_dir = tmp_path / "runs"
+    mgr = CheckpointManager(run_dir, max_runs_gb=0.001, min_free_gb=0.001)  # ~1 MiB cap
+    mgr.save_slim(1, {"w": torch.zeros(1024)}, {}, {}, reserve_bytes=100_000)
+    with pytest.raises(DiskGuardError):
+        mgr.save_slim(2, {"w": torch.zeros(1024)}, {}, {}, reserve_bytes=2_000_000)
+    assert not list(run_dir.rglob("*.tmp")) and _slim_names(run_dir) == ["slim_step_00000001.pt"]

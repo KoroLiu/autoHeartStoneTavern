@@ -519,3 +519,84 @@ def test_first_minibatch_kl_abort_is_logged_not_treated_as_stop(tmp_path, tiny_m
     rows = [json.loads(l) for l in metrics_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     assert [r["iteration"] for r in rows] == [1, 2]
     assert all(r["kl_aborted"] == 1.0 for r in rows)
+
+
+class _FakeSaveEnv:
+    """Minimal env exposing slot()/save() for _DiagTracker unit tests."""
+
+    def __init__(self) -> None:
+        self.gold = 5
+        self.turn = 1
+
+    def slot(self, i: int):
+        return (0, 0)
+
+    def save(self, game: int) -> str:
+        p = {"tier": 1, "gold": self.gold, "health": 30, "armor": 0, "alive": True, "board": []}
+        return json.dumps({"game": {"turn": self.turn, "players": [p]}})
+
+
+def test_diag_tracker_records_sell_utilisation_and_unspent_gold():
+    # Codex M2 R1 P1: Sell opportunity / taken must reach TurnStatsAccumulator.
+    from autotavern_rl.diagnose import TurnStatsAccumulator
+    from autotavern_rl.episode_buffer import _DiagTracker
+
+    env = _FakeSaveEnv()
+    acc = TurnStatsAccumulator()
+    tr = _DiagTracker(env, np.array([0]), acc)
+    sell_mask = np.zeros(245, dtype=bool)
+    sell_mask[[0, 16]] = True
+    no_sell = np.zeros(245, dtype=bool)
+    no_sell[0] = True
+
+    feats = np.zeros(32, dtype=np.float32)
+    feats[0] = 1.0
+    tr.before_act(0, feats)  # turn 1: sell legal and taken, then EndTurn with 3 gold left
+    tr.before_step(0, 16, sell_mask)
+    tr.after_step(0, 16, True)
+    env.gold = 3
+    tr.before_act(0, feats)
+    tr.before_step(0, 0, sell_mask)
+    tr.after_step(0, 0, True)
+
+    env.turn, env.gold = 2, 6
+    feats[0] = 2.0
+    tr.before_act(0, feats)  # turn 2: sell legal, rejected sell, then EndTurn
+    tr.before_step(0, 17, sell_mask)
+    tr.after_step(0, 17, False)
+    tr.before_act(0, feats)
+    tr.before_step(0, 0, no_sell)
+    tr.after_step(0, 0, True)
+    tr.finish_all()
+
+    s = acc.summary()
+    assert (s[1]["sell_opportunities"], s[1]["sell_taken"]) == (1, 1)
+    assert (s[2]["sell_opportunities"], s[2]["sell_taken"]) == (1, 0)
+    assert s[1]["unspent_gold_at_end"]["mean"] == 3.0 and s[1]["actions_this_turn"]["mean"] == 2.0
+    assert s[2]["actions_this_turn"]["mean"] == 1.0
+
+
+def test_stop_signal_skips_post_update_kl_and_single_process_has_no_ddp_sync_time():
+    import math
+
+    torch.manual_seed(3)
+    model = _ToyMaskedPolicy()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    batch = _collect_toy_batch(model, np.random.default_rng(3), n_episodes=64)
+    cfg = TrainConfig(minibatch_size=64, micro_batch_size=32, epochs=1)
+
+    calls = {"n": 0}
+    real_forward = model.forward
+
+    def counting_forward(*a, **k):
+        calls["n"] += 1
+        return real_forward(*a, **k)
+
+    model.forward = counting_forward
+    out = ppo_update_step(model, opt, batch, _IdentityAdapter(), cfg, torch.device("cpu"), stop_flag_fn=lambda: True)
+    assert out["stopped_early"] == 1.0 and out["opt_steps"] == 0.0
+    assert math.isnan(out["kl_post_update"]) and calls["n"] == 0  # Codex M2 R1 P1: no full forward on stop
+
+    out2 = ppo_update_step(model, opt, batch, _IdentityAdapter(), cfg, torch.device("cpu"))
+    assert out2["t_ddp_sync"] == 0.0  # Codex M2 R1 P1: local compute is not counted as DDP sync
+    assert out2["kl_post_update"] >= 0.0

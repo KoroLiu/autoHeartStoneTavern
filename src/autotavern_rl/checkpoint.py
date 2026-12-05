@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 from collections.abc import Callable
@@ -11,6 +12,17 @@ import torch
 
 _GIB = 1024.0**3
 UPLOADED_MARKER = ".uploaded"
+
+
+def _sha256_file(path: Path, chunk: int = 8 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(chunk)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
 
 
 def _state_nbytes(obj: object) -> int:
@@ -103,15 +115,28 @@ class CheckpointManager:
 
     # --- Slim policy-only checkpoints (Stage 2A Task 12) -----------------------------------------
 
-    def save_slim(self, step: int, model_state: dict, model_cfg: dict, meta: dict) -> Path:
-        """Atomically save `{"model", "model_cfg", "meta"}` (no optimizer) as `slim_step_XXXXXXXX.pt`."""
+    def save_slim(
+        self,
+        step: int,
+        model_state: dict,
+        model_cfg: dict,
+        meta: dict,
+        reserve_bytes: int = 0,
+    ) -> Path:
+        """Atomically save `{"model", "model_cfg", "meta"}` (no optimizer) as `slim_step_XXXXXXXX.pt`.
+
+        `reserve_bytes` is extra headroom the quota check must leave free (e.g. the next full checkpoint),
+        so accumulating slim files can never starve a later full save. Re-saving the same step replaces the
+        file; its upload mark is content-hash bound, so the new content counts as NOT uploaded.
+        """
         state = {"model": model_state, "model_cfg": dict(model_cfg), "meta": dict(meta)}
-        self.check_disk_quota(estimated_bytes=_state_nbytes(model_state))
+        reserve = max(0, int(reserve_bytes))
+        self.check_disk_quota(estimated_bytes=_state_nbytes(model_state) + reserve)
         target = self.ckpt_dir / f"slim_step_{int(step):08d}.pt"
         tmp = self.ckpt_dir / f".slim_step_{int(step):08d}.{os.getpid()}.tmp"
         try:
             torch.save(state, tmp)
-            self.check_disk_quota()
+            self.check_disk_quota(estimated_bytes=reserve)
             os.replace(tmp, target)
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -121,23 +146,36 @@ class CheckpointManager:
     def slim_paths(self) -> list[Path]:
         return sorted(self.ckpt_dir.glob("slim_step_*.pt"))
 
-    def _uploaded_names(self) -> set[str]:
+    def _uploaded_records(self) -> dict[str, str]:
+        """`{file name: sha256}` from `checkpoints/.uploaded` (tab-separated; later lines win)."""
         marker = self.ckpt_dir / UPLOADED_MARKER
+        out: dict[str, str] = {}
         if not marker.exists():
-            return set()
-        return {ln.strip() for ln in marker.read_text(encoding="utf-8").splitlines() if ln.strip()}
+            return out
+        for ln in marker.read_text(encoding="utf-8").splitlines():
+            parts = ln.strip().split("\t")
+            if len(parts) == 2 and parts[0] and parts[1]:
+                out[parts[0]] = parts[1]
+        return out
 
     def is_uploaded(self, path: Path) -> bool:
-        """True only if `path`'s file name was recorded in `checkpoints/.uploaded` by `mark_uploaded`."""
-        return Path(path).name in self._uploaded_names()
+        """True only if `path` was marked uploaded AND its current content still has the recorded sha256."""
+        p = Path(path)
+        rec = self._uploaded_records().get(p.name)
+        if rec is None or not p.exists():
+            return False
+        return _sha256_file(p) == rec
 
-    def mark_uploaded(self, path: Path) -> None:
-        """Record a verified upload (to be called by the Task 13 uploader after the VPS commit succeeds)."""
-        name = Path(path).name
-        if name in self._uploaded_names():
-            return
+    def mark_uploaded(self, path: Path, sha256: str | None = None) -> None:
+        """Record a verified upload (Task 13 uploader calls this after the VPS commit succeeds).
+
+        The mark is bound to the content hash (`sha256`, or computed from the file), so a later overwrite
+        of the same file name is not treated as uploaded.
+        """
+        p = Path(path)
+        digest = sha256 if sha256 is not None else _sha256_file(p)
         with open(self.ckpt_dir / UPLOADED_MARKER, "a", encoding="utf-8") as f:
-            f.write(name + "\n")
+            f.write(f"{p.name}\t{digest}\n")
 
     def prune_slim(self, keep: int, uploaded: Callable[[Path], bool] | None = None) -> list[Path]:
         """Delete slim checkpoints older than the newest `keep`, but ONLY those `uploaded(p)` confirms.

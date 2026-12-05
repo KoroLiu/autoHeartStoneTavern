@@ -100,6 +100,9 @@ def _amp_context(device: torch.device, amp_dtype: torch.dtype | None):
 # "Steps to episode end" buckets for the credit-assignment calibration probe (spec §5.2).
 CALIB_BUCKETS: tuple[str, ...] = ("0-24", "25-49", "50-99", "100-199", "200+")
 _CALIB_EDGES = np.array([25, 50, 100, 200], dtype=np.int64)
+# Sell(board 0..6) action ids (crates/taverngym actions.rs; matches watchdog ACTION_GROUPS "sell")
+A_SELL_START: int = 16
+A_SELL_END: int = 23
 
 
 def _calib_bucket_index(steps_to_end: np.ndarray) -> np.ndarray:
@@ -153,7 +156,8 @@ class _DiagTracker:
     A snapshot is taken via `env.save(game)` whenever a sampled slot starts acting in a new turn
     (`features[F_TURN]` changes). When the turn ends (next turn observed, or episode end) the
     snapshot is added to the accumulator together with accepted actions this turn, Move undo count,
-    and unspent gold read just before an accepted EndTurn.
+    unspent gold read just before an accepted EndTurn, and Sell utilisation (opportunity = a Sell was
+    legal in the filtered mask at any decision this turn; sold = the engine accepted a Sell this turn).
     """
 
     def __init__(self, env: Any, slots: np.ndarray, acc: TurnStatsAccumulator) -> None:
@@ -163,7 +167,16 @@ class _DiagTracker:
 
     @staticmethod
     def _fresh() -> dict[str, Any]:
-        return {"turn": None, "snap": None, "actions": 0, "moves": [], "unspent": None, "pending_gold": None}
+        return {
+            "turn": None,
+            "snap": None,
+            "actions": 0,
+            "moves": [],
+            "unspent": None,
+            "pending_gold": None,
+            "sell_opp": False,
+            "sold": False,
+        }
 
     def _snapshot(self, slot: int) -> dict[str, Any]:
         game_i, seat = self.env.slot(slot)
@@ -177,6 +190,8 @@ class _DiagTracker:
                 unspent_gold_at_end=st["unspent"],
                 actions_this_turn=int(st["actions"]),
                 move_undo=move_undo_count(st["moves"]),
+                sell_opportunity=bool(st["sell_opp"]),
+                sold=bool(st["sold"]),
             )
 
     def before_act(self, slot: int, features_row: np.ndarray) -> None:
@@ -191,10 +206,12 @@ class _DiagTracker:
             fresh["snap"] = self._snapshot(slot)
             self.state[slot] = fresh
 
-    def before_step(self, slot: int, action: int) -> None:
+    def before_step(self, slot: int, action: int, filtered_mask_row: np.ndarray | None = None) -> None:
         st = self.state.get(slot)
         if st is None:
             return
+        if filtered_mask_row is not None and bool(np.asarray(filtered_mask_row)[A_SELL_START:A_SELL_END].any()):
+            st["sell_opp"] = True
         st["pending_gold"] = self._snapshot(slot)["gold"] if int(action) == 0 else None
 
     def after_step(self, slot: int, action: int, accepted: bool) -> None:
@@ -206,6 +223,8 @@ class _DiagTracker:
         if a >= A_MOVE_START:
             frm, to = divmod(a - A_MOVE_START, 7)
             st["moves"].append((frm, to))
+        if A_SELL_START <= a < A_SELL_END:
+            st["sold"] = True
         if a == 0 and st["pending_gold"] is not None:
             st["unspent"] = int(st["pending_gold"])
 
@@ -506,7 +525,7 @@ def collect_complete_episodes(
                                 float(val_np[k]),
                             )
                             if diag is not None:
-                                diag.before_step(int(slot_i), int(act_np[k]))
+                                diag.before_step(int(slot_i), int(act_np[k]), m_act[k])
 
                     t0 = time.perf_counter()
                     rewards, dones, info = env.step(actions_arr)
