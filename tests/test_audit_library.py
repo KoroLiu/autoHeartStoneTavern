@@ -143,14 +143,17 @@ def test_audit_library_detects_source_seed_overlap_and_returns_nonzero(mini_libr
     assert report["source_seed_isolation"]["overlap_count"] == report["split_overlap_seeds"]
 
 
-def test_audit_library_refuses_to_overwrite_input_files(mini_library_dir):
+def test_audit_library_refuses_to_overwrite_input_files(mini_library_dir, tmp_path):
     mod = _load_audit_module()
     exam_p = mini_library_dir["exam"]
     train_p = mini_library_dir["train"]
     curves_p = mini_library_dir["curves"]
 
-    for target in (exam_p, train_p, curves_p):
-        before = _sha256(target)
+    hardlink_p = tmp_path / "exam_hardlink.jsonl.gz"
+    hardlink_p.hardlink_to(exam_p)
+
+    for target in (exam_p, train_p, curves_p, hardlink_p):
+        before = _sha256(exam_p if target == hardlink_p else target)
         with pytest.raises(ValueError, match="overwrite"):
             mod.main(
                 [
@@ -164,7 +167,7 @@ def test_audit_library_refuses_to_overwrite_input_files(mini_library_dir):
                     "--max-turn", "6",
                 ]
             )
-        assert _sha256(target) == before
+        assert _sha256(exam_p if target == hardlink_p else target) == before
 
 
 def test_audit_library_fails_when_injection_does_not_occur(mini_library_dir, tmp_path, monkeypatch):

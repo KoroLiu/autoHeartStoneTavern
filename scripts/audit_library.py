@@ -377,10 +377,14 @@ def main(argv: list[str] | None = None) -> int:
     train_path = Path(args.train_library) if args.train_library else None
     exam_path = Path(args.exam_library) if args.exam_library else (primary_path if train_path and args.library else None)
 
-    # Strictly read-only guard: refuse to write report over any input library or curve file.
+    # Strictly read-only guard: refuse to write report over any input library or curve file (incl. symlinks & hard links).
     out_resolved = out_path.resolve()
+    out_exists = out_path.exists()
     for inp in (primary_path, curves_path, train_path, exam_path):
-        if inp is not None and inp.resolve() == out_resolved:
+        if inp is None:
+            continue
+        same_target = inp.resolve() == out_resolved or (out_exists and inp.exists() and out_path.samefile(inp))
+        if same_target:
             raise ValueError(f"Refusing to overwrite read-only input file with --out: {out_path.name}")
 
     entries, lib_meta = load_library(primary_path)
