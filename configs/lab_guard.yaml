@@ -9,3 +9,8 @@ keep_full_checkpoints: 2
 nccl_p2p_disable: false
 prefer_high_gpu_index: true
 yield_on_collision: false
+# Stage 2A Task 14: idle detection and preemptible side workers (eval / ablation / library builders)
+idle_poll_s: 30            # seconds between idle checks (default for --wait-poll-s)
+idle_confirm_polls: 2      # consecutive idle polls required before claiming GPUs
+max_gpus_total: 4          # this user's total GPUs on the node (main training + side workers)
+side_worker_yield: true    # side workers SIGTERM their job when a foreign process appears, then re-queue

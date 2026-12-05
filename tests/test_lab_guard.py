@@ -70,3 +70,247 @@ def test_wait_for_idle_gpus_requires_consecutive_idle_polls():
 def test_setup_node01_adds_conda_env_bin_to_path():
     txt = Path("scripts/setup_node01.sh").read_text(encoding="utf-8")
     assert "$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin" in txt
+
+
+# --- Stage 2A Task 14: 30 s double-check idle, 4-GPU cap, preemptible side workers -------------------
+
+import signal as _signal
+
+import yaml
+
+from autotavern_rl import lab_guard as lg
+
+
+def test_guard_yaml_has_side_worker_keys():
+    cfg = yaml.safe_load(Path("configs/lab_guard.yaml").read_text(encoding="utf-8"))
+    assert cfg["idle_poll_s"] == 30
+    assert cfg["idle_confirm_polls"] == 2
+    assert cfg["max_gpus_total"] == 4
+    assert cfg["side_worker_yield"] is True
+    assert cfg["yield_on_collision"] is False  # main training still only warns
+
+
+def test_idle_needs_two_consecutive_polls_then_confirms():
+    idle = [GpuStatus(0, 18, set())]
+    busy = [GpuStatus(0, 9000, {77})]
+    # poll 1 idle, poll 2 taken -> not idle yet; polls 3,4 idle -> confirmed
+    seq = iter([idle, busy, idle, idle])
+    sleeps: list[float] = []
+    got = wait_for_idle_gpus(1, poll_interval_s=30, confirm_polls=2, query_fn=lambda: next(seq), sleep_fn=sleeps.append)
+    assert got == [0] and sleeps == [30, 30, 30]
+
+
+def _node(main_pids=(100, 101)):
+    # GPUs 0,1: this user's main training; 2,3: someone else; 4..7 idle
+    return [
+        GpuStatus(0, 20000, {main_pids[0]}),
+        GpuStatus(1, 20000, {main_pids[1]}),
+        GpuStatus(2, 20000, {900}),
+        GpuStatus(3, 20000, {901}),
+        *[GpuStatus(i, 18, set()) for i in range(4, 8)],
+    ]
+
+
+def test_side_worker_budget_counts_own_main_training():
+    own = {100, 101}
+    gpus = _node()
+    assert lg.side_worker_gpu_budget(gpus, max_gpus_total=4, is_own_pid=own.__contains__) == 2
+    # side worker may take at most 2 of the 4 idle GPUs
+    seq = iter([gpus, gpus])
+    got = lg.wait_for_idle_gpus(
+        2, poll_interval_s=30, confirm_polls=2, query_fn=lambda: next(seq), sleep_fn=lambda s: None,
+        budget_fn=lambda g: lg.side_worker_gpu_budget(g, 4, own.__contains__),
+    )
+    assert got == [6, 7]
+    seq3 = iter([gpus] * 5)
+    with pytest.raises(StopIteration):  # 3 GPUs would exceed the 4-GPU total -> keeps waiting
+        lg.wait_for_idle_gpus(
+            3, poll_interval_s=30, confirm_polls=2, query_fn=lambda: next(seq3), sleep_fn=lambda s: None,
+            budget_fn=lambda g: lg.side_worker_gpu_budget(g, 4, own.__contains__),
+        )
+
+
+class _FakeProc:
+    def __init__(self, pid: int, finish_after_polls: int | None = None, rc: int = 0):
+        self.pid = pid
+        self.returncode: int | None = None
+        self._left = finish_after_polls
+        self._rc = rc
+        self.signals: list[int] = []
+
+    def poll(self):
+        if self.returncode is None and self._left is not None:
+            if self._left <= 0:
+                self.returncode = self._rc
+            else:
+                self._left -= 1
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            raise lg.subprocess.TimeoutExpired("fake", timeout)
+        return self.returncode
+
+
+def _run_side(tmp_path, polls, procs, yield_on=True):
+    launched: list[tuple[list[str], dict]] = []
+    states: list[tuple[str, dict]] = []
+    it_polls = iter(polls)
+    it_procs = iter(procs)
+
+    def _popen(cmd, env):
+        launched.append((list(cmd), dict(env)))
+        return next(it_procs)
+
+    def _signal(proc, sig):
+        proc.signals.append(sig)
+        proc.returncode = -int(sig)  # the worker saves progress and exits on SIGTERM
+
+    rc = lg.run_side_worker(
+        ["python", "-m", "autotavern_rl.eval_suite", "--watch"],
+        n_gpus=1,
+        guard_cfg={"idle_poll_s": 30, "idle_confirm_polls": 2, "max_gpus_total": 4, "side_worker_yield": yield_on,
+                   "threads_per_gpu": 16},
+        query_fn=lambda: next(it_polls),
+        sleep_fn=lambda s: None,
+        popen_fn=_popen,
+        signal_fn=_signal,
+        owned_pids_fn=lambda proc: {proc.pid},
+        is_own_pid=lambda pid: pid in (100, 101, 5000, 5001),
+        on_state=lambda st, info: states.append((st, info)),
+    )
+    return rc, launched, states
+
+
+def _only7(pids):
+    # main training on 0,1; foreign on 2..6; GPU 7 holds `pids` (empty = idle)
+    base = [GpuStatus(0, 20000, {100}), GpuStatus(1, 20000, {101})]
+    base += [GpuStatus(i, 20000, {900 + i}) for i in range(2, 7)]
+    return base + [GpuStatus(7, 18 if not pids else 9000, set(pids))]
+
+
+def test_side_worker_yields_on_foreign_process_then_restarts_same_cmd(tmp_path):
+    p1 = _FakeProc(5000)
+    p2 = _FakeProc(5001, finish_after_polls=1, rc=0)
+    polls = [
+        _only7(()), _only7(()),          # 2 idle polls -> launch p1 on GPU 7
+        _only7({5000, 4242}),            # foreign PID 4242 shows up on GPU 7 -> SIGTERM p1, yield
+        _only7({4242}),                  # still taken -> keep waiting
+        _only7(()), _only7(()),          # idle twice -> relaunch with the same command
+        _only7({5001}),                  # p2 runs alone, then finishes
+    ]
+    rc, launched, states = _run_side(tmp_path, polls, [p1, p2])
+    assert rc == 0
+    assert len(launched) == 2 and launched[0][0] == launched[1][0]
+    assert launched[0][1]["CUDA_VISIBLE_DEVICES"] == "7"
+    assert p1.signals == [int(getattr(_signal, "SIGTERM"))]
+    assert p2.signals == []
+    names = [s for s, _ in states]
+    assert names.index("yielded") < names.index("running", names.index("yielded"))
+    assert names[-1] == "completed"
+    assert dict(states)["yielded"]["collisions"] == [[7, 4242]]
+
+
+def test_side_worker_kills_after_grace_period_and_without_yield_only_warns(tmp_path):
+    # Child ignores SIGTERM -> after the 120 s wait it is killed (wait() raising TimeoutExpired)
+    stubborn = _FakeProc(5000)
+    events: list[tuple[int, float | None]] = []
+
+    def _signal(proc, sig):
+        events.append((int(sig), None))
+        if len(events) == 2:  # the hard kill (SIGKILL on Linux) always ends the child
+            proc.returncode = -9
+
+    waits: list[float] = []
+    orig_wait = stubborn.wait
+
+    def _wait(timeout=None):
+        waits.append(timeout)
+        return orig_wait(timeout)
+
+    stubborn.wait = _wait
+    finisher = _FakeProc(5001, finish_after_polls=0, rc=0)
+    polls = iter([_only7(()), _only7(()), _only7({5000, 4242}), _only7(()), _only7(()), _only7({5001})])
+    procs = iter([stubborn, finisher])
+    rc = lg.run_side_worker(
+        ["x"],
+        n_gpus=1,
+        guard_cfg={"idle_poll_s": 30, "idle_confirm_polls": 2, "max_gpus_total": 4, "side_worker_yield": True},
+        query_fn=lambda: next(polls),
+        sleep_fn=lambda s: None,
+        popen_fn=lambda cmd, env: next(procs),
+        signal_fn=_signal,
+        owned_pids_fn=lambda proc: {proc.pid},
+        is_own_pid=lambda pid: pid in (100, 101, 5000, 5001),
+    )
+    assert rc == 0
+    assert waits and waits[0] == 120
+    assert len(events) == 2 and events[0][0] == int(_signal_mod_sigterm())  # SIGTERM then hard kill
+
+    # side_worker_yield: false -> collision only logged, child keeps running to completion
+    p = _FakeProc(5000, finish_after_polls=2, rc=0)
+    rc2, launched, states = _run_side(
+        tmp_path, [_only7(()), _only7(()), _only7({5000, 4242}), _only7({5000, 4242})], [p], yield_on=False
+    )
+    assert rc2 == 0 and p.signals == [] and "yielded" not in [s for s, _ in states]
+
+
+def _signal_mod_sigterm():
+    return getattr(_signal, "SIGTERM")
+
+
+def test_side_worker_failure_is_not_restarted(tmp_path):
+    bad = _FakeProc(5000, finish_after_polls=0, rc=3)
+    rc, launched, states = _run_side(tmp_path, [_only7(()), _only7(())], [bad])
+    assert rc == 3 and len(launched) == 1 and states[-1][0] == "failed"
+
+
+def test_main_cli_wait_poll_defaults_come_from_yaml(monkeypatch, tmp_path):
+    seen = {}
+
+    def _fake_launch(**kw):
+        seen.update(kw)
+        return 0
+
+    monkeypatch.setattr(lg, "launch_guarded_stage", _fake_launch)
+    monkeypatch.setattr(
+        lg.sys, "argv",
+        ["lab_guard", "--n-gpus", "2", "--model-cfg", "m.yaml", "--train-cfg", "t.yaml", "--run-dir", str(tmp_path)],
+    )
+    with pytest.raises(SystemExit) as ei:
+        lg.main()
+    assert ei.value.code == 0
+    assert seen["wait_poll_s"] is None and seen["wait_confirm_polls"] is None  # resolved from idle_* keys
+    cfg = {"idle_poll_s": 30, "idle_confirm_polls": 2}
+    assert lg.resolve_wait_settings(cfg, None, None) == (30.0, 2)
+    assert lg.resolve_wait_settings(cfg, 5.0, 3) == (5.0, 3)
+
+
+def test_side_worker_cli_requires_cmd_and_parses(monkeypatch):
+    seen = {}
+
+    def _fake_side(cmd, n_gpus, guard_cfg, **kw):
+        seen.update(cmd=cmd, n=n_gpus, cfg=guard_cfg, kw=kw)
+        return 0
+
+    monkeypatch.setattr(lg, "run_side_worker", _fake_side)
+    monkeypatch.setattr(
+        lg.sys, "argv",
+        ["lab_guard", "--side-worker", "--n-gpus", "1", "--cmd", "python -m autotavern_rl.eval_suite --watch 'a b'"],
+    )
+    with pytest.raises(SystemExit) as ei:
+        lg.main()
+    assert ei.value.code == 0
+    assert seen["cmd"] == ["python", "-m", "autotavern_rl.eval_suite", "--watch", "a b"]
+    assert seen["n"] == 1 and seen["cfg"]["max_gpus_total"] == 4
+    monkeypatch.setattr(lg.sys, "argv", ["lab_guard", "--side-worker", "--n-gpus", "1"])
+    with pytest.raises(SystemExit) as ei2:
+        lg.main()
+    assert ei2.value.code == 2  # argparse error: --cmd missing
+
+
+def test_run_side_worker_script_uses_tmux_log_and_side_worker_mode():
+    txt = Path("scripts/run_side_worker.sh").read_text(encoding="utf-8")
+    assert "set -euo pipefail" in txt and "tmux new-session -d" in txt
+    assert "--side-worker" in txt and "--cmd" in txt and "--state-file" in txt
+    assert "$AUTOTAVERN_ROOT/env_node01.sh" in txt and "tee -a" in txt
