@@ -50,10 +50,13 @@ def dir_size_bytes(path: Path) -> int:
         try:
             with os.scandir(curr) as it:
                 for entry in it:
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(Path(entry.path))
-                    elif entry.is_file(follow_symlinks=False):
-                        total += entry.stat(follow_symlinks=False).st_size
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue  # entry vanished mid-scan (e.g. background slim prune): count the rest
         except OSError:
             continue
     return total

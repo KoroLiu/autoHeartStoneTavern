@@ -25,6 +25,7 @@ import yaml
 import taverngym
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from autotavern_rl import artifact_sync
 from autotavern_rl.card_text_emb import load_or_build_card_tables
 from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
 from autotavern_rl.dashboard import (
@@ -250,6 +251,9 @@ def _compute_explained_variance(
         return 0.0
     return float(1.0 - d_var / y_var)
 
+
+_SYNC_DRAIN_TIMEOUT_S = 300.0  # wait for the final slim/run-file upload at normal exit
+_SYNC_DRAIN_SIGNAL_S = 10.0  # after a stop signal (GPU yield / Ctrl-C) exit promptly
 
 _ACTION_GROUP_LUT = np.empty(245, dtype=np.int64)
 for _gi, (_gname, _glo, _ghi) in enumerate(ACTION_GROUPS):
@@ -1050,6 +1054,38 @@ def run_training(
     metrics_path = run_dir / "metrics.jsonl"
     per_rank_target = math.ceil(train_cfg.target_decisions_per_iter / max(1, world_size))
 
+    # Rank 0 mirrors slim checkpoints and run files to the VPS on one background thread (Stage 2A Task 13):
+    # an upload is network-bound (72 MB slim over a campus uplink can take minutes), so it must never stall
+    # the rollout/update loop. Upload failures only warn; unuploaded slims are simply kept and retried.
+    sync_worker: artifact_sync.BackgroundSync | None = None
+    sync_cache: dict[str, tuple[int, int]] = {}
+    if rank == 0:
+        try:
+            if artifact_sync.is_configured():
+                sync_worker = artifact_sync.BackgroundSync()
+        except Exception as exc:  # bad URL / unreadable .env.vps.local must not take rank 0 down
+            print(f"[artifact_sync] disabled (non-fatal): {type(exc).__name__}: {exc}", flush=True)
+            sync_worker = None
+
+    def _submit_slim_sync() -> None:
+        # Upload every not-yet-uploaded slim on the background thread, mark the VPS-verified sha256, then
+        # prune; pruning only happens there so two threads never delete/hash the same files.
+        if sync_worker is not None:
+            sync_worker.submit(
+                "slim",
+                lambda: artifact_sync.sync_slim_checkpoints(
+                    ckpt_mgr,
+                    run_dir.name,
+                    train_cfg.keep_slim,
+                    should_stop=sync_worker.cancelled.is_set,
+                    mutation_lock=sync_worker.mutation_lock,
+                ),
+            )
+
+    # Slims left unuploaded by an earlier launch (VPS outage) are retried right away, not only after the
+    # next successful save: a full runs/ quota could otherwise block that save forever.
+    _submit_slim_sync()
+
     def _safe_save_rank0(step_iter: int) -> None:
         if rank != 0:
             return
@@ -1093,12 +1129,13 @@ def run_training(
                 reserve_bytes=reserve,
             )
             print(f"[ppo_train] Saved slim checkpoint: {saved.name}", flush=True)
-            # TODO(Stage 2A Task 13, M3): upload `saved` via artifact_sync.upload_file(..., category="ckpt")
-            # and call ckpt_mgr.mark_uploaded(saved) on success. Until then nothing is marked uploaded,
-            # so prune_slim deletes nothing (the runs/ disk guard still bounds total size).
-            ckpt_mgr.prune_slim(train_cfg.keep_slim)
+            if sync_worker is not None:
+                _submit_slim_sync()
+            else:
+                ckpt_mgr.prune_slim(train_cfg.keep_slim)  # nothing is ever marked uploaded -> deletes nothing
         except DiskGuardError as exc:
             print(f"[ppo_train] DiskGuardError on rank 0 while saving slim step {step_iter}: {exc}", flush=True)
+            _submit_slim_sync()  # quota full of unuploaded slims: uploading + pruning them frees the space
 
     def _refresh_dashboard_rank0() -> None:
         if rank != 0:
@@ -1108,6 +1145,8 @@ def run_training(
             push_dashboard_if_configured(run_dir, doc, summary)
         except Exception as exc:
             print(f"[dashboard] Render failed (non-fatal): {exc}", flush=True)
+        if sync_worker is not None:
+            sync_worker.submit("run_files", lambda: artifact_sync.sync_run_files(run_dir, run_dir.name, sync_cache))
 
     if rank == 0:
         write_run_status(
@@ -1444,6 +1483,13 @@ def run_training(
             res_monitor.stop()
         if did_init_dist and dist.is_initialized():
             dist.destroy_process_group()
+        if sync_worker is not None:
+            # Give the last slim/run-file upload time to finish; a signal stop (GPU yield) waits only briefly.
+            # Anything cut off stays as a resumable .part on the VPS and is retried by the next save/launch.
+            drain_s = _SYNC_DRAIN_SIGNAL_S if stopped_by_signal else _SYNC_DRAIN_TIMEOUT_S
+            if not sync_worker.drain(drain_s):
+                print(f"[artifact_sync] uploads still pending after {drain_s:.0f}s; will resume next launch", flush=True)
+            sync_worker.close()
 
     return metrics_path
 

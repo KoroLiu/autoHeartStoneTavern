@@ -17,11 +17,13 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import hashlib
 import hmac
 import html
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.error
@@ -35,6 +37,124 @@ from typing import Any, Callable
 _RUN_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
 _MAX_METRICS_UNCOMPRESSED_BYTES = 32 * 1024 * 1024  # 32 MiB safety cap against zip bombs
+
+# --- Chunked artifact upload (Stage 2A Task 13) ---------------------------------------------------
+# Files live at <data-dir>/files/<run>/<category>/<name>. Hidden siblings hold upload state:
+#   .<name>.part       bytes received so far (append-only, contiguous)
+#   .<name>.part.json  {"sha256", "total"} the .part belongs to (a different version restarts at 0)
+#   .<name>.meta.json  {"sha256", "size", "mtime"} of the committed file
+FILE_CATEGORIES = frozenset({"metrics", "evals", "diagnose", "resources", "ckpt", "manifest"})
+_FILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_FILE_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB per artifact
+DEFAULT_MIN_FREE_BYTES = 5 * 1024 * 1024 * 1024  # stop accepting uploads below 5 GiB free
+_COPY_BUF = 1 << 20
+
+
+def safe_file_target(data_dir: Path, run: str, category: str, name: str) -> Path | None:
+    """Return the storage path for an artifact, or None if any component is not allowlisted.
+
+    Run and file names must match `[A-Za-z0-9._-]` and may not start with "." (rejects "..", hidden
+    state files and traversal); the category must be one of FILE_CATEGORIES.
+    """
+    if not isinstance(run, str) or not _RUN_NAME_RE.match(run) or run.startswith("."):
+        return None
+    if category not in FILE_CATEGORIES:
+        return None
+    if not isinstance(name, str) or not _FILE_NAME_RE.match(name) or name.startswith("."):
+        return None
+    return data_dir / "files" / run / category / name
+
+
+IMMUTABLE_CATEGORIES = frozenset({"ckpt"})  # a committed checkpoint is never replaced by different bytes
+
+
+def _committed_sha(target: Path, meta_path: Path) -> str | None:
+    """sha256 of the committed file, only if its metadata exists AND the on-disk size still matches."""
+    meta = _read_json(meta_path) or {}
+    sha = meta.get("sha256")
+    try:
+        if isinstance(sha, str) and target.is_file() and target.stat().st_size == int(meta.get("size", -1)):
+            return sha
+    except (OSError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _verified_committed_sha(target: Path, meta_path: Path) -> str | None:
+    """Like `_committed_sha` but also re-hashes the bytes: used wherever a reply would vouch for the VPS
+    copy (status "committed", idempotent commit), so even same-size corruption is never confirmed."""
+    sha = _committed_sha(target, meta_path)
+    if sha is None:
+        return None
+    try:
+        if _sha256_path(target) == sha:
+            return sha
+    except OSError:
+        pass
+    # Bytes no longer match: un-commit it (metadata gone -> listed nowhere, re-uploadable, not immutable).
+    print(f"[dashboard_receiver] committed file failed sha256 re-check, un-committing: {target}", flush=True)
+    meta_path.unlink(missing_ok=True)
+    return None
+
+
+def _state_paths(target: Path) -> tuple[Path, Path, Path]:
+    d, n = target.parent, target.name
+    return d / f".{n}.part", d / f".{n}.part.json", d / f".{n}.meta.json"
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _sha256_path(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(_COPY_BUF)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def list_artifact_files(data_dir: Path, run: str | None = None) -> list[dict[str, Any]]:
+    """Committed artifacts as `{run, category, name, size, sha256, mtime}` (hidden state files skipped)."""
+    root = data_dir / "files"
+    if not root.is_dir():
+        return []
+    if run is not None:
+        run_dirs = [root / run] if (_RUN_NAME_RE.match(run) and not run.startswith(".")) else []
+    else:
+        run_dirs = sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    out: list[dict[str, Any]] = []
+    for rd in run_dirs:
+        for cat in sorted(FILE_CATEGORIES):
+            cd = rd / cat
+            if not cd.is_dir():
+                continue
+            for f in sorted(cd.iterdir()):
+                if f.name.startswith(".") or not f.is_file():
+                    continue
+                meta = _read_json(_state_paths(f)[2]) or {}
+                sha = meta.get("sha256")
+                if not isinstance(sha, str) or int(meta.get("size", -1)) != f.stat().st_size:
+                    continue  # not a committed artifact (or tampered on disk): never advertise it
+                out.append(
+                    {
+                        "run": rd.name,
+                        "category": cat,
+                        "name": f.name,
+                        "size": int(meta["size"]),
+                        "sha256": sha,
+                        "mtime": float(meta.get("mtime", f.stat().st_mtime)),
+                    }
+                )
+    return out
 
 
 def _format_duration(seconds: float) -> str:
@@ -357,9 +477,53 @@ def make_handler(
     meta_lock: threading.Lock | None = None,
     public_base_url: str = "",
     notify_fn: Callable[..., Any] = send_wechat_alert,
+    min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
+    disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+    disk_alert_interval_s: float = 3600.0,
 ):
     data_dir.mkdir(parents=True, exist_ok=True)
     lock = meta_lock if meta_lock is not None else threading.Lock()
+    file_locks: dict[str, threading.Lock] = {}
+    file_locks_guard = threading.Lock()
+    disk_alert = {"last": float("-inf")}
+
+    def _file_lock(target: Path) -> threading.Lock:
+        with file_locks_guard:
+            return file_locks.setdefault(str(target), threading.Lock())
+
+    inflight = {"bytes": 0}
+
+    def _reserve_disk(incoming: int) -> tuple[bool, float]:
+        """Atomically check the free-space floor counting other in-flight chunk writes; reserve on success."""
+        with file_locks_guard:
+            free = float(disk_usage_fn(data_dir)[2])
+            if (free - inflight["bytes"] - incoming) < float(min_free_bytes):
+                return False, free
+            inflight["bytes"] += incoming
+            return True, free
+
+    def _release_disk(incoming: int) -> None:
+        with file_locks_guard:
+            inflight["bytes"] = max(0, inflight["bytes"] - incoming)
+
+    def _maybe_disk_alert(free: float) -> None:
+        now = time.monotonic()
+        with file_locks_guard:
+            if now - disk_alert["last"] < disk_alert_interval_s:
+                return
+            disk_alert["last"] = now
+        free_gb = free / 1024**3
+        title = f"[VPS 磁盘告警] 余量 {free_gb:.1f} GiB，已暂停接收上传"
+        md = (
+            f"### {title}\n- **剩余空间**: `{free_gb:.2f}` GiB（下限 `{min_free_bytes / 1024**3:.1f}` GiB）\n"
+            "- **影响**: checkpoint 与明细上传被拒（HTTP 507），node01 上未上传的精简 checkpoint 不会被删除\n"
+            "- **处理**: 清理 VPS 上旧的 `files/<run>/ckpt/` 后自动恢复接收"
+        )
+        print(f"[dashboard_receiver] {title}", flush=True)
+        try:
+            notify_fn(title, md)
+        except Exception as exc:
+            print(f"[dashboard_receiver] Disk alert notify error (non-fatal): {exc}", flush=True)
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status: int, body: bytes, ctype: str = "text/plain; charset=utf-8") -> None:
@@ -370,11 +534,176 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+            self._send(status, (json.dumps(obj) + "\n").encode("utf-8"), "application/json")
+
         def _check_view_auth(self, qs: dict[str, list[str]]) -> bool:
             if not view_token:
                 return True
             given = (qs.get("key") or [""])[0]
             return hmac.compare_digest(given, view_token)
+
+        def _check_upload_auth(self) -> bool:
+            given_tok = self.headers.get("X-Auth-Token", "")
+            return bool(upload_token) and hmac.compare_digest(given_tok, upload_token)
+
+        # --- chunked artifact upload -----------------------------------------------------------
+
+        @staticmethod
+        def _q(qs: dict[str, list[str]], key: str) -> str:
+            return (qs.get(key) or [""])[0]
+
+        def _upload_status(self, qs: dict[str, list[str]]) -> None:
+            target = safe_file_target(data_dir, self._q(qs, "run"), self._q(qs, "category"), self._q(qs, "name"))
+            sha = self._q(qs, "sha256")
+            try:
+                total = int(self._q(qs, "total"))
+            except ValueError:
+                total = -1
+            if target is None or not _SHA256_RE.match(sha) or not (0 <= total <= _MAX_FILE_BYTES):
+                self._send(HTTPStatus.BAD_REQUEST, b"Invalid run/category/name/sha256/total\n")
+                return
+            part, part_meta, meta = _state_paths(target)
+            with _file_lock(target):
+                done_sha = _committed_sha(target, meta)
+                if done_sha == sha:
+                    done_sha = _verified_committed_sha(target, meta)  # None (and un-committed) if corrupted
+                if done_sha == sha:
+                    self._send_json(HTTPStatus.OK, {"committed": True, "offset": total, "sha256": sha, "size": total})
+                    return
+                if done_sha is not None and self._q(qs, "category") in IMMUTABLE_CATEGORIES:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "immutable", "committed_sha256": done_sha})
+                    return
+                pm = _read_json(part_meta) or {}
+                offset = part.stat().st_size if part.exists() else 0
+                if pm.get("sha256") != sha or int(pm.get("total", -1)) != total or offset > total:
+                    offset = 0  # .part belongs to another version (or is unusable): restart from 0
+            self._send_json(HTTPStatus.OK, {"committed": False, "offset": offset})
+
+        def _upload_chunk(self, qs: dict[str, list[str]], body: bytes) -> None:
+            target = safe_file_target(data_dir, self._q(qs, "run"), self._q(qs, "category"), self._q(qs, "name"))
+            sha, chunk_sha = self._q(qs, "sha256"), self._q(qs, "chunk_sha256")
+            try:
+                offset, total = int(self._q(qs, "offset")), int(self._q(qs, "total"))
+            except ValueError:
+                offset, total = -1, -1
+            if (
+                target is None
+                or not _SHA256_RE.match(sha)
+                or not _SHA256_RE.match(chunk_sha)
+                or not (0 <= total <= _MAX_FILE_BYTES)
+                or offset < 0
+                or offset + len(body) > total
+                or (len(body) == 0 and total != 0)
+            ):
+                self._send(HTTPStatus.BAD_REQUEST, b"Invalid upload_chunk parameters\n")
+                return
+            if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), chunk_sha):
+                self._send(HTTPStatus.BAD_REQUEST, b"Chunk sha256 mismatch\n")
+                return
+            ok_disk, free = _reserve_disk(len(body))
+            if not ok_disk:
+                _maybe_disk_alert(free)
+                self._send(HTTPStatus.INSUFFICIENT_STORAGE, b"VPS disk free space below floor\n")
+                return
+            try:
+                self._write_chunk(target, qs, sha, offset, total, body)
+            finally:
+                _release_disk(len(body))
+
+        def _write_chunk(self, target: Path, qs: dict[str, list[str]], sha: str, offset: int, total: int, body: bytes) -> None:
+            part, part_meta, meta = _state_paths(target)
+            with _file_lock(target):
+                done_sha = _committed_sha(target, meta)
+                if done_sha is not None and done_sha != sha and self._q(qs, "category") in IMMUTABLE_CATEGORIES:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "immutable", "committed_sha256": done_sha})
+                    return
+                if done_sha == sha:
+                    # Same bytes already committed (e.g. a concurrent duplicate upload): never stage a second
+                    # copy that a later commit would swap in. The commit step re-verifies the stored file.
+                    part.unlink(missing_ok=True)
+                    part_meta.unlink(missing_ok=True)
+                    self._send_json(HTTPStatus.OK, {"offset": offset + len(body)})
+                    return
+                target.parent.mkdir(parents=True, exist_ok=True)
+                pm = _read_json(part_meta) or {}
+                if pm.get("sha256") != sha or int(pm.get("total", -1)) != total:
+                    if offset != 0:
+                        self._send_json(HTTPStatus.CONFLICT, {"offset": 0})
+                        return
+                    part.unlink(missing_ok=True)
+                    _atomic_write_json(part_meta, {"sha256": sha, "total": total})
+                have = part.stat().st_size if part.exists() else 0
+                if have != offset:
+                    self._send_json(HTTPStatus.CONFLICT, {"offset": have})
+                    return
+                with open(part, "ab") as f:
+                    f.write(body)
+                    f.flush()
+                    os.fsync(f.fileno())
+            self._send_json(HTTPStatus.OK, {"offset": offset + len(body)})
+
+        def _upload_commit(self, qs: dict[str, list[str]]) -> None:
+            target = safe_file_target(data_dir, self._q(qs, "run"), self._q(qs, "category"), self._q(qs, "name"))
+            sha = self._q(qs, "sha256")
+            if target is None or not _SHA256_RE.match(sha):
+                self._send(HTTPStatus.BAD_REQUEST, b"Invalid run/category/name/sha256\n")
+                return
+            part, part_meta, meta = _state_paths(target)
+            with _file_lock(target):
+                done_sha = _committed_sha(target, meta)
+                if done_sha == sha:
+                    # Idempotent re-commit: never touch the committed file or its metadata; vouch only for
+                    # bytes that still hash to `sha`.
+                    part.unlink(missing_ok=True)
+                    part_meta.unlink(missing_ok=True)
+                    if _verified_committed_sha(target, meta) == sha:
+                        self._send_json(HTTPStatus.OK, {"committed": True, "sha256": sha, "size": target.stat().st_size})
+                    else:
+                        self._send(HTTPStatus.CONFLICT, b"Committed copy failed verification\n")
+                    return
+                pm = _read_json(part_meta)
+                if pm is None or not part.exists():
+                    self._send(HTTPStatus.CONFLICT, b"No matching partial upload\n")
+                    return
+                if done_sha is not None and done_sha != sha and self._q(qs, "category") in IMMUTABLE_CATEGORIES:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "immutable", "committed_sha256": done_sha})
+                    return
+                if pm.get("sha256") != sha or part.stat().st_size != int(pm.get("total", -1)):
+                    self._send(HTTPStatus.CONFLICT, b"Partial upload incomplete or for another version\n")
+                    return
+                if _sha256_path(part) != sha:
+                    # Corrupt assembly: discard it and keep the previously committed file untouched.
+                    part.unlink(missing_ok=True)
+                    part_meta.unlink(missing_ok=True)
+                    self._send(HTTPStatus.UNPROCESSABLE_ENTITY, b"Whole-file sha256 mismatch; upload discarded\n")
+                    return
+                # Drop the old metadata BEFORE swapping content: a crash between the two steps then leaves a
+                # file without metadata (= not committed, re-uploaded) instead of new bytes under an old sha256.
+                meta.unlink(missing_ok=True)
+                os.replace(part, target)
+                size = target.stat().st_size
+                _atomic_write_json(meta, {"sha256": sha, "size": size, "mtime": time.time()})
+                part_meta.unlink(missing_ok=True)
+            self._send_json(HTTPStatus.OK, {"committed": True, "sha256": sha, "size": size})
+
+        def _serve_file(self, rel: str) -> None:
+            parts = rel.split("/")
+            target = safe_file_target(data_dir, *parts) if len(parts) == 3 else None
+            if target is None:
+                self._send(HTTPStatus.BAD_REQUEST, b"Invalid file path\n")
+                return
+            if not target.is_file():
+                self._send(HTTPStatus.NOT_FOUND, b"File not found\n")
+                return
+            with open(target, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                shutil.copyfileobj(f, self.wfile, _COPY_BUF)
 
         def do_GET(self) -> None:
             parsed = urlparse_compat(self.path)
@@ -382,8 +711,29 @@ def make_handler(
             if parsed.path == "/health":
                 self._send(HTTPStatus.OK, b"ok\n")
                 return
+            if parsed.path == "/upload_status":
+                if not self._check_upload_auth():
+                    self._send(HTTPStatus.UNAUTHORIZED, b"Unauthorized\n")
+                    return
+                self._upload_status(qs)
+                return
             if not self._check_view_auth(qs):
                 self._send(HTTPStatus.UNAUTHORIZED, b"Unauthorized\n")
+                return
+            if parsed.path == "/api/files" or parsed.path.startswith("/files/"):
+                if not view_token:  # never expose checkpoints without a view key configured
+                    self._send(HTTPStatus.FORBIDDEN, b"File API disabled: set AUTOTAVERN_VIEW_TOKEN\n")
+                    return
+            if parsed.path == "/api/files":
+                run_q = self._q(qs, "run") or None
+                self._send(
+                    HTTPStatus.OK,
+                    json.dumps({"files": list_artifact_files(data_dir, run_q)}, indent=2).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                )
+                return
+            if parsed.path.startswith("/files/"):
+                self._serve_file(parsed.path[len("/files/") :])
                 return
             view_qs = f"?key={view_token}" if view_token else ""
             if parsed.path in ("/", "/index.html"):
@@ -458,17 +808,27 @@ def make_handler(
 
         def do_POST(self) -> None:
             parsed = urlparse_compat(self.path)
-            if parsed.path not in ("/upload", "/upload_eval"):
+            if parsed.path not in ("/upload", "/upload_eval", "/upload_chunk", "/upload_commit"):
                 self._send(HTTPStatus.NOT_FOUND, b"Not found\n")
                 return
-            given_tok = self.headers.get("X-Auth-Token", "")
-            if not upload_token or not hmac.compare_digest(given_tok, upload_token):
+            if not self._check_upload_auth():
                 self._send(HTTPStatus.UNAUTHORIZED, b"Unauthorized\n")
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 self._send(HTTPStatus.BAD_REQUEST, b"Invalid Content-Length\n")
+                return
+            if parsed.path in ("/upload_chunk", "/upload_commit"):
+                if length < 0 or length > _MAX_BODY_BYTES:
+                    self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, b"Chunk too large\n")
+                    return
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                body = self.rfile.read(length) if length else b""
+                if parsed.path == "/upload_chunk":
+                    self._upload_chunk(qs, body)
+                else:
+                    self._upload_commit(qs)
                 return
             if length <= 0 or length > _MAX_BODY_BYTES:
                 self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, b"Payload too large or empty\n")
@@ -587,6 +947,8 @@ def create_server(
     public_base_url: str = "",
     meta_lock: threading.Lock | None = None,
     notify_fn: Callable[..., Any] = send_wechat_alert,
+    min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
+    disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
 ) -> ThreadingHTTPServer:
     return ThreadingHTTPServer(
         (host, port),
@@ -597,6 +959,8 @@ def create_server(
             meta_lock=meta_lock,
             public_base_url=public_base_url,
             notify_fn=notify_fn,
+            min_free_bytes=min_free_bytes,
+            disk_usage_fn=disk_usage_fn,
         ),
     )
 
@@ -611,6 +975,12 @@ def main() -> None:
     ap.add_argument("--public-url", default=os.environ.get("AUTOTAVERN_DASHBOARD_PUBLIC_URL", ""))
     ap.add_argument("--deadman-timeout-s", type=float, default=900.0, help="Alert if running job silent >= seconds")
     ap.add_argument("--check-interval-s", type=float, default=60.0, help="Background heartbeat check interval seconds")
+    ap.add_argument(
+        "--min-free-gb",
+        type=float,
+        default=DEFAULT_MIN_FREE_BYTES / 1024**3,
+        help="Reject artifact uploads (HTTP 507 + alert) when the data-dir disk has less free space than this",
+    )
     args = ap.parse_args()
 
     if not args.token:
@@ -634,6 +1004,7 @@ def main() -> None:
         args.view_token,
         public_base_url=args.public_url,
         meta_lock=meta_lock,
+        min_free_bytes=int(args.min_free_gb * 1024**3),
     )
     print(
         f"[dashboard_receiver] Listening on http://{args.host}:{args.port} "

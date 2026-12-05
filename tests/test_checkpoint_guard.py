@@ -147,3 +147,38 @@ def test_slim_save_reserves_room_for_next_full_checkpoint(tmp_path):
     with pytest.raises(DiskGuardError):
         mgr.save_slim(2, {"w": torch.zeros(1024)}, {}, {}, reserve_bytes=2_000_000)
     assert not list(run_dir.rglob("*.tmp")) and _slim_names(run_dir) == ["slim_step_00000001.pt"]
+
+
+def test_dir_size_bytes_tolerates_entry_vanishing_mid_scan(tmp_path, monkeypatch):
+    # M3: the background uploader prunes slims while rank 0 measures runs/; one vanished file must not
+    # make the quota check skip the rest of the directory.
+    import autotavern_rl.checkpoint as ck
+
+    (tmp_path / "a.bin").write_bytes(b"x" * 100)
+    (tmp_path / "b.bin").write_bytes(b"x" * 50)
+    real_scandir = ck.os.scandir
+
+    class _Gone:
+        name, path = "gone.bin", str(tmp_path / "gone.bin")
+
+        def is_dir(self, follow_symlinks=False):
+            return False
+
+        def is_file(self, follow_symlinks=False):
+            return True
+
+        def stat(self, follow_symlinks=False):
+            raise FileNotFoundError(self.path)
+
+    class _Wrap:
+        def __init__(self, p):
+            self._it = real_scandir(p)
+
+        def __enter__(self):
+            return [_Gone(), *self._it.__enter__()]
+
+        def __exit__(self, *a):
+            return self._it.__exit__(*a)
+
+    monkeypatch.setattr(ck.os, "scandir", _Wrap)
+    assert ck.dir_size_bytes(tmp_path) == 150
