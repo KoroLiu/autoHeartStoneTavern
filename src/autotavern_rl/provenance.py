@@ -104,6 +104,8 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "seedset_name",
         "iteration",
         "step",
+        "ckpt_name",  # file name only (never a path)
+        "ckpt_sha256",
     }
 )
 
