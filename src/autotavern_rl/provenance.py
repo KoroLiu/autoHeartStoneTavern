@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import numpy as np
 import taverngym
@@ -26,14 +27,58 @@ _SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _SECRET_VALUE_RE = re.compile(
-    r"(?:\bBearer\s+\S+|\bgh[pousr]_[A-Za-z0-9_]+|\bgithub_pat_[A-Za-z0-9_]+|\bsk-[A-Za-z0-9_-]{8,}|://[^/\s@]+@)",
+    r"(?:\b(?:Bearer|Basic)\s+\S+|\bgh[pousr]_[A-Za-z0-9_]+|\bgithub_pat_[A-Za-z0-9_]+|\bsk-[A-Za-z0-9_-]{8,}|://[^/\s@]+@)",
     re.IGNORECASE,
 )
 _LOCAL_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*|"
+    r"(?:\bfile:/+[^\s\"']*|"
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*|"
     r"\\\\[^\\\s]+\\[^\s\"']*|"
+    r"(?:^|[\s=:\"'(\[])~/[^\s\"']*|"
     r"(?:^|[\s=:\"'(\[])/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]*)*)",
+    re.IGNORECASE,
 )
+_URL_QUERY_PARAM_RE = re.compile(r"([?&#])([^=&#\s]+)=([^&#\s]*)")
+
+
+def _redact_hostname(val: str, raw_hostname: str) -> str:
+    if not raw_hostname:
+        return val
+    escaped = re.escape(raw_hostname)
+    if len(raw_hostname) >= 3:
+        return re.sub(escaped, "<REDACTED_HOST>", val, flags=re.IGNORECASE)
+    return re.sub(rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])", "<REDACTED_HOST>", val, flags=re.IGNORECASE)
+
+
+def _sanitize_url_query(val: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        sep, k, v = match.group(1), match.group(2), match.group(3)
+        if k not in _SAFE_KEYS and _SENSITIVE_KEY_RE.search(k):
+            return f"{sep}{k}=[REDACTED]"
+        return match.group(0)
+
+    if "://" in val:
+        try:
+            parts = urlsplit(val)
+            if parts.scheme.lower() == "file":
+                return "<REDACTED_PATH>"
+            if parts.username is not None or parts.password is not None:
+                return "[REDACTED]"
+            if parts.query:
+                pairs = parse_qsl(parts.query, keep_blank_values=True)
+                changed = False
+                clean_pairs: list[tuple[str, str]] = []
+                for k, v in pairs:
+                    if k not in _SAFE_KEYS and _SENSITIVE_KEY_RE.search(k):
+                        clean_pairs.append((k, "REDACTED"))
+                        changed = True
+                    else:
+                        clean_pairs.append((k, v))
+                if changed:
+                    val = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(clean_pairs), parts.fragment))
+        except ValueError:
+            pass
+    return _URL_QUERY_PARAM_RE.sub(_repl, val)
 
 
 def _sanitize_string(val: str, *, raw_hostname: str = "") -> str:
@@ -41,9 +86,8 @@ def _sanitize_string(val: str, *, raw_hostname: str = "") -> str:
         return "[REDACTED]"
     if val.startswith("/") or _LOCAL_PATH_RE.search(val):
         return "<REDACTED_PATH>"
-    if raw_hostname and len(raw_hostname) >= 3 and raw_hostname in val:
-        return val.replace(raw_hostname, "<REDACTED_HOST>")
-    return val
+    cleaned = _sanitize_url_query(val)
+    return _redact_hostname(cleaned, raw_hostname)
 
 
 def _sanitize_key(key: Any, *, raw_hostname: str = "") -> str:

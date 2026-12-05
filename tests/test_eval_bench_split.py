@@ -286,6 +286,66 @@ def test_lookahead_tie_breaker_records_dmg_taken(tiny_model, tiny_adapter):
     assert rec["n_ties"] == 0
 
 
+def test_macro_vs_micro_accuracy_distinguished_on_unbalanced_scenarios(tmp_path, monkeypatch, tiny_model, tiny_adapter):
+    # Synthetic mini benchmark: N1 has 1/1 correct, N2 has 0/2 correct -> macro = 0.5, micro = 1/3.
+    set_dir = tmp_path / "data" / "eval"
+    set_dir.mkdir(parents=True)
+    items = [
+        ("N1-000", "A"),
+        ("N2-000", "B"),
+        ("N2-001", "B"),
+    ]
+    with open(set_dir / "labels.jsonl", "w", encoding="utf-8") as lf:
+        for tid, gold in items:
+            lf.write(json.dumps({"id": tid, "gold": gold}) + "\n")
+    with gzip.open(set_dir / "states.jsonl.gz", "wt", encoding="utf-8") as sf:
+        for tid, _ in items:
+            sf.write(json.dumps({"id": tid, "state": "{}"}) + "\n")
+
+    fake_score = SimpleNamespace(
+        score_answer=lambda label, row: (
+            1 if json.loads(row["response"])["answer"] == label["gold"] else 0,
+            1.0 if json.loads(row["response"])["answer"] == label["gold"] else 0.0,
+        )
+    )
+    monkeypatch.setattr(eval_bench, "_load_tavernbench_modules", lambda root: (SimpleNamespace(), fake_score))
+    monkeypatch.setattr(
+        eval_bench,
+        "_answer_state_task_with_record",
+        lambda sc, st_row, *a, **kw: (
+            {"answer": "A"},
+            {
+                "id": st_row["id"],
+                "scenario": sc,
+                "group": "policy_map",
+                "seat": 0,
+                "n_candidates": 2,
+                "n_legal": 2,
+                "n_applied": 2,
+                "n_ties": 0,
+                "scores": [1.0, 0.0],
+                "answer": "A",
+                "fallback": False,
+                "lookahead": False,
+            },
+        ),
+    )
+
+    r = evaluate_tavernbench(tiny_model, tiny_adapter, tmp_path, split="eval")
+    assert r["decision_accuracy"] == pytest.approx(0.5)
+    assert r["full_play_accuracy"] == pytest.approx(0.5)
+    assert r["micro_full_play_accuracy"] == pytest.approx(1.0 / 3.0)
+    assert r["groups"]["policy_map"]["correct"] == 1
+    assert r["groups"]["policy_map"]["n"] == 3
+    assert r["groups"]["policy_map"]["acc"] == pytest.approx(1.0 / 3.0)
+
+
+def test_colliding_output_paths_rejected(tmp_path, tiny_model, tiny_adapter):
+    same = tmp_path / "same.jsonl"
+    with pytest.raises(ValueError, match="distinct"):
+        evaluate_tavernbench(tiny_model, tiny_adapter, tmp_path, out_answers=same, out_items=same)
+
+
 def test_seat_read_from_row_for_value_tasks(monkeypatch, tiny_model, tiny_adapter):
     called_seats: set[int] = set()
 

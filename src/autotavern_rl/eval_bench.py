@@ -419,6 +419,8 @@ def evaluate_tavernbench(
         raise ValueError(f"Unsupported mode: {mode!r} (expected 'network' or 'lookahead')")
     if value_readout not in ("scalar", "placement"):
         raise ValueError(f"Unsupported value_readout: {value_readout!r} (expected 'scalar' or 'placement')")
+    if out_answers is not None and out_items is not None and out_answers.resolve() == out_items.resolve():
+        raise ValueError(f"out_answers and out_items must point to distinct files: {out_answers}")
 
     tb_engine, tb_score = _load_tavernbench_modules(bench_root)
     set_dir = bench_root / "data" / split
@@ -880,12 +882,23 @@ def main(argv: list[str] | None = None) -> None:
                 deterministic=False,
             )
     if args.bench_root:
-        out_ans = Path(args.out_json).with_suffix(".answers.jsonl") if args.out_json else None
+        out_json_path = Path(args.out_json) if args.out_json else None
+        out_ans = out_json_path.with_suffix(".answers.jsonl") if out_json_path else None
         out_items = (
             Path(args.out_items)
             if args.out_items
-            else (Path(args.out_json).with_suffix(".items.jsonl") if args.out_json else None)
+            else (out_json_path.with_suffix(".items.jsonl") if out_json_path else None)
         )
+        named_outputs = [
+            (name, p.resolve())
+            for name, p in (("--out-json", out_json_path), ("out_answers", out_ans), ("--out-items", out_items))
+            if p is not None
+        ]
+        seen_paths: dict[Path, str] = {}
+        for name, resolved in named_outputs:
+            if resolved in seen_paths:
+                raise ValueError(f"Output path collision between {seen_paths[resolved]} and {name}: {resolved}")
+            seen_paths[resolved] = name
         res["tavernbench"] = evaluate_tavernbench(
             model,
             adapter,
