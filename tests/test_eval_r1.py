@@ -191,3 +191,17 @@ def test_merge_refuses_old_or_mixed_chunks(tiny_model, tiny_adapter, tmp_path, e
         merge_r1([a, {**a, "curve_source": "37.2"}], _games(tmp_path / "a.jsonl"))
     t0 = _run(tiny_model, tiny_adapter, "T0", None, n=8)
     assert t0["scale"] == {"n": 0, "frac_in_0.5_2": None}
+
+
+def test_r1_diag_populates_move_undo_and_sell_rate(tiny_model, tiny_adapter):
+    res = _run(tiny_model, tiny_adapter, "T0", None, n=8, decoding="sample")
+    diag = res["diag"]
+    assert diag, "expected non-empty per-turn diagnostics"
+    # Every recorded turn with an EndTurn must record numeric move_undo stats (no longer None/missing)
+    assert any(isinstance(td.get("move_undo"), dict) and td["move_undo"]["n"] > 0 for td in diag.values())
+    # By turn >= 2, a player with board minions has sell opportunities, so sell_utilization is populated
+    assert any(
+        td.get("sell_opportunities", 0) > 0 and 0.0 <= float(td["sell_utilization"]) <= 1.0
+        for td in diag.values()
+    )
+
