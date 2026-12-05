@@ -5,6 +5,11 @@ Runs `--iters` clean training iterations (using Task 5's rollout/update timers w
 overhead) to measure exact wall-clock shares across:
   rollout: env_step, obs_encode, inference, rollout_other
   update:  backward, optimizer, ddp_sync, update_other
+Note: in DDP, gradient all-reduce overlaps inside `backward`; `ddp_sync` counts explicit control
+and metric collectives (including rollout straggler wait at the start of `ppo_update_step`).
+All ranks' per-iteration timings are gathered outside the timed region so top-level `segments`
+report the rank-mean breakdown while `per_rank` retains every rank individually.
+
 Then runs one dedicated `torch.profiler` iteration (capped by `--trace-decisions` so trace.json
 stays compact on 18M configs) and writes `profile_summary.json` and `trace.json` to `--out`.
 
@@ -82,6 +87,94 @@ def _summarize_segments(rows: list[dict[str, Any]]) -> tuple[dict[str, dict[str,
         for k in ALL_SEGMENTS
     }
     return segments, float(total_s), float(rollout_s), float(update_s)
+
+
+def _aggregate_across_ranks(all_rank_iters: list[list[dict[str, Any]]]) -> dict[str, Any]:
+    """Combine per-iteration timings from all ranks into rank-mean summary + per-rank breakdown."""
+    n_ranks = max(1, len(all_rank_iters))
+    per_rank: dict[str, dict[str, Any]] = {}
+
+    steady_rank_segs: list[dict[str, dict[str, float]]] = []
+    steady_rank_totals: list[float] = []
+    all_rank_segs: list[dict[str, dict[str, float]]] = []
+    all_rank_totals: list[float] = []
+
+    raw_collected = 0
+    aligned_samples = 0
+    n_steady = 1
+    steady_state_iters: list[int] = []
+
+    for r_idx, rows in enumerate(all_rank_iters):
+        steady_rows = rows[1:] if len(rows) > 1 else rows
+        n_steady = max(1, len(steady_rows))
+        if r_idx == 0:
+            steady_state_iters = [int(r["iteration"]) for r in steady_rows]
+
+        segs_r, tot_r, roll_r, upd_r = _summarize_segments(steady_rows)
+        all_segs_r, all_tot_r, _, _ = _summarize_segments(rows)
+
+        denom_r = tot_r if tot_r > 0.0 else 1.0
+        per_rank[str(r_idx)] = {
+            "total_s": float(tot_r),
+            "mean_iter_s": float(tot_r / n_steady),
+            "rollout_frac": float(roll_r / denom_r),
+            "update_frac": float(upd_r / denom_r),
+            "segments": segs_r,
+            "per_iter": rows,
+        }
+        steady_rank_segs.append(segs_r)
+        steady_rank_totals.append(tot_r)
+        all_rank_segs.append(all_segs_r)
+        all_rank_totals.append(all_tot_r)
+
+        raw_collected += sum(int(r["collected_decisions"]) for r in steady_rows)
+        aligned_samples += sum(int(r["aligned_samples_per_rank"]) for r in steady_rows)
+
+    def _mean_segments(rank_seg_list: list[dict[str, dict[str, float]]]) -> tuple[dict[str, dict[str, float]], float, float, float]:
+        totals = {k: sum(rs[k]["total_s"] for rs in rank_seg_list) / n_ranks for k in ALL_SEGMENTS}
+        means = {k: sum(rs[k]["mean_s"] for rs in rank_seg_list) / n_ranks for k in ALL_SEGMENTS}
+        roll_s = sum(totals[k] for k in ROLLOUT_SEGMENTS)
+        upd_s = sum(totals[k] for k in UPDATE_SEGMENTS)
+        tot_s = roll_s + upd_s
+        denom = tot_s if tot_s > 0.0 else 1.0
+        segs = {
+            k: {
+                "total_s": float(totals[k]),
+                "mean_s": float(means[k]),
+                "frac": float(totals[k] / denom),
+            }
+            for k in ALL_SEGMENTS
+        }
+        return segs, float(tot_s), float(roll_s), float(upd_s)
+
+    segments, total_s, rollout_s, update_s = _mean_segments(steady_rank_segs)
+    all_segments, all_total_s, _, _ = _mean_segments(all_rank_segs)
+    denom = total_s if total_s > 0.0 else 1.0
+    rollout_frac = float(rollout_s / denom)
+    update_frac = float(update_s / denom)
+
+    wall_denom = max(1e-6, total_s)
+    collected_dps = float(raw_collected / wall_denom)
+    aligned_sps = float(aligned_samples / wall_denom)
+
+    return {
+        "timing_scope": "rank_mean",
+        "steady_state_iters": steady_state_iters,
+        "total_s": float(total_s),
+        "mean_iter_s": float(total_s / n_steady),
+        "all_iters_total_s": float(all_total_s),
+        "raw_collected_decisions": int(raw_collected),
+        "aligned_samples": int(aligned_samples),
+        "collected_decisions_per_sec": collected_dps,
+        "aligned_samples_per_sec": aligned_sps,
+        # Matches ppo_train.py `decisions_per_sec` (aligned samples / wall time).
+        "decisions_per_sec": aligned_sps,
+        "rollout_frac": rollout_frac,
+        "update_frac": update_frac,
+        "segments": segments,
+        "all_iters_segments": all_segments,
+        "per_rank": per_rank,
+    }
 
 
 def _event_device_self_us(ev: Any) -> float:
@@ -288,16 +381,15 @@ def profile_iterations(
             denom = iter_s if iter_s > 0.0 else 1.0
             segs_frac = {k: float(v / denom) for k, v in segs_s.items()}
 
+            collected_n = int(batch.stats.get("collected_decisions", len(batch.actions)))
             aligned_n = int(upd["aligned_samples_per_rank"])
-            iter_decisions = aligned_n * world_size
             row = {
                 "iteration": it,
                 "iter_s": float(iter_s),
                 "rollout_s": float(roll_s),
                 "update_s": float(upd_s),
+                "collected_decisions": collected_n,
                 "aligned_samples_per_rank": aligned_n,
-                "iter_decisions": iter_decisions,
-                "decisions_per_sec": float(iter_decisions / max(1e-6, iter_s)),
                 "completed_games": float(batch.stats["completed_games"]),
                 "segments_s": segs_s,
                 "segments_frac": segs_frac,
@@ -307,12 +399,18 @@ def profile_iterations(
                 print(
                     f"[profile_iter] iter={it}/{iters} total={iter_s:.2f}s "
                     f"(rollout={roll_s:.2f}s update={upd_s:.2f}s) "
-                    f"fps={row['decisions_per_sec']:.0f} "
                     f"env={segs_frac['env_step']*100:.1f}% enc={segs_frac['obs_encode']*100:.1f}% "
                     f"inf={segs_frac['inference']*100:.1f}% bwd={segs_frac['backward']*100:.1f}% "
                     f"opt={segs_frac['optimizer']*100:.1f}%",
                     flush=True,
                 )
+
+        # Gather every rank's Phase 1 timings outside the timed region so multi-GPU summaries reflect all ranks.
+        if _is_distributed(world_size):
+            all_rank_iters: list[Any] = [None] * world_size
+            dist.all_gather_object(all_rank_iters, per_iter)
+        else:
+            all_rank_iters = [per_iter]
 
         # Phase 2: One dedicated torch.profiler trace iteration (all ranks participate in lockstep)
         trace_target = min(per_rank_target, int(trace_decisions)) if int(trace_decisions) > 0 else per_rank_target
@@ -374,25 +472,22 @@ def profile_iterations(
         _export_trace_atomic(prof, trace_path)
         top_cpu_ops, top_cuda_ops = _extract_top_ops(prof, include_cuda=(device.type == "cuda"))
 
-        steady_rows = per_iter[1:] if len(per_iter) > 1 else per_iter
-        segments, total_s, rollout_s, update_s = _summarize_segments(steady_rows)
-        all_segments, all_total_s, _, _ = _summarize_segments(per_iter)
-
-        denom = total_s if total_s > 0.0 else 1.0
-        rollout_frac = float(rollout_s / denom)
-        update_frac = float(update_s / denom)
-        steady_decisions = sum(int(r["iter_decisions"]) for r in steady_rows)
+        agg = _aggregate_across_ranks(all_rank_iters)
+        segments = agg["segments"]
+        rollout_frac = agg["rollout_frac"]
+        update_frac = agg["update_frac"]
         top_seg = max(ALL_SEGMENTS, key=lambda k: segments[k]["frac"])
         top_frac = float(segments[top_seg]["frac"])
-        cpu_env_frac = float(
+        rollout_env_prep_frac = float(
             segments["env_step"]["frac"] + segments["obs_encode"]["frac"] + segments["rollout_other"]["frac"]
         )
-        gpu_compute_frac = float(
+        model_and_update_frac = float(
             segments["inference"]["frac"]
             + segments["backward"]["frac"]
             + segments["optimizer"]["frac"]
             + segments["update_other"]["frac"]
         )
+        ddp_sync_frac = float(segments["ddp_sync"]["frac"])
         phase = "rollout" if rollout_frac >= update_frac else "update"
 
         summary: dict[str, Any] = {
@@ -403,27 +498,22 @@ def profile_iterations(
             "world_size": world_size,
             "per_rank_target_decisions": per_rank_target,
             "iters": int(iters),
-            "steady_state_iters": [int(r["iteration"]) for r in steady_rows],
-            "total_s": float(total_s),
-            "mean_iter_s": float(total_s / max(1, len(steady_rows))),
-            "all_iters_total_s": float(all_total_s),
-            "decisions_per_sec": float(steady_decisions / max(1e-6, total_s)),
-            "rollout_frac": rollout_frac,
-            "update_frac": update_frac,
-            "segments": segments,
-            "all_iters_segments": all_segments,
+            **agg,
             "bottleneck": {
                 "top_segment": top_seg,
                 "top_frac": top_frac,
                 "phase": phase,
-                "cpu_env_frac": cpu_env_frac,
-                "gpu_compute_frac": gpu_compute_frac,
+                "rollout_env_prep_frac": rollout_env_prep_frac,
+                "model_and_update_frac": model_and_update_frac,
+                "ddp_sync_frac": ddp_sync_frac,
                 "summary": (
                     f"top={top_seg} ({top_frac * 100:.1f}%); "
                     f"rollout={rollout_frac * 100:.1f}%, update={update_frac * 100:.1f}%; "
-                    f"cpu_env={cpu_env_frac * 100:.1f}%, compute={gpu_compute_frac * 100:.1f}%"
+                    f"env_prep={rollout_env_prep_frac * 100:.1f}%, model_update={model_and_update_frac * 100:.1f}%, "
+                    f"ddp_sync={ddp_sync_frac * 100:.1f}%"
                 ),
             },
+            # Rank-0 per-iteration rows kept at top level for backwards readability; every rank is in `per_rank`.
             "per_iter": per_iter,
             "torch_profiler": {
                 "trace_file": "trace.json",
@@ -447,10 +537,27 @@ def profile_iterations(
         print(f"[profile_iter] {summary['bottleneck']['summary']}", flush=True)
         print(f"[profile_iter] wrote {summary_path.name} and {trace_path.name}", flush=True)
 
-        if push_run and artifact_sync.is_configured():
+        if push_run:
             rname = _remote_summary_name(out_dir)
-            ok = artifact_sync.upload_file(summary_path, push_run, "diagnose", remote_name=rname)
-            print(f"[profile_iter] upload {push_run}/diagnose/{rname}: {'OK' if ok else 'FAILED (kept locally)'}", flush=True)
+            if not artifact_sync.is_configured():
+                print(
+                    f"[profile_iter] ERROR: --push-run {push_run!r} requested but VPS upload is not configured "
+                    f"(local files kept in {out_dir})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                summary["upload_ok"] = False
+            else:
+                ok = bool(artifact_sync.upload_file(summary_path, push_run, "diagnose", remote_name=rname))
+                summary["upload_ok"] = ok
+                if ok:
+                    print(f"[profile_iter] upload {push_run}/diagnose/{rname}: OK", flush=True)
+                else:
+                    print(
+                        f"[profile_iter] ERROR: upload {push_run}/diagnose/{rname} FAILED (local files kept in {out_dir})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
         return summary
     finally:
@@ -480,7 +587,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.iters < 1:
         raise SystemExit(f"profile_iter: --iters must be >= 1 (got {args.iters})")
-    profile_iterations(
+    summary = profile_iterations(
         model_cfg=ModelConfig.from_yaml(args.model_cfg),
         train_cfg=TrainConfig.from_yaml(args.train_cfg),
         out_dir=Path(args.out),
@@ -490,6 +597,8 @@ def main(argv: list[str] | None = None) -> int:
         device_override=args.device,
         push_run=args.push_run,
     )
+    if args.push_run and summary is not None and not summary.get("upload_ok"):
+        return 1
     return 0
 
 

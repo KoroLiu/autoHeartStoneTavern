@@ -130,9 +130,14 @@ def test_profile_iter_cpu_tiny_produces_summary_and_trace(tmp_path: Path) -> Non
     assert bn["top_segment"] in EXPECTED_SEGMENTS
     assert bn["top_frac"] == pytest.approx(max(v["frac"] for v in segs.values()), abs=1e-9)
     assert bn["phase"] in ("rollout", "update")
-    assert 0.0 <= bn["cpu_env_frac"] <= 1.0
-    assert 0.0 <= bn["gpu_compute_frac"] <= 1.0
+    assert 0.0 <= bn["rollout_env_prep_frac"] <= 1.0
+    assert 0.0 <= bn["model_and_update_frac"] <= 1.0
+    assert "gpu_compute_frac" not in bn
     assert isinstance(bn["summary"], str) and len(bn["summary"]) > 0
+    assert summary["timing_scope"] == "rank_mean"
+    assert summary["raw_collected_decisions"] >= summary["aligned_samples"] > 0
+    assert summary["collected_decisions_per_sec"] >= summary["aligned_samples_per_sec"] > 0
+    assert set(summary["per_rank"]) == {"0"}
 
     assert len(summary["per_iter"]) == 1
     it0 = summary["per_iter"][0]
@@ -253,3 +258,138 @@ def test_profile_iter_cli_subprocess(tmp_path: Path) -> None:
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     assert (out_dir / "profile_summary.json").is_file()
     assert (out_dir / "trace.json").is_file()
+
+
+def test_profile_iter_multi_rank_aggregation_preserves_per_rank_and_averages() -> None:
+    mod = _load_profile_module()
+    # Rank 0 finished rollout fast (2s) and waited in ddp_sync (3s); rank 1 had slow env_step (5s).
+    r0 = [
+        {
+            "iteration": 1,
+            "iter_s": 10.0,
+            "rollout_s": 4.0,
+            "update_s": 6.0,
+            "collected_decisions": 120,
+            "aligned_samples_per_rank": 100,
+            "completed_games": 4.0,
+            "segments_s": {
+                "env_step": 2.0,
+                "obs_encode": 1.0,
+                "inference": 0.5,
+                "rollout_other": 0.5,
+                "backward": 1.5,
+                "optimizer": 0.5,
+                "ddp_sync": 3.0,
+                "update_other": 1.0,
+            },
+            "segments_frac": {},
+        }
+    ]
+    r1 = [
+        {
+            "iteration": 1,
+            "iter_s": 10.0,
+            "rollout_s": 7.0,
+            "update_s": 3.0,
+            "collected_decisions": 140,
+            "aligned_samples_per_rank": 100,
+            "completed_games": 4.0,
+            "segments_s": {
+                "env_step": 5.0,
+                "obs_encode": 1.0,
+                "inference": 0.5,
+                "rollout_other": 0.5,
+                "backward": 1.5,
+                "optimizer": 0.5,
+                "ddp_sync": 0.0,
+                "update_other": 1.0,
+            },
+            "segments_frac": {},
+        }
+    ]
+    agg = mod._aggregate_across_ranks([r0, r1])
+    assert set(agg["per_rank"]) == {"0", "1"}
+    # Rank-mean env_step = (2 + 5) / 2 = 3.5s; rank-mean ddp_sync = (3 + 0) / 2 = 1.5s
+    assert agg["segments"]["env_step"]["mean_s"] == pytest.approx(3.5)
+    assert agg["segments"]["ddp_sync"]["mean_s"] == pytest.approx(1.5)
+    assert agg["per_rank"]["0"]["segments"]["ddp_sync"]["mean_s"] == pytest.approx(3.0)
+    assert agg["per_rank"]["1"]["segments"]["env_step"]["mean_s"] == pytest.approx(5.0)
+    assert agg["raw_collected_decisions"] == 260
+    assert agg["aligned_samples"] == 200
+    assert agg["collected_decisions_per_sec"] == pytest.approx(26.0)
+    assert agg["aligned_samples_per_sec"] == pytest.approx(20.0)
+
+
+def test_profile_iter_push_run_fails_nonzero_when_upload_unconfigured_or_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_profile_module()
+    m_path, t_path = _write_tiny_cfgs(tmp_path)
+
+    # Case 1: unconfigured VPS endpoint -> keeps local files, returns 1
+    monkeypatch.setattr(mod.artifact_sync, "is_configured", lambda: False)
+    out1 = tmp_path / "push_unconf"
+    rc1 = mod.main(
+        [
+            "--model-cfg",
+            str(m_path),
+            "--train-cfg",
+            str(t_path),
+            "--iters",
+            "1",
+            "--device",
+            "cpu",
+            "--out",
+            str(out1),
+            "--push-run",
+            "stage2a_profile",
+        ]
+    )
+    assert rc1 == 1
+    assert (out1 / "profile_summary.json").is_file()
+    assert (out1 / "trace.json").is_file()
+
+    # Case 2: configured, upload returns False -> keeps local files, returns 1
+    monkeypatch.setattr(mod.artifact_sync, "is_configured", lambda: True)
+    monkeypatch.setattr(mod.artifact_sync, "upload_file", lambda *a, **kw: False)
+    out2 = tmp_path / "push_fail"
+    rc2 = mod.main(
+        [
+            "--model-cfg",
+            str(m_path),
+            "--train-cfg",
+            str(t_path),
+            "--iters",
+            "1",
+            "--device",
+            "cpu",
+            "--out",
+            str(out2),
+            "--push-run",
+            "stage2a_profile",
+        ]
+    )
+    assert rc2 == 1
+    assert (out2 / "profile_summary.json").is_file()
+
+    # Case 3: configured, upload returns True -> returns 0
+    monkeypatch.setattr(mod.artifact_sync, "upload_file", lambda *a, **kw: True)
+    out3 = tmp_path / "push_ok"
+    rc3 = mod.main(
+        [
+            "--model-cfg",
+            str(m_path),
+            "--train-cfg",
+            str(t_path),
+            "--iters",
+            "1",
+            "--device",
+            "cpu",
+            "--out",
+            str(out3),
+            "--push-run",
+            "stage2a_profile",
+        ]
+    )
+    assert rc3 == 0
+

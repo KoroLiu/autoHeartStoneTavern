@@ -66,7 +66,7 @@ for d in "${HF_HOME:-/nonexistent}" "$HOME/.cache/huggingface" /data/hf_cache /d
     find "$d" -maxdepth 3 -iname "*bge*" 2>/dev/null || true
   fi
 done
-curl -Is --max-time 5 https://hf-mirror.com | head -n 1 || echo "hf-mirror unreachable"
+curl -IsS --max-time 5 -o /dev/null -w "hf-mirror HTTP %{http_code}\n" https://hf-mirror.com || echo "hf-mirror unreachable"
 ```
 
 成功标志：打印 `HF_ENDPOINT`/`HF_HOME`、三个包的安装状态、已有目录中的 BGE 缓存路径（或无输出），以及 `hf-mirror.com` 的 HTTP 状态行；把结果记下供 2B 参考。
@@ -99,6 +99,9 @@ done
 **本机（Windows PowerShell）校验**：
 
 ```powershell
+# 首次在新终端里运行前，先设置本机数据根目录（不要写进仓库）
+# $env:AUTOTAVERN_LOCAL_DATA_ROOT = "<LOCAL_DATA_ROOT>"
+if (-not $env:AUTOTAVERN_LOCAL_DATA_ROOT) { throw "请先设置 AUTOTAVERN_LOCAL_DATA_ROOT 环境变量" }
 foreach ($run in @("paper18m_stage1", "small_factored_v1", "rung1_small_v1", "rung1_small_v2")) {
     python scripts/pull_vps_data.py --run $run --what ckpt --out-dir "$env:AUTOTAVERN_LOCAL_DATA_ROOT\runs"
 }
@@ -114,16 +117,49 @@ foreach ($run in @("paper18m_stage1", "small_factored_v1", "rung1_small_v1", "ru
 
 > **重要**：M4 已在 node01 上生成 `$AUTOTAVERN_ROOT/data/r1v0/` 与 `$AUTOTAVERN_ROOT/data/r3_pool/`。**M5 正式复评必须直接复用现有文件，不要重新生成库**（否则库条目与采样结果会变化，导致前后结果不可比）。
 
-**核对现有文件（M5 推荐只跑这一段）**：
+**核对现有文件（M5 推荐只跑这一段，开评前先确认链接未断且库与曲线摘要一致）**：
 
 ```bash
 export AUTOTAVERN_ROOT="$HOME/autoHeartStoneTavern"
 source "$AUTOTAVERN_ROOT/env_node01.sh"
-ls -lh "$AUTOTAVERN_ROOT/data/r1v0" "$AUTOTAVERN_ROOT/data/r3_pool"
-sha256sum "$AUTOTAVERN_ROOT/data/r1v0/r1v0_exam.jsonl.gz" "$AUTOTAVERN_ROOT/data/r1v0/curves_sim_bot_relative.json"
+PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"
+
+# 1) 逐个确认 R3 留出参照池的符号链接都指向可读非空文件
+for name in S-200 L-575 rung1_v2-875; do
+  p="$AUTOTAVERN_ROOT/data/r3_pool/$name.pt"
+  test -r "$p" && test -s "$p" || { echo "BROKEN R3 LINK: $p"; exit 1; }
+  echo "OK R3 ref: $name.pt -> $(readlink -f "$p")"
+done
+
+# 2) 核对曲线文件与库文件的 SHA256 自洽，并与 M4 smoke 摘要比对（若存在）
+"$PY" -c "
+import hashlib, json
+from pathlib import Path
+root = Path('$AUTOTAVERN_ROOT')
+r1 = root / 'data/r1v0'
+curves_p = r1 / 'curves_sim_bot_relative.json'
+curves = json.loads(curves_p.read_text(encoding='utf-8'))
+assert curves.get('curve_source') == 'sim_bot_relative', curves.get('curve_source')
+assert str(curves.get('sim_version', '')).startswith('37.0.2'), curves.get('sim_version')
+recorded = curves.get('library_sha256') or {}
+assert recorded, 'curves missing library_sha256'
+for fname, want in sorted(recorded.items()):
+    got = hashlib.sha256((r1 / fname).read_bytes()).hexdigest()
+    assert got == want, f'{fname} sha256 mismatch: disk={got} vs curves={want}'
+    print(f'OK {fname} sha256={got[:16]}...')
+curves_sha = hashlib.sha256(curves_p.read_bytes()).hexdigest()
+print(f'OK curves_sim_bot_relative.json sha256={curves_sha[:16]}...')
+smoke_sum = root / 'runs/paper18m_stage1/evals/L-600_smoke/summary.json'
+if smoke_sum.exists():
+    cfg = json.loads(smoke_sum.read_text(encoding='utf-8')).get('config', {})
+    exam_sha = hashlib.sha256((r1 / 'r1v0_exam.jsonl.gz').read_bytes()).hexdigest()
+    assert cfg.get('library_sha256') == exam_sha, 'r1v0_exam changed since M4 smoke!'
+    assert cfg.get('curves_sha256') == curves_sha, 'curves changed since M4 smoke!'
+    print('OK matches M4 L-600_smoke library_sha256 and curves_sha256')
+"
 ```
 
-成功标志：看到 `r1v0_exam.jsonl.gz`、`r1v0_train.jsonl.gz`、`curves_sim_bot_relative.json`，以及 `r3_pool` 下三个指向有效文件的符号链接 `S-200.pt`、`L-575.pt`、`rung1_v2-875.pt`。
+成功标志：三条 `OK R3 ref` 均解析到实际 `.pt` 文件；`r1v0_exam.jsonl.gz`、`r1v0_train.jsonl.gz` 与 `curves_sim_bot_relative.json` 内部 `library_sha256` 一致；若节点上保留有 M4 的 `L-600_smoke/summary.json`，则进一步确认与 M4 smoke 的 `library_sha256`/`curves_sha256` 完全一致。
 
 <details>
 <summary>仅在全新节点首次搭建时执行（node01 已有文件时跳过）</summary>
@@ -283,7 +319,7 @@ done
 成功标志：
 - `profile_small/` 与 `profile_paper18m/` 下均生成 `profile_summary.json` 和 `trace.json`；
 - 日志打印 `[profile_iter] top=...` 及 `upload stage2a_profile/diagnose/<dir>__profile_summary.json: OK`；
-- 明确看到 `rollout` 与 `update` 占比以及 8 段耗时（`env_step`、`obs_encode`、`inference`、`rollout_other`、`backward`、`optimizer`、`ddp_sync`、`update_other`；注：DDP 梯度 all-reduce 重叠在 `backward` 内，`ddp_sync` 仅计显式控制与指标同步）。
+- 明确看到 `rollout` 与 `update` 占比以及 8 段耗时（`env_step`、`obs_encode`、`inference`、`rollout_other`、`backward`、`optimizer`、`ddp_sync`、`update_other`；注：双卡下顶层 `segments` 为跨卡均值，各卡明细另存于 `per_rank`；DDP 梯度 all-reduce 重叠在 `backward` 内，`ddp_sync` 仅计显式控制与指标同步；GPU 算子明细见 `torch_profiler.top_cuda_ops` 与 `trace.json`）。
 
 ---
 
@@ -292,6 +328,9 @@ done
 **本机（Windows PowerShell）执行**：
 
 ```powershell
+# 首次在新终端里运行前，先设置本机数据根目录（不要写进仓库）
+# $env:AUTOTAVERN_LOCAL_DATA_ROOT = "<LOCAL_DATA_ROOT>"
+if (-not $env:AUTOTAVERN_LOCAL_DATA_ROOT) { throw "请先设置 AUTOTAVERN_LOCAL_DATA_ROOT 环境变量" }
 $env:PYTHONPATH = "$PWD\src"
 foreach ($run in @("paper18m_stage1", "small_factored_v1", "rung1_small_v2")) {
     python scripts/pull_vps_data.py --run $run --what evals --out-dir "$env:AUTOTAVERN_LOCAL_DATA_ROOT\runs"
@@ -302,6 +341,7 @@ python scripts/pull_vps_data.py --run stage2a_profile --what diagnose --out-dir 
 **核对 Stage 2A 验收红线（S-200 与 L-600 的 R2 `network` `decision_accuracy` 误差为 0）**：
 
 ```powershell
+if (-not $env:AUTOTAVERN_LOCAL_DATA_ROOT) { throw "请先设置 AUTOTAVERN_LOCAL_DATA_ROOT 环境变量" }
 python -c "
 import json, os
 from pathlib import Path
