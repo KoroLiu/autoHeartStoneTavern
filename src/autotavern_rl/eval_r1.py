@@ -1,0 +1,403 @@
+"""R1 tiered exam: one learner vs 7 engine bots (T0) or 7 curve-scaled library seats (T1-T4).
+
+Game `k` of a seed set always starts from `seed_for(seedset, k)` and seats the learner at
+`k % 8`, so two checkpoints evaluated on the same seed set are paired game by game (and the
+same `k` starts from the same lobby on every tier). Every result names its decoding mode.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import taverngym
+import torch
+
+from autotavern_rl.action_filter import F_TURN, ActionFilter
+from autotavern_rl.diagnose import TurnStatsAccumulator, turn_snapshot
+from autotavern_rl.env_runner import build_env_config
+from autotavern_rl.firestone_curves import CURVE_SOURCE
+from autotavern_rl.model import EntityTransformerPolicy
+from autotavern_rl.obs_adapter import ObsAdapter
+from autotavern_rl.opponent_library import LibrarySeatController, group_by_turn, load_library
+from autotavern_rl.provenance import build_manifest
+from autotavern_rl.stats import binom_ci, mean_ci, paired_diff_ci, seed_for
+
+TIERS = ("T0", "T1", "T2", "T3", "T4")
+DECODINGS = ("sample", "greedy")
+N_SEATS = 8
+LIBRARY_SIGMA = 0.25
+GREEDY_MAX_ACTIONS_PER_TURN = 60  # same per-turn cap `evaluate_vs_bots` applies to greedy play
+
+
+def _seeded_env(seeds: Sequence[int], controlled: Sequence[int], threads: int, config: dict | None) -> Any:
+    """BatchEnv whose game `i` starts exactly like game 0 of `BatchEnv(1, seed=seeds[i])`.
+
+    BatchEnv hashes per-game seeds from its base seed, so a non-contiguous list of seed-set
+    seeds (and one env per learner seat for T0) needs each game loaded from its own 1-game env.
+    """
+    ctrl = tuple(int(c) for c in controlled)
+    env = taverngym.BatchEnv(n_games=len(seeds), seed=int(seeds[0]), controlled=ctrl, config=config, threads=int(threads))
+    for i, s in enumerate(seeds):
+        env.load(i, taverngym.BatchEnv(n_games=1, seed=int(s), controlled=ctrl, config=config, threads=1).save(0))
+    return env
+
+
+def _write_jsonl_atomic(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, sort_keys=True) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+class _GameLoop:
+    """Plays every game of one env until each learner seat finishes, with the three rollout fuses
+    (all-zero learner mask, consecutive rejected learner actions, `max_wave_steps`) plus the
+    library-seat stall fuse (Review Focus 1)."""
+
+    def __init__(
+        self,
+        env: Any,
+        model: EntityTransformerPolicy,
+        adapter: ObsAdapter,
+        learner_slot: np.ndarray,
+        learner_seat: np.ndarray,
+        controllers: list[LibrarySeatController] | None,
+        deterministic: bool,
+        device: torch.device,
+        diag: TurnStatsAccumulator,
+        fuse: dict[str, int],
+        timing: dict[str, float],
+        max_wave_steps: int,
+        max_consecutive_rejected: int,
+    ) -> None:
+        self.env, self.model, self.adapter = env, model, adapter
+        self.learner_slot = np.asarray(learner_slot, dtype=np.int64)
+        self.learner_seat = np.asarray(learner_seat, dtype=np.int64)
+        self.controllers = controllers
+        self.deterministic = deterministic
+        self.device = device
+        self.diag, self.fuse, self.timing = diag, fuse, timing
+        self.max_wave_steps = int(max_wave_steps)
+        self.max_consecutive_rejected = int(max_consecutive_rejected)
+        n_games = len(self.learner_slot)
+        self.k_ctrl = len(env.controlled)
+        self.placement = np.zeros(n_games, dtype=np.int64)
+        self.truncated = np.zeros(n_games, dtype=bool)
+        self.done = np.zeros(n_games, dtype=bool)
+
+    def _truncate(self, g: int, reason: str) -> None:
+        if not self.done[g]:
+            self.done[g] = True
+            self.truncated[g] = True
+            self.fuse[reason] += 1
+
+    def _inject(self, obs: dict, last_inj_f: np.ndarray) -> dict:
+        env, ctls = self.env, self.controllers
+        injected: list[int] = []
+        for g in np.flatnonzero(~self.done):
+            f = float(obs["features"][self.learner_slot[g], F_TURN])
+            if f == last_inj_f[g]:
+                continue
+            last_inj_f[g] = f
+            seats = [s for s in range(N_SEATS) if s != int(self.learner_seat[g])]
+            t0 = time.perf_counter()
+            info = ctls[g].on_turn_start(env, int(g), seats, turn=-1)
+            if info["injected"]:
+                self.timing["inject_s"] += time.perf_counter() - t0
+                self.timing["inject_calls"] += 1
+                injected.append(int(g))
+        if not injected:
+            return obs
+        obs = env.observe()
+        reverted = False
+        for g in injected:
+            slots = np.arange(g * self.k_ctrl, (g + 1) * self.k_ctrl)
+            ready = slots[obs["ready"][slots]]
+            if ready.size and not bool(obs["action_mask"][ready].any(axis=1).all()):
+                ctls[g].revert(env, g)  # injection left a ready seat with no legal action: undo it
+                reverted = True
+        return env.observe() if reverted else obs
+
+    def run(self) -> None:
+        env, model = self.env, self.model
+        n_slots = env.n_slots
+        action_filter = ActionFilter.from_model(n_slots, model)
+        consec_rej = np.zeros(n_slots, dtype=np.int64)
+        turn_actions = np.zeros(n_slots, dtype=np.int64)
+        last_turn_f = np.full(n_slots, -1.0, dtype=np.float32)
+        last_inj_f = np.full(len(self.learner_slot), -1.0, dtype=np.float32)
+        slot_to_game = {int(s): g for g, s in enumerate(self.learner_slot)}
+        wave_steps = 0
+        obs = env.observe()
+        while not self.done.all():
+            wave_steps += 1
+            if self.max_wave_steps > 0 and wave_steps > self.max_wave_steps:
+                for g in np.flatnonzero(~self.done):
+                    self._truncate(int(g), "max_wave_steps")
+                break
+            if self.controllers is not None:
+                obs = self._inject(obs, last_inj_f)
+
+            mask = obs["action_mask"]
+            ready = obs["ready"]
+            acts = np.where(mask[:, 0], 0, mask.argmax(axis=1)).astype(np.int64)  # finished games / bots
+
+            if self.controllers is not None:
+                for g in np.flatnonzero(~self.done):
+                    lslot = int(self.learner_slot[g])
+                    tkey = float(obs["features"][lslot, F_TURN])
+                    for s in range(g * self.k_ctrl, (g + 1) * self.k_ctrl):
+                        if s == lslot or not ready[s]:
+                            continue
+                        acts[s] = self.controllers[g].act(mask[s])
+                        if self.controllers[g].tick(tkey):
+                            self._truncate(int(g), "library_stall")
+                            break
+
+            games = np.flatnonzero(~self.done)
+            active = self.learner_slot[games]
+            active = active[ready[active]]
+            if active.size:
+                has_legal = mask[active].any(axis=1)
+                for s in active[~has_legal]:
+                    self._truncate(slot_to_game[int(s)], "zero_mask")
+                active = active[has_legal]
+            if active.size:
+                feats = obs["features"][active]
+                m_act = action_filter.apply(feats, mask[active], active)
+                batch = self.adapter.encode_batch(feats, obs["cards"][active], device=self.device)
+                a_t, _, _ = model.act(
+                    batch, torch.from_numpy(m_act).to(self.device), deterministic=self.deterministic, greedy_mode="joint"
+                )
+                a_np = a_t.cpu().numpy().astype(np.int64)
+                for j, s in enumerate(active):
+                    if feats[j, F_TURN] != last_turn_f[s]:
+                        last_turn_f[s] = feats[j, F_TURN]
+                        turn_actions[s] = 0
+                    a = int(a_np[j])
+                    if (
+                        self.deterministic
+                        and a != 0
+                        and turn_actions[s] + 1 >= GREEDY_MAX_ACTIONS_PER_TURN
+                        and m_act[j, 0]
+                    ):
+                        a = 0
+                        self.fuse["forced_end_turns"] += 1
+                    if a == 0:
+                        g = slot_to_game[int(s)]
+                        snap = turn_snapshot(env.save(g), int(self.learner_seat[g]))
+                        self.diag.add(snap, unspent_gold_at_end=snap["gold"], actions_this_turn=int(turn_actions[s]))
+                        turn_actions[s] = 0
+                    else:
+                        turn_actions[s] += 1
+                    a_np[j] = a
+                acts[active] = a_np
+
+            t0 = time.perf_counter()
+            _, dones, info = env.step(acts)
+            self.timing["env_step_s"] += time.perf_counter() - t0
+            rejected = np.asarray(info["rejected"], dtype=bool)
+            if active.size:
+                ok = active[~rejected[active]]
+                if ok.size:
+                    action_filter.record(ok, acts[ok])
+            for g in np.flatnonzero(~self.done):
+                s = int(self.learner_slot[g])
+                if dones[s]:
+                    self.done[g] = True
+                    pl = int(info["placement"][s])
+                    if pl == 0:
+                        self.truncated[g] = True
+                        self.fuse["sim_guard"] += 1
+                    else:
+                        self.placement[g] = pl
+            if self.max_consecutive_rejected > 0 and active.size:
+                for s in active:
+                    g = slot_to_game[int(s)]
+                    if self.done[g]:
+                        continue
+                    consec_rej[s] = consec_rej[s] + 1 if rejected[s] else 0
+                    if consec_rej[s] >= self.max_consecutive_rejected:
+                        self._truncate(g, "rejected")
+            if not self.done.all():
+                obs = env.observe()
+
+
+@torch.no_grad()
+def evaluate_r1(
+    model: EntityTransformerPolicy,
+    adapter: ObsAdapter,
+    *,
+    tier: str,
+    library_path: Path | None,
+    curves: Mapping[str, Mapping[int, float]] | None,
+    n_games: int = 512,
+    seedset: int,
+    decoding: str = "sample",
+    device: torch.device = torch.device("cpu"),
+    threads: int = 8,
+    out_games: Path | None = None,
+    curve_source: str = CURVE_SOURCE,
+    max_wave_steps: int = 6000,
+    max_consecutive_rejected: int = 10,
+) -> dict[str, Any]:
+    """R1 exam on one tier. T0: learner + 7 engine bots. T1-T4: 8 controlled seats, 7 of them
+    library seats injected from the EXAM library and scaled to that tier's curve (sigma 0.25)."""
+    if tier not in TIERS:
+        raise ValueError(f"tier must be one of {TIERS}, got {tier!r}")
+    if decoding not in DECODINGS:
+        raise ValueError(f"decoding must be one of {DECODINGS}, got {decoding!r}")
+    raw_model = model.module if hasattr(model, "module") else model
+    was_training = raw_model.training
+    raw_model.eval()
+
+    library_info = None
+    entries_by_turn = None
+    if tier != "T0":
+        if library_path is None or curves is None or tier not in curves:
+            raise ValueError(f"tier {tier} needs an exam library and a curve for {tier}")
+        entries, lib_meta = load_library(Path(library_path))
+        if lib_meta.get("split") != "exam":
+            raise ValueError(f"R1 must use the exam library split, got split={lib_meta.get('split')!r}")
+        entries_by_turn = group_by_turn(entries)
+        library_info = {k: lib_meta.get(k) for k in ("library", "split", "n_entries", "sim_version", "source")}
+
+    config = build_env_config()
+    seeds = [seed_for(seedset, k) for k in range(int(n_games))]
+    seats = np.array([k % N_SEATS for k in range(int(n_games))], dtype=np.int64)
+    diag = TurnStatsAccumulator()
+    fuse = {k: 0 for k in ("zero_mask", "rejected", "max_wave_steps", "library_stall", "sim_guard", "forced_end_turns")}
+    timing = {"env_step_s": 0.0, "inject_s": 0.0, "inject_calls": 0}
+    placement = np.zeros(int(n_games), dtype=np.int64)
+    truncated = np.zeros(int(n_games), dtype=bool)
+    inject_fail = 0
+    deterministic = decoding == "greedy"
+    t_start = time.perf_counter()
+
+    devices = [device.index or 0] if device.type == "cuda" else []
+    try:
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(seed_for(seedset, 0))
+            if tier == "T0":
+                groups = [(np.flatnonzero(seats == s), (int(s),)) for s in range(N_SEATS)]
+            else:
+                groups = [(np.arange(int(n_games)), tuple(range(N_SEATS)))]
+            for ks, controlled in groups:
+                if ks.size == 0:
+                    continue
+                env = _seeded_env([seeds[k] for k in ks], controlled, threads, config)
+                k_ctrl = len(controlled)
+                learner_slot = np.array(
+                    [i * k_ctrl + (0 if k_ctrl == 1 else int(seats[k])) for i, k in enumerate(ks)], dtype=np.int64
+                )
+                ctls = None
+                if entries_by_turn is not None:
+                    ctls = [
+                        LibrarySeatController(entries_by_turn, curves[tier], sigma=LIBRARY_SIGMA, seed=seeds[k]) for k in ks
+                    ]
+                loop = _GameLoop(
+                    env, raw_model, adapter, learner_slot, seats[ks], ctls, deterministic, device,
+                    diag, fuse, timing, max_wave_steps, max_consecutive_rejected,
+                )
+                loop.run()
+                placement[ks] = loop.placement
+                truncated[ks] = loop.truncated
+                if ctls is not None:
+                    inject_fail += sum(c.inject_fail for c in ctls)
+    finally:
+        if was_training:
+            raw_model.train()
+
+    wall = time.perf_counter() - t_start
+    rows = [
+        {"k": k, "seed": seeds[k], "seat": int(seats[k]), "placement": int(placement[k]), "truncated": bool(truncated[k])}
+        for k in range(int(n_games))
+    ]
+    if out_games is not None:
+        _write_jsonl_atomic(Path(out_games), rows)
+    pl = placement[~truncated]
+    n_ok = int(pl.size)
+
+    def _rate(hit: int) -> dict[str, Any]:
+        lo, hi = binom_ci(hit, n_ok)
+        return {"rate": hit / n_ok if n_ok else None, "lo": lo, "hi": hi, "k": hit, "n": n_ok}
+
+    return {
+        "tier": tier,
+        "decoding": decoding,
+        "seedset": int(seedset),
+        "n": int(n_games),
+        "avg_placement": mean_ci(pl) if n_ok else {"mean": None, "lo": None, "hi": None, "n": 0, "n_clusters": 0},
+        "top1": _rate(int((pl == 1).sum())),
+        "top4": _rate(int((pl <= 4).sum())),
+        "truncated": int(truncated.sum()),
+        "inject_fail": int(inject_fail),
+        "fuse": fuse,
+        "library": library_info,
+        "library_sigma": LIBRARY_SIGMA if tier != "T0" else None,
+        "diag": {str(t): v for t, v in diag.summary().items()},
+        "timing": {
+            "wall_s": wall,
+            "sec_per_game": wall / max(1, int(n_games)),
+            "env_step_s": timing["env_step_s"],
+            "inject_calls": int(timing["inject_calls"]),
+            "inject_ms_mean": 1000.0 * timing["inject_s"] / max(1, timing["inject_calls"]),
+        },
+        "manifest": build_manifest(
+            kind="eval_r1",
+            model_cfg=getattr(raw_model, "cfg", None),
+            train_cfg=None,
+            model=raw_model,
+            seedset=seedset,
+            n_gpus=1 if device.type == "cuda" else 0,
+            extra={
+                "tier": tier,
+                "decoding": decoding,
+                "n_games": int(n_games),
+                "curve_source": curve_source if tier != "T0" else None,
+            },
+        ),
+    }
+
+
+def _read_games(path: Path) -> dict[int, dict]:
+    out = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            r = json.loads(line)
+            out[int(r["k"])] = r
+    return out
+
+
+def compare_r1(games_a: Path, games_b: Path) -> dict[str, Any]:
+    """Paired placement difference A - B over games both finished (negative = A placed better)."""
+    a, b = _read_games(games_a), _read_games(games_b)
+    ks = sorted(set(a) & set(b))
+    for k in ks:
+        if a[k]["seed"] != b[k]["seed"] or a[k]["seat"] != b[k]["seat"]:
+            raise ValueError(f"game k={k} is not paired (seed/seat differ); use the same seed set")
+    both = [k for k in ks if not a[k]["truncated"] and not b[k]["truncated"]]
+    if not both:
+        raise ValueError("no paired finished games")
+    res = paired_diff_ci(
+        np.array([a[k]["placement"] for k in both], dtype=np.float64),
+        np.array([b[k]["placement"] for k in both], dtype=np.float64),
+    )
+    res["dropped"] = len(set(a) | set(b)) - len(both)
+    return res
