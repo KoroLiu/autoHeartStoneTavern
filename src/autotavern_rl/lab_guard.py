@@ -249,6 +249,7 @@ def launch_guarded_stage(
     gpu_ids: list[int] | None = None,
     resume: bool = False,
     text_emb_cache: str | None = None,
+    init_from: str | None = None,
     wait_idle: bool = False,
     wait_poll_s: float | None = None,
     wait_confirm_polls: int | None = None,
@@ -351,6 +352,8 @@ def launch_guarded_stage(
             torchrun_cmd.append("--resume")
         if text_emb_cache:
             torchrun_cmd.extend(["--text-emb-cache", text_emb_cache])
+        if init_from:
+            torchrun_cmd.extend(["--init-from", str(init_from)])
 
         if shutil.which("taskset"):
             affinity = build_cpu_affinity_range(n_gpus, threads_per_gpu)
@@ -479,6 +482,64 @@ def resolve_wait_settings(
 
 SIDE_WORKER_YIELD_TIMEOUT_S = 120.0
 SIDE_WORKER_KILL_WAIT_S = 30.0
+_SHELL_OPS_2 = ("&&", "||", ">>", "<<", ">&", "<&", "|&", ";;")
+_SHELL_OPS_1 = frozenset({";", "|", "&", ">", "<", "\n"})
+
+
+def _find_unquoted_shell_operator(raw_cmd: str) -> str | None:
+    """Return the first unquoted POSIX shell control/redirection operator in `raw_cmd`, or None."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(raw_cmd)
+    while i < n:
+        ch = raw_cmd[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        two = raw_cmd[i : i + 2]
+        if two in _SHELL_OPS_2:
+            return two
+        if ch in _SHELL_OPS_1:
+            return ch
+        i += 1
+    return None
+
+
+def parse_side_worker_cmd(raw_cmd: str) -> list[str]:
+    """Parse `--cmd` with `shlex.split` and reject unquoted shell operators (since Popen uses shell=False)."""
+    argv = shlex.split(raw_cmd)
+    op = _find_unquoted_shell_operator(raw_cmd)
+    if op is not None:
+        raise ValueError(
+            f"--cmd is executed via shlex.split + Popen(shell=False) and does not run a shell; "
+            f"found unquoted shell operator {op!r}. Write multi-step or redirected commands into a script "
+            f"and pass e.g. 'bash /tmp/my_job.sh'."
+        )
+    if not argv:
+        raise ValueError("--cmd must not be empty")
+    return argv
 
 
 def _pid_is_own_user(pid: int) -> bool:
@@ -825,6 +886,7 @@ def main() -> None:
     )
     ap.add_argument("--guard-cfg", default="configs/lab_guard.yaml")
     ap.add_argument("--text-emb-cache", default=None)
+    ap.add_argument("--init-from", default=None, help="Main training: initialize weights from checkpoint (passed through to ppo_train.py)")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--wait-idle", action="store_true", help="Wait politely until enough GPUs are idle, and auto-resume after collision yields")
     ap.add_argument("--wait-poll-s", type=float, default=None, help="Default: idle_poll_s in lab_guard.yaml (30)")
@@ -844,6 +906,10 @@ def main() -> None:
             ap.error("--side-worker requires --cmd")
         if args.gpu_ids:
             ap.error("--gpu-ids is not supported with --side-worker (GPUs are picked from idle ones under the cap)")
+        try:
+            side_argv = parse_side_worker_cmd(args.cmd)
+        except ValueError as exc:
+            ap.error(str(exc))
         guard_cfg = dict(yaml.safe_load(Path(args.guard_cfg).read_text(encoding="utf-8")) or {})
         if args.wait_poll_s is not None:
             guard_cfg["idle_poll_s"] = args.wait_poll_s
@@ -867,7 +933,7 @@ def main() -> None:
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), _exit_on_signal)
         code = run_side_worker(
-            shlex.split(args.cmd),
+            side_argv,
             args.n_gpus,
             guard_cfg,
             claims=GpuClaims(claims_dir),
@@ -888,6 +954,7 @@ def main() -> None:
         gpu_ids=gpu_ids,
         resume=args.resume,
         text_emb_cache=args.text_emb_cache,
+        init_from=args.init_from,
         wait_idle=args.wait_idle,
         wait_poll_s=args.wait_poll_s,
         wait_confirm_polls=args.wait_confirm_polls,

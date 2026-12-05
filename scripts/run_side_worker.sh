@@ -7,6 +7,7 @@
 # Usage:
 #   export AUTOTAVERN_ROOT=$HOME/autoHeartStoneTavern
 #   bash scripts/run_side_worker.sh <session_name> <n_gpus> "<command>" [extra lab_guard args]
+#   Note: "<command>" runs via shlex.split + Popen(shell=False); put multi-step commands in a script ("bash /tmp/job.sh").
 # Example:
 #   bash scripts/run_side_worker.sh side_eval 1 "python -m autotavern_rl.eval_suite --watch runs/my_run"
 set -euo pipefail

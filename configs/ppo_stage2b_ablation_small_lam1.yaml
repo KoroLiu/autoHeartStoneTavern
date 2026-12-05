@@ -1,0 +1,51 @@
+# Stage 2B Small (~3M) Ablation #2: gae_lambda = 1.0 (pure MC return) vs 0.995 baseline
+# Single-variable diff vs ppo_stage2b_ablation_small_base.yaml: gae_lambda=1.0
+seed: 42
+mode: "mixed"
+n_games_per_rank: 32
+threads_per_rank: 16
+target_decisions_per_iter: 32768
+max_aligned_decisions_per_iter: 32768
+total_iterations: 200
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 5
+
+gamma: 1.0
+gae_lambda: 1.0
+clip_eps: 0.2
+target_kl: 0.05
+kl_abort_mult: 3.0
+entropy_coef: 0.002
+entropy_mode: "joint"
+value_coef: 0.5
+aux_coef: 0.1
+lr: 3.0e-4
+lr_warmup_iters: 0
+lr_warmup_start: null
+grad_norm_clip: 1.0
+minibatch_size: 8192
+micro_batch_size: 512
+epochs: 1
+
+precision: "fp32"
+allow_tf32: false
+compile: false
+
+init_from: null
+kl_anchor: null
+opponent_mix: null
+
+checkpoint_every_iters: 25
+slim_every_iters: 25
+keep_slim: 4
+keep_full_checkpoints: 2
+eval_every_iters: 0
+eval_bot_games: 64
+eval_bench_max_per_scenario: 1
+diag_sample_frac: 0.05
+timing_breakdown: true
+
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
