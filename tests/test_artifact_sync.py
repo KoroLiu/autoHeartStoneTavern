@@ -297,3 +297,88 @@ def test_cli_uploads_files_and_reports_failure(tmp_path, receiver, monkeypatch, 
     out = capsys.readouterr().out
     assert _sha(a) in out and _sha(b) in out
     assert artifact_sync.main(["--run", "runJ", "--category", "ckpt", str(tmp_path / "missing.pt")]) == 1
+
+
+# --- Training hookup (rank 0): slim upload -> mark_uploaded -> prune_slim; run files on dashboard refresh ---
+
+
+def _tiny_train_cfg(**over):
+    from autotavern_rl.ppo_train import TrainConfig
+    from autotavern_rl.stats import SEEDSET_SMOKE
+
+    base = dict(
+        seed=SEEDSET_SMOKE,
+        n_games_per_rank=2,
+        threads_per_rank=1,
+        target_decisions_per_iter=64,
+        total_iterations=3,
+        minibatch_size=64,
+        micro_batch_size=32,
+        epochs=1,
+        checkpoint_every_iters=10,
+        eval_every_iters=0,
+        diag_sample_frac=0.0,
+        slim_every_iters=1,
+        keep_slim=1,
+        dashboard_every_iters=1,
+        max_runs_gb=2.0,
+        min_partition_free_gb=0.001,
+        watchdog_enabled=False,
+    )
+    base.update(over)
+    return TrainConfig(**base)
+
+
+def test_run_training_uploads_slims_marks_and_prunes(tmp_path, receiver, monkeypatch, tiny_model_cfg):
+    from autotavern_rl.checkpoint import CheckpointManager
+    from autotavern_rl.ppo_train import run_training
+
+    base, data_dir, _, _, _ = receiver
+    monkeypatch.setenv("AUTOTAVERN_DASHBOARD_PUSH_URL", f"{base}/upload")
+    monkeypatch.setenv("AUTOTAVERN_DASHBOARD_TOKEN", _TOKEN)
+    run_dir = tmp_path / "runs" / "syncrun"
+    run_training(tiny_model_cfg, _tiny_train_cfg(), run_dir, device_override="cpu")
+
+    remote = data_dir / "files" / "syncrun"
+    remote_slims = sorted(p.name for p in (remote / "ckpt").iterdir() if not p.name.startswith("."))
+    assert remote_slims == [f"slim_step_{s:08d}.pt" for s in (1, 2, 3)]
+    # Every slim was verified on the VPS before its local copy could be pruned; keep_slim=1 keeps the newest.
+    local = sorted(p.name for p in (run_dir / "checkpoints").glob("slim_step_*.pt"))
+    assert local == ["slim_step_00000003.pt"]
+    mgr = CheckpointManager(run_dir, max_runs_gb=2.0, min_free_gb=0.001)
+    assert mgr.is_uploaded(run_dir / "checkpoints" / "slim_step_00000003.pt")
+    assert _sha(remote / "ckpt" / "slim_step_00000003.pt") == _sha(run_dir / "checkpoints" / "slim_step_00000003.pt")
+    # Run files mirrored incrementally on dashboard refresh
+    assert (remote / "manifest" / "run_manifest.json").read_bytes() == (run_dir / "run_manifest.json").read_bytes()
+    assert (remote / "metrics" / "metrics.jsonl").exists()
+
+
+def test_run_training_survives_unreachable_vps_and_keeps_slims(tmp_path, monkeypatch, tiny_model_cfg):
+    from autotavern_rl.ppo_train import run_training
+
+    monkeypatch.setenv("AUTOTAVERN_DASHBOARD_PUSH_URL", "http://127.0.0.1:9/upload")  # nothing listens
+    monkeypatch.setenv("AUTOTAVERN_DASHBOARD_TOKEN", _TOKEN)
+    run_dir = tmp_path / "runs" / "offline"
+    metrics_path = run_training(tiny_model_cfg, _tiny_train_cfg(), run_dir, device_override="cpu")
+    assert len(metrics_path.read_text(encoding="utf-8").splitlines()) == 3
+    local = sorted(p.name for p in (run_dir / "checkpoints").glob("slim_step_*.pt"))
+    assert local == [f"slim_step_{s:08d}.pt" for s in (1, 2, 3)]  # nothing uploaded -> nothing pruned
+    assert not (run_dir / "checkpoints" / ".uploaded").exists()
+
+
+def test_background_sync_dedupes_queued_jobs_and_drains():
+    gate = threading.Event()
+    ran: list[str] = []
+    bg = artifact_sync.BackgroundSync()
+    try:
+        assert bg.submit("a", lambda: (gate.wait(5), ran.append("a1")))
+        assert bg.drain(0.2) is False  # job blocked
+        assert bg.submit("b", lambda: ran.append("b1"))
+        assert bg.submit("b", lambda: ran.append("b2")) is False  # same key still queued
+        assert bg.submit("a", lambda: ran.append("a2"))  # "a" is running, not queued -> accepted
+        bg.submit("c", lambda: 1 / 0)  # a failing job must not kill the worker
+        gate.set()
+        assert bg.drain(5.0) is True
+        assert ran == ["a1", "b1", "a2"]
+    finally:
+        bg.close()
