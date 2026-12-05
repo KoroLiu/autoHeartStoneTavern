@@ -345,7 +345,6 @@ def test_action_filter_counts_cap_hits():
     "field_name,field_value",
     [
         ("opponent_mix", {"bots": 0.5, "snapshots": 0.5}),
-        ("kl_anchor", {"coef": 0.1}),
     ],
 )
 def test_reserved_stage2b_fields_raise(tmp_path, tiny_model_cfg, field_name, field_value):

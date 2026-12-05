@@ -111,6 +111,11 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "ckpt_sha256",
         "init_from_name",  # file name only (never a path)
         "init_from_sha256",
+        "kl_anchor_coef",
+        "kl_anchor_hold_iters",
+        "kl_anchor_end_iters",
+        "kl_anchor_ref_name",  # file name only (never a path)
+        "kl_anchor_ref_sha256",
     }
 )
 

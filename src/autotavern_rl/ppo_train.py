@@ -123,15 +123,14 @@ class TrainConfig:
     keep_slim: int = 4  # newest slim checkpoints always kept; older ones pruned only once uploaded
     timing_breakdown: bool = True  # CUDA-synchronised backward/optimizer timers
 
-    # Stage 2B features: init_from is active; opponent_mix & kl_anchor remain reserved until Tasks 5-6.
+    # Stage 2B features: init_from & kl_anchor are active; opponent_mix remains reserved until Task 6.
     opponent_mix: dict | None = None
     kl_anchor: dict | None = None
     init_from: str | None = None
 
     def check_reserved(self) -> None:
-        for name in ("opponent_mix", "kl_anchor"):
-            if getattr(self, name) is not None:
-                raise NotImplementedError(f"Stage 2B: TrainConfig.{name} is reserved and not implemented yet")
+        if self.opponent_mix is not None:
+            raise NotImplementedError("Stage 2B: TrainConfig.opponent_mix is reserved and not implemented yet")
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "TrainConfig":
@@ -274,6 +273,9 @@ UPDATE_AVG_KEYS: tuple[str, ...] = (
     "type_entropy",
     "target_entropy",
     "clip_frac",
+    "kl_anchor_total",
+    "kl_anchor_type",
+    "kl_anchor_target",
 )
 UPDATE_TIMING_KEYS: tuple[str, ...] = ("t_backward", "t_optimizer", "t_ddp_sync")
 ROLLOUT_TIMING_KEYS: tuple[str, ...] = ("env_step", "obs_encode", "inference", "rollout_other")
@@ -326,6 +328,8 @@ def ppo_update_step(
     world_size: int = 1,
     stop_flag_fn: Callable[[], bool] | None = None,
     iteration: int = 0,
+    ref_model: EntityTransformerPolicy | None = None,
+    kl_anchor_beta: float = 0.0,
 ) -> dict[str, Any]:
     """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL/NaN checks.
 
@@ -458,6 +462,9 @@ def ppo_update_step(
     tot_norm_ent_cnt = 0
     tot_clip = 0.0
     tot_kl = 0.0
+    tot_kl_anchor_total = 0.0
+    tot_kl_anchor_type = 0.0
+    tot_kl_anchor_target = 0.0
     tot_gnorm = 0.0
     cond_ent_sum = np.zeros(_N_GROUPS, dtype=np.float64)
     cond_ent_cnt = np.zeros(_N_GROUPS, dtype=np.float64)
@@ -465,6 +472,11 @@ def ppo_update_step(
     opt_steps = 0
     kl_pre_step_max = 0.0
     first_mb_ratio_max_err = -1.0
+    kl_anchor_first_mb = -1.0
+    kl_beta = float(kl_anchor_beta)
+    use_kl_anchor = ref_model is not None and kl_beta > 0.0
+    if use_kl_anchor and ref_model is not None:
+        ref_model.eval()
     stopped_early = False
     kl_aborted = False
     nan_detected = False
@@ -493,6 +505,9 @@ def ppo_update_step(
             step_type_ent_sum = 0.0
             step_target_ent_sum = 0.0
             step_clip_sum = 0.0
+            step_ka_total_sum = 0.0
+            step_ka_type_sum = 0.0
+            step_ka_target_sum = 0.0
             step_ce_sum = np.zeros(_N_GROUPS, dtype=np.float64)
             step_ce_cnt = np.zeros(_N_GROUPS, dtype=np.float64)
             step_nonfinite = False
@@ -571,11 +586,36 @@ def ppo_update_step(
                     else:
                         pl_acc = torch.zeros((), dtype=torch.float32, device=device)
 
+                    if use_kl_anchor and ref_model is not None:
+                        with torch.no_grad(), _amp_context(device, amp_dt):
+                            ref_logits, _, _ = ref_model(mb_obs, mb_mask)
+                        if not torch.isfinite(ref_logits).all():
+                            step_nonfinite = True
+                            if is_ddp and acc_i == grad_accum - 1:
+                                dummy = sum(p.sum() for p in model.parameters() if p.requires_grad) * 0.0
+                                dummy.backward()
+                            continue
+                        ka_tot_i, ka_type_i, ka_tgt_i = EntityTransformerPolicy.masked_kl_divergence(
+                            ref_logits.float(), logits.float(), mb_mask
+                        )
+                        ka_tot = ka_tot_i.mean()
+                        ka_type = ka_type_i.mean()
+                        ka_tgt = ka_tgt_i.mean()
+                        if kl_anchor_first_mb < 0.0:
+                            kl_anchor_first_mb = float(ka_tot.detach().item())
+                        ka_loss_term = kl_beta * ka_tot
+                    else:
+                        ka_tot = torch.zeros((), dtype=torch.float32, device=device)
+                        ka_type = torch.zeros((), dtype=torch.float32, device=device)
+                        ka_tgt = torch.zeros((), dtype=torch.float32, device=device)
+                        ka_loss_term = torch.zeros((), dtype=torch.float32, device=device)
+
                     loss = (
                         pi_loss
                         + cfg.value_coef * v_loss
                         + cfg.aux_coef * pl_loss
                         - cfg.entropy_coef * ent_bonus_term
+                        + ka_loss_term
                     ) / float(grad_accum)
                     _maybe_cuda_sync(device, timing_on)
                     t0 = time.perf_counter()
@@ -592,13 +632,24 @@ def ppo_update_step(
                 step_type_ent_sum += float(type_entropy.detach().item())
                 step_target_ent_sum += float(target_entropy.detach().item())
                 step_clip_sum += float(clip_frac.detach().item())
+                step_ka_total_sum += float(ka_tot.detach().item())
+                step_ka_type_sum += float(ka_type.detach().item())
+                step_ka_target_sum += float(ka_tgt.detach().item())
 
             t0 = time.perf_counter()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_norm_clip).item())
             t_optimizer += time.perf_counter() - t0
             local_bad = step_nonfinite or not all(
                 math.isfinite(x)
-                for x in (grad_norm, step_pi_sum, step_v_sum, step_pl_sum, step_ent_sum, step_kl_sum)
+                for x in (
+                    grad_norm,
+                    step_pi_sum,
+                    step_v_sum,
+                    step_pl_sum,
+                    step_ent_sum,
+                    step_kl_sum,
+                    step_ka_total_sum,
+                )
             )
             if _is_distributed(world_size):
                 t0 = time.perf_counter()
@@ -637,6 +688,9 @@ def ppo_update_step(
             tot_target_ent += step_target_ent_sum / grad_accum
             tot_clip += step_clip_sum / grad_accum
             tot_kl += global_step_kl
+            tot_kl_anchor_total += step_ka_total_sum / grad_accum
+            tot_kl_anchor_type += step_ka_type_sum / grad_accum
+            tot_kl_anchor_target += step_ka_target_sum / grad_accum
             tot_gnorm += grad_norm
             cond_ent_sum += step_ce_sum
             cond_ent_cnt += step_ce_cnt
@@ -697,6 +751,9 @@ def ppo_update_step(
         "type_entropy": tot_type_ent / denom,
         "target_entropy": tot_target_ent / denom,
         "clip_frac": tot_clip / denom,
+        "kl_anchor_total": tot_kl_anchor_total / denom,
+        "kl_anchor_type": tot_kl_anchor_type / denom,
+        "kl_anchor_target": tot_kl_anchor_target / denom,
         "t_backward": t_backward,
         "t_optimizer": t_optimizer,
         "t_ddp_sync": t_ddp_sync,
@@ -716,6 +773,8 @@ def ppo_update_step(
         "approx_kl": tot_kl / denom,
         "kl_pre_step_max": kl_pre_step_max,
         "kl_post_update": kl_post_update,
+        "kl_anchor_beta": kl_beta,
+        "kl_anchor_first_mb": max(0.0, kl_anchor_first_mb),
         "grad_norm": float("nan") if no_measure else (tot_gnorm / denom),
         "first_mb_ratio_max_err": max(0.0, first_mb_ratio_max_err),
         "global_adv_norm_mean": g_adv_mean,
@@ -930,6 +989,51 @@ def _load_init_from_weights(
     return {"init_from_name": path.name, "init_from_sha256": sha}
 
 
+_KL_ANCHOR_KEYS: frozenset[str] = frozenset({"coef", "hold_iters", "end_iters", "ref_ckpt"})
+
+
+def _validate_kl_anchor(kl_anchor: dict | None) -> dict[str, Any] | None:
+    if kl_anchor is None:
+        return None
+    if not isinstance(kl_anchor, dict):
+        raise TypeError(f"kl_anchor must be a dict or None, got {type(kl_anchor).__name__}")
+    unknown = sorted(set(kl_anchor) - _KL_ANCHOR_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown kl_anchor keys: {unknown}")
+    coef = float(kl_anchor.get("coef", 0.03))
+    hold_iters = int(kl_anchor.get("hold_iters", 25))
+    end_iters = int(kl_anchor.get("end_iters", 100))
+    ref_ckpt = kl_anchor.get("ref_ckpt")
+    if coef < 0.0:
+        raise ValueError(f"kl_anchor.coef must be >= 0, got {coef}")
+    if hold_iters < 0:
+        raise ValueError(f"kl_anchor.hold_iters must be >= 0, got {hold_iters}")
+    if end_iters < hold_iters:
+        raise ValueError(f"kl_anchor.end_iters ({end_iters}) must be >= hold_iters ({hold_iters})")
+    return {
+        "coef": coef,
+        "hold_iters": hold_iters,
+        "end_iters": end_iters,
+        "ref_ckpt": str(ref_ckpt) if ref_ckpt is not None else None,
+    }
+
+
+def _kl_anchor_coef(it: int, kl_anchor: dict | None) -> float:
+    """Hold `coef` for `it <= hold_iters`, linearly decay to 0.0 at `end_iters`, then stay 0.0."""
+    cfg = _validate_kl_anchor(kl_anchor)
+    if cfg is None or cfg["coef"] <= 0.0:
+        return 0.0
+    cur_it = int(it)
+    hold = int(cfg["hold_iters"])
+    end = int(cfg["end_iters"])
+    if cur_it <= hold:
+        return float(cfg["coef"])
+    if cur_it >= end or end <= hold:
+        return 0.0
+    frac = float(end - cur_it) / float(end - hold)
+    return float(cfg["coef"] * frac)
+
+
 def _write_run_manifest(
     run_dir: Path,
     model_cfg: ModelConfig,
@@ -1142,6 +1246,40 @@ def run_training(
                 flush=True,
             )
 
+    kl_anchor_cfg = _validate_kl_anchor(train_cfg.kl_anchor)
+    ref_model: EntityTransformerPolicy | None = None
+    same_init_and_ref = False
+    if kl_anchor_cfg is not None:
+        ref_ckpt_str = kl_anchor_cfg["ref_ckpt"] or train_cfg.init_from
+        if not ref_ckpt_str:
+            raise ValueError("kl_anchor requires either kl_anchor['ref_ckpt'] or init_from")
+        ref_model = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(device)
+        ref_info = _load_init_from_weights(Path(ref_ckpt_str), ref_model, model_cfg, device)
+        ref_model.eval()
+        for p in ref_model.parameters():
+            p.requires_grad_(False)
+        manifest_extra.update(
+            {
+                "kl_anchor_coef": kl_anchor_cfg["coef"],
+                "kl_anchor_hold_iters": kl_anchor_cfg["hold_iters"],
+                "kl_anchor_end_iters": kl_anchor_cfg["end_iters"],
+                "kl_anchor_ref_name": ref_info["init_from_name"],
+                "kl_anchor_ref_sha256": ref_info["init_from_sha256"],
+            }
+        )
+        same_init_and_ref = (
+            (not resumed_from_ckpt)
+            and bool(manifest_extra.get("init_from_sha256"))
+            and manifest_extra.get("init_from_sha256") == ref_info["init_from_sha256"]
+        )
+        if rank == 0:
+            print(
+                f"[ppo_train] Loaded frozen KL anchor ref {ref_info['init_from_name']} "
+                f"(sha256={ref_info['init_from_sha256'][:12]}, coef={kl_anchor_cfg['coef']}, "
+                f"hold={kl_anchor_cfg['hold_iters']}, end={kl_anchor_cfg['end_iters']})",
+                flush=True,
+            )
+
     if rank == 0:
         _write_run_manifest(
             run_dir,
@@ -1329,6 +1467,7 @@ def run_training(
             current_lr = _scheduled_lr(it, train_cfg)
             for pg in optimizer.param_groups:
                 pg["lr"] = current_lr
+            kl_beta = _kl_anchor_coef(it, kl_anchor_cfg)
 
             t_upd0 = time.perf_counter()
             upd = ppo_update_step(
@@ -1342,8 +1481,23 @@ def run_training(
                 world_size=world_size,
                 stop_flag_fn=lambda: stop_requested["flag"],
                 iteration=it,
+                ref_model=ref_model,
+                kl_anchor_beta=kl_beta,
             )
             t_upd = time.perf_counter() - t_upd0
+
+            # Startup zero-update self-check when init_from and kl_anchor ref share the same checkpoint
+            if (
+                it == 1
+                and same_init_and_ref
+                and kl_beta > 0.0
+                and upd["opt_steps"] > 0.0
+                and upd["kl_anchor_first_mb"] >= 1e-6
+            ):
+                raise RuntimeError(
+                    f"Zero-update KL anchor parity check failed at iter 1: "
+                    f"kl_anchor_first_mb={upd['kl_anchor_first_mb']:.3e} >= 1e-6"
+                )
 
             # If stopped cleanly by signal before any optimizer step ran, do not log zeroed metrics or advance
             # iter. (A KL-breaker abort on the first minibatch also has opt_steps == 0 but is a real, logged

@@ -386,6 +386,68 @@ class EntityTransformerPolicy(nn.Module):
         return type_ent, cond_ent
 
     @classmethod
+    def masked_kl_divergence(
+        cls,
+        ref_logits: torch.Tensor,
+        cur_logits: torch.Tensor,
+        mask_bool: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact forward KL D_KL(pi_ref || pi_cur) over legal 245 actions plus type/target decomposition.
+
+        Applies masked `F.log_softmax` over all 245 legal actions in FP32 FIRST so unnormalized
+        `type_logits` offsets from `_factor_logits` cancel identically (Review Focus 1).
+        Returns `(kl_total, kl_type, kl_target)` FP32 `[B]` tensors satisfying
+        `kl_total == kl_type + kl_target` and `>= 0`, with finite gradients w.r.t. `cur_logits`.
+        """
+        with torch.amp.autocast(device_type=cur_logits.device.type, enabled=False):
+            mask_b = mask_bool.bool()
+            has_any = mask_b.any(dim=-1, keepdim=True)
+            ref_f = ref_logits.float()
+            cur_f = cur_logits.float()
+            fill = torch.full_like(cur_f, cls.MASK_FILL)
+            zeros = torch.zeros_like(cur_f)
+
+            ref_safe = torch.where(has_any, torch.where(mask_b, ref_f, fill), zeros)
+            cur_safe = torch.where(has_any, torch.where(mask_b, cur_f, fill), zeros)
+
+            log_p_ref = F.log_softmax(ref_safe, dim=-1)
+            log_p_cur = F.log_softmax(cur_safe, dim=-1)
+            p_ref = torch.where(mask_b, log_p_ref.exp(), zeros)
+
+            diff_all = torch.where(mask_b, log_p_ref - log_p_cur, zeros)
+            kl_total = (p_ref * diff_all).sum(dim=-1).clamp_min(0.0)
+
+            bsz = cur_f.shape[0]
+            zero_b = torch.zeros(bsz, dtype=torch.float32, device=cur_f.device)
+            kl_type = torch.zeros(bsz, dtype=torch.float32, device=cur_f.device)
+            kl_target = torch.zeros(bsz, dtype=torch.float32, device=cur_f.device)
+
+            for start, end in cls.ACTION_GROUPS:
+                g_mask = mask_b[:, start:end]
+                has_g = g_mask.any(dim=-1)
+                g_fill = fill[:, start:end]
+                g_zeros = zeros[:, start:end]
+
+                ref_g_safe = torch.where(has_g.unsqueeze(-1), torch.where(g_mask, log_p_ref[:, start:end], g_fill), g_zeros)
+                cur_g_safe = torch.where(has_g.unsqueeze(-1), torch.where(g_mask, log_p_cur[:, start:end], g_fill), g_zeros)
+                log_p_ref_g = torch.where(has_g, torch.logsumexp(ref_g_safe, dim=-1), zero_b)
+                log_p_cur_g = torch.where(has_g, torch.logsumexp(cur_g_safe, dim=-1), zero_b)
+
+                p_ref_slice = p_ref[:, start:end]
+                p_ref_g = p_ref_slice.sum(dim=-1)
+                kl_type = kl_type + torch.where(has_g, p_ref_g * (log_p_ref_g - log_p_cur_g), zero_b)
+
+                diff_cond = (log_p_ref[:, start:end] - log_p_ref_g.unsqueeze(-1)) - (
+                    log_p_cur[:, start:end] - log_p_cur_g.unsqueeze(-1)
+                )
+                diff_cond = torch.where(g_mask, diff_cond, g_zeros)
+                kl_target = kl_target + (p_ref_slice * diff_cond).sum(dim=-1)
+
+            kl_type = kl_type.clamp_min(0.0)
+            kl_target = kl_target.clamp_min(0.0)
+            return kl_total, kl_type, kl_target
+
+    @classmethod
     def hierarchical_argmax(cls, logits: torch.Tensor, mask_bool: torch.Tensor) -> torch.Tensor:
         """Select action type with highest total probability, then argmax legal target within that type."""
         mask_b = mask_bool.bool()
