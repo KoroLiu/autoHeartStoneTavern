@@ -56,6 +56,17 @@ def mean_ci(
         sums = arr
         counts = np.ones(n, dtype=np.float64)
 
+    if cluster is not None and n_clusters < 2:
+        # Inter-cluster variance cannot be estimated from a single cluster/table.
+        return {
+            "mean": point,
+            "lo": None,
+            "hi": None,
+            "n": n,
+            "n_clusters": n_clusters,
+            "ci_defined": False,
+        }
+
     if n_clusters == 1 or np.all(arr == arr[0]):
         return {
             "mean": point,
@@ -63,6 +74,7 @@ def mean_ci(
             "hi": point,
             "n": n,
             "n_clusters": n_clusters,
+            "ci_defined": True,
         }
 
     rng = np.random.default_rng(rng_seed)
@@ -86,6 +98,7 @@ def mean_ci(
         "hi": float(hi),
         "n": n,
         "n_clusters": n_clusters,
+        "ci_defined": True,
     }
 
 
@@ -109,6 +122,7 @@ def paired_diff_ci(
         "hi": res["hi"],
         "n": res["n"],
         "n_clusters": res["n_clusters"],
+        "ci_defined": res["ci_defined"],
     }
 
 

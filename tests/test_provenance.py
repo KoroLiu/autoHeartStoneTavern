@@ -82,7 +82,9 @@ def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_te
                 "rel_path_with_host": Path("runs") / raw_host / "out",
                 "host_note": f"running on {raw_host}",
                 "remote_url": "https://opaque-url-tok@example.org/repo.git",
-                "eval_endpoint": "https://example.org/eval?access_token=opaque-qtok&mode=fast",
+                "eval_endpoint": "https://example.org/eval?access_token=opaque-qtok&X-Amz-Signature=amzsig123&sig=s123&mode=fast#access_to%6Ben=fragtok",
+                "ip_v4_endpoint": "https://" + ".".join(("192", "0", "2", "10")) + "/eval",
+                "ip_v6_endpoint": "https://[2001:db8::1]/eval",
                 "file_uri_posix": "file:///srv/secret/run",
                 "file_uri_win": "file:///X:/secret/run",
                 "gh_pat": pat_val,
@@ -96,6 +98,7 @@ def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_te
         extra={"api_token": "audit-marker", "win_path": win_drive, "https_ok": "https://example.org/docs"},
     )
     dumped = json.dumps(m)
+    ipv4_str = ".".join(("192", "0", "2", "10"))
     for forbidden in (
         "secret-token-xyz",
         "camel-token-999",
@@ -104,6 +107,11 @@ def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_te
         "audit-marker",
         "opaque-url-tok",
         "opaque-qtok",
+        "amzsig123",
+        "s123",
+        "fragtok",
+        ipv4_str,
+        "2001:db8::1",
         "file:///srv/secret/run",
         "file:///X:/secret/run",
         pat_val,
@@ -115,6 +123,7 @@ def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_te
         raw_host,
     ):
         assert forbidden not in dumped
+    assert m["sim_version"].startswith("37.0.2")
     assert m["model_cfg"]["text_model"] == "BAAI/bge-small-en-v1.5"
     assert m["extra"]["https_ok"] == "https://example.org/docs"
     assert m["train_cfg"]["vps_token"] == "[REDACTED]"
@@ -128,6 +137,8 @@ def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_te
     assert m["train_cfg"]["nested"]["remote_url"] == "[REDACTED]"
     assert "mode=fast" in m["train_cfg"]["nested"]["eval_endpoint"]
     assert "REDACTED" in m["train_cfg"]["nested"]["eval_endpoint"]
+    assert m["train_cfg"]["nested"]["ip_v4_endpoint"] == "https://<REDACTED_IP>/eval"
+    assert m["train_cfg"]["nested"]["ip_v6_endpoint"] == "https://[<REDACTED_IP>]/eval"
     assert m["train_cfg"]["nested"]["file_uri_posix"] == "<REDACTED_PATH>"
     assert m["train_cfg"]["nested"]["file_uri_win"] == "<REDACTED_PATH>"
     assert m["train_cfg"]["nested"]["gh_pat"] == "[REDACTED]"

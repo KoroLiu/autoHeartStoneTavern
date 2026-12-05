@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import numpy as np
 import taverngym
@@ -23,7 +24,7 @@ from autotavern_rl.model import EntityTransformerPolicy
 
 _SAFE_KEYS = frozenset({"hostname_hash", "sim_source_hash", "sim_catalog_sha256", "sha256"})
 _SENSITIVE_KEY_RE = re.compile(
-    r"(?:token|secret|password|passwd|api_?key|authorization|auth|credential|cookie|private_?key|bearer|hostname)",
+    r"(?:token|secret|password|passwd|api_?key|authorization|auth|credential|cookie|private_?key|bearer|hostname|signature|(?:^|[_-])sig(?:$|[_-]))",
     re.IGNORECASE,
 )
 _SECRET_VALUE_RE = re.compile(
@@ -39,6 +40,36 @@ _LOCAL_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_QUERY_PARAM_RE = re.compile(r"([?&#])([^=&#\s]+)=([^&#\s]*)")
+_IPV4_CANDIDATE_RE = re.compile(r"(?<![0-9.])\d{1,3}(?:\.\d{1,3}){3}(?![0-9.])")
+_IPV6_CANDIDATE_RE = re.compile(r"\[([0-9A-Fa-f:]+)\]|(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")
+
+
+def _is_sensitive_key(key: str) -> bool:
+    decoded = unquote(key)
+    return decoded not in _SAFE_KEYS and bool(_SENSITIVE_KEY_RE.search(decoded))
+
+
+def _redact_ips(val: str) -> str:
+    def _repl_v4(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        try:
+            ipaddress.IPv4Address(tok)
+            return "<REDACTED_IP>"
+        except ValueError:
+            return tok
+
+    def _repl_v6(match: re.Match[str]) -> str:
+        raw = match.group(1) if match.group(1) is not None else match.group(0)
+        if ":" not in raw:
+            return match.group(0)
+        try:
+            ipaddress.IPv6Address(raw)
+            return "[<REDACTED_IP>]" if match.group(1) is not None else "<REDACTED_IP>"
+        except ValueError:
+            return match.group(0)
+
+    val = _IPV4_CANDIDATE_RE.sub(_repl_v4, val)
+    return _IPV6_CANDIDATE_RE.sub(_repl_v6, val)
 
 
 def _redact_hostname(val: str, raw_hostname: str) -> str:
@@ -50,11 +81,29 @@ def _redact_hostname(val: str, raw_hostname: str) -> str:
     return re.sub(rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])", "<REDACTED_HOST>", val, flags=re.IGNORECASE)
 
 
+def _sanitize_param_blob(blob: str) -> tuple[str, bool]:
+    """Sanitize a URL query or fragment string, decoding percent-encoded keys before matching."""
+    if "=" not in blob:
+        return blob, False
+    pairs = parse_qsl(blob, keep_blank_values=True)
+    if not pairs:
+        return blob, False
+    changed = False
+    clean_pairs: list[tuple[str, str]] = []
+    for k, v in pairs:
+        if _is_sensitive_key(k):
+            clean_pairs.append((k, "REDACTED"))
+            changed = True
+        else:
+            clean_pairs.append((k, v))
+    return (urlencode(clean_pairs) if changed else blob), changed
+
+
 def _sanitize_url_query(val: str) -> str:
     def _repl(match: re.Match[str]) -> str:
-        sep, k, v = match.group(1), match.group(2), match.group(3)
-        if k not in _SAFE_KEYS and _SENSITIVE_KEY_RE.search(k):
-            return f"{sep}{k}=[REDACTED]"
+        sep, k = match.group(1), match.group(2)
+        if _is_sensitive_key(k):
+            return f"{sep}{unquote(k)}=REDACTED"
         return match.group(0)
 
     if "://" in val:
@@ -64,18 +113,10 @@ def _sanitize_url_query(val: str) -> str:
                 return "<REDACTED_PATH>"
             if parts.username is not None or parts.password is not None:
                 return "[REDACTED]"
-            if parts.query:
-                pairs = parse_qsl(parts.query, keep_blank_values=True)
-                changed = False
-                clean_pairs: list[tuple[str, str]] = []
-                for k, v in pairs:
-                    if k not in _SAFE_KEYS and _SENSITIVE_KEY_RE.search(k):
-                        clean_pairs.append((k, "REDACTED"))
-                        changed = True
-                    else:
-                        clean_pairs.append((k, v))
-                if changed:
-                    val = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(clean_pairs), parts.fragment))
+            new_q, q_changed = _sanitize_param_blob(parts.query)
+            new_f, f_changed = _sanitize_param_blob(parts.fragment)
+            if q_changed or f_changed:
+                val = urlunsplit((parts.scheme, parts.netloc, parts.path, new_q, new_f))
         except ValueError:
             pass
     return _URL_QUERY_PARAM_RE.sub(_repl, val)
@@ -87,6 +128,7 @@ def _sanitize_string(val: str, *, raw_hostname: str = "") -> str:
     if val.startswith("/") or _LOCAL_PATH_RE.search(val):
         return "<REDACTED_PATH>"
     cleaned = _sanitize_url_query(val)
+    cleaned = _redact_ips(cleaned)
     return _redact_hostname(cleaned, raw_hostname)
 
 
@@ -102,7 +144,7 @@ def _sanitize_value(obj: Any, *, key: str | None = None, raw_hostname: str = "")
     Sensitive keys retain their key name with value replaced by `"[REDACTED]"`; colliding
     sanitized mapping keys are disambiguated (`<key>#2`, ...) so entries are never overwritten.
     """
-    if key is not None and key not in _SAFE_KEYS and _SENSITIVE_KEY_RE.search(key):
+    if key is not None and _is_sensitive_key(key):
         return "[REDACTED]"
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj

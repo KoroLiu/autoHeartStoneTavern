@@ -341,9 +341,19 @@ def test_macro_vs_micro_accuracy_distinguished_on_unbalanced_scenarios(tmp_path,
 
 
 def test_colliding_output_paths_rejected(tmp_path, tiny_model, tiny_adapter):
+    import os
+
     same = tmp_path / "same.jsonl"
-    with pytest.raises(ValueError, match="distinct"):
+    with pytest.raises(ValueError, match="collision"):
         evaluate_tavernbench(tiny_model, tiny_adapter, tmp_path, out_answers=same, out_items=same)
+
+    f1 = tmp_path / "orig.jsonl"
+    f1.write_text("keep", encoding="utf-8")
+    f2 = tmp_path / "hardlink.jsonl"
+    os.link(f1, f2)
+    with pytest.raises(ValueError, match="collision"):
+        evaluate_tavernbench(tiny_model, tiny_adapter, tmp_path, out_answers=f1, out_items=f2)
+    assert f1.read_text(encoding="utf-8") == "keep"
 
 
 def test_seat_read_from_row_for_value_tasks(monkeypatch, tiny_model, tiny_adapter):

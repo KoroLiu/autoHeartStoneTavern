@@ -38,7 +38,16 @@ def test_cluster_bootstrap_wider_than_iid_for_correlated_seats():
     assert paired["mean_diff"] == pytest.approx(0.3, abs=1e-6)
     iid = mean_ci(a)
     clu = mean_ci(a, cluster=tables)
+    assert clu["ci_defined"] is True
     assert (clu["hi"] - clu["lo"]) > 1.5 * (iid["hi"] - iid["lo"])
+
+
+def test_single_cluster_marks_ci_undefined():
+    r = mean_ci(np.array([1.0, 4.0, 7.0, 8.0]), cluster=np.array([0, 0, 0, 0]))
+    assert r["mean"] == pytest.approx(5.0)
+    assert r["n"] == 4 and r["n_clusters"] == 1
+    assert r["ci_defined"] is False
+    assert r["lo"] is None and r["hi"] is None
 
 
 def test_mcnemar_counts_and_symmetry():

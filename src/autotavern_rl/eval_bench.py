@@ -56,6 +56,25 @@ def _resolve_opponent_seat(state_json: str, seat: int) -> tuple[int, str]:
     return (1 if seat == 0 else 0), "default_fallback"
 
 
+def _assert_distinct_output_paths(named_paths: list[tuple[str, Path | None]]) -> None:
+    """Reject duplicate output targets, including symlinks and existing hardlinks."""
+    seen: list[tuple[str, Path, Path]] = []
+    for name, path in named_paths:
+        if path is None:
+            continue
+        resolved = path.resolve()
+        for prev_name, prev_path, prev_resolved in seen:
+            same = resolved == prev_resolved
+            if not same and path.exists() and prev_path.exists():
+                try:
+                    same = path.samefile(prev_path)
+                except OSError:
+                    same = False
+            if same:
+                raise ValueError(f"Output path collision between {prev_name} and {name}: {path}")
+        seen.append((name, path, resolved))
+
+
 def _load_tavernbench_modules(bench_root: Path):
     root_str = str(bench_root.resolve())
     if root_str not in sys.path:
@@ -419,8 +438,7 @@ def evaluate_tavernbench(
         raise ValueError(f"Unsupported mode: {mode!r} (expected 'network' or 'lookahead')")
     if value_readout not in ("scalar", "placement"):
         raise ValueError(f"Unsupported value_readout: {value_readout!r} (expected 'scalar' or 'placement')")
-    if out_answers is not None and out_items is not None and out_answers.resolve() == out_items.resolve():
-        raise ValueError(f"out_answers and out_items must point to distinct files: {out_answers}")
+    _assert_distinct_output_paths([("out_answers", out_answers), ("out_items", out_items)])
 
     tb_engine, tb_score = _load_tavernbench_modules(bench_root)
     set_dir = bench_root / "data" / split
@@ -889,16 +907,9 @@ def main(argv: list[str] | None = None) -> None:
             if args.out_items
             else (out_json_path.with_suffix(".items.jsonl") if out_json_path else None)
         )
-        named_outputs = [
-            (name, p.resolve())
-            for name, p in (("--out-json", out_json_path), ("out_answers", out_ans), ("--out-items", out_items))
-            if p is not None
-        ]
-        seen_paths: dict[Path, str] = {}
-        for name, resolved in named_outputs:
-            if resolved in seen_paths:
-                raise ValueError(f"Output path collision between {seen_paths[resolved]} and {name}: {resolved}")
-            seen_paths[resolved] = name
+        _assert_distinct_output_paths(
+            [("--out-json", out_json_path), ("out_answers", out_ans), ("--out-items", out_items)]
+        )
         res["tavernbench"] = evaluate_tavernbench(
             model,
             adapter,
