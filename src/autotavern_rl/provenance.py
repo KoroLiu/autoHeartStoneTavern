@@ -20,39 +20,60 @@ import taverngym
 
 from autotavern_rl.model import EntityTransformerPolicy
 
+_SAFE_KEYS = frozenset({"hostname_hash", "sim_source_hash", "sim_catalog_sha256", "sha256"})
 _SENSITIVE_KEY_RE = re.compile(
-    r"(?:^|_)(?:token|secret|password|passwd|api_?key|auth|credential|cookie|private_?key|hostname)(?:$|_)",
+    r"(?:token|secret|password|passwd|api_?key|authorization|auth|credential|cookie|private_?key|bearer|hostname)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?:\bBearer\s+\S+|\bgh[pousr]_[A-Za-z0-9_]+|\bsk-[A-Za-z0-9_-]{8,}|://[^/\s:@]+:[^/\s@]+@)",
     re.IGNORECASE,
 )
 _LOCAL_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s]+|\\\\[^\\]+\\)",
+    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*|"
+    r"\\\\[^\\\s]+\\[^\s\"']*|"
+    r"(?<![A-Za-z0-9._:/-])/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]*)+)",
 )
+
+
+def _sanitize_string(val: str, *, raw_hostname: str = "") -> str:
+    if _SECRET_VALUE_RE.search(val):
+        return "[REDACTED]"
+    if val.startswith("/") or _LOCAL_PATH_RE.search(val):
+        return "<REDACTED_PATH>"
+    if raw_hostname and len(raw_hostname) >= 3 and raw_hostname in val:
+        return val.replace(raw_hostname, "<REDACTED_HOST>")
+    return val
+
+
+def _sanitize_key(key: Any, *, raw_hostname: str = "") -> str:
+    if isinstance(key, Path):
+        return "<REDACTED_PATH>" if key.is_absolute() else str(key)
+    return _sanitize_string(str(key), raw_hostname=raw_hostname)
 
 
 def _sanitize_value(obj: Any, *, key: str | None = None, raw_hostname: str = "") -> Any:
     """Recursively redact secrets, raw hostnames, and absolute local paths before writing a manifest."""
-    if key is not None and key != "hostname_hash" and _SENSITIVE_KEY_RE.search(key):
+    if key is not None and key not in _SAFE_KEYS and _SENSITIVE_KEY_RE.search(key):
         return "[REDACTED]"
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if isinstance(obj, Path):
         return "<REDACTED_PATH>" if obj.is_absolute() else str(obj)
     if isinstance(obj, str):
-        if _LOCAL_PATH_RE.search(obj):
-            return "<REDACTED_PATH>"
-        if raw_hostname and len(raw_hostname) >= 3 and raw_hostname in obj:
-            return obj.replace(raw_hostname, "<REDACTED_HOST>")
-        return obj
+        return _sanitize_string(obj, raw_hostname=raw_hostname)
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         obj = dataclasses.asdict(obj)
     if isinstance(obj, Mapping):
-        return {
-            str(k): _sanitize_value(v, key=str(k), raw_hostname=raw_hostname)
-            for k, v in obj.items()
-        }
+        out: dict[str, Any] = {}
+        for raw_k, v in obj.items():
+            raw_k_str = str(raw_k)
+            clean_k = _sanitize_key(raw_k, raw_hostname=raw_hostname)
+            out[clean_k] = _sanitize_value(v, key=raw_k_str, raw_hostname=raw_hostname)
+        return out
     if isinstance(obj, (list, tuple)):
         return [_sanitize_value(v, raw_hostname=raw_hostname) for v in obj]
-    return str(obj)
+    return _sanitize_string(str(obj), raw_hostname=raw_hostname)
 
 
 def text_emb_report(model: EntityTransformerPolicy) -> dict[str, Any]:
@@ -73,16 +94,18 @@ def text_emb_report(model: EntityTransformerPolicy) -> dict[str, Any]:
     }
 
 
-def _default_repo_dir() -> Path:
+def _default_repo_dir() -> Path | None:
     here = Path(__file__).resolve()
     for parent in here.parents:
         if (parent / ".git").exists():
             return parent
-    return Path.cwd()
+    return None
 
 
 def _git_info(repo_dir: Path | None = None) -> tuple[str, bool | None]:
-    cwd = repo_dir or _default_repo_dir()
+    cwd = repo_dir if repo_dir is not None else _default_repo_dir()
+    if cwd is None:
+        return "unknown", None
     commit = "unknown"
     dirty: bool | None = None
     try:

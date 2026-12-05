@@ -233,6 +233,47 @@ def test_engine_combat_preserves_legacy_opponent_while_lookahead_uses_next_oppon
     assert rec_o1["opponent_source"] == "next_opponent"
 
 
+def test_lookahead_tie_breaker_records_dmg_taken(tiny_model, tiny_adapter):
+    players = [{"board": []} for _ in range(8)]
+    players[0] = {"board": [], "next_opponent": 1}
+    state_str = json.dumps({"players": players})
+
+    class _FakeGame:
+        def copy(self):
+            return self
+
+    previews = iter(
+        [
+            {"win": 0.5, "tie": 0.0, "loss": 0.5, "dmg_taken": 6.0},
+            {"win": 0.5, "tie": 0.0, "loss": 0.5, "dmg_taken": 2.0},
+        ]
+    )
+    fake_engine = SimpleNamespace(
+        from_state=lambda s: _FakeGame(),
+        apply_ops=lambda g, ops: True,
+        preview=lambda g, a=0, b=1, n=256: next(previews),
+    )
+
+    ans, rec = _answer_state_task_with_record(
+        "O1",
+        {
+            "id": "O1-tie",
+            "state": state_str,
+            "options": [{"ops": [], "answer": "high_dmg"}, {"ops": [], "answer": "low_dmg"}],
+        },
+        tiny_model,
+        tiny_adapter,
+        torch.device("cpu"),
+        fake_engine,
+        mode="lookahead",
+        lookahead_sims=16,
+    )
+    assert ans == {"answer": "low_dmg"}
+    assert rec["scores"] == [0.0, 0.0]
+    assert rec["dmg_taken"] == [6.0, 2.0]
+    assert rec["n_ties"] == 0
+
+
 def test_seat_read_from_row_for_value_tasks(monkeypatch, tiny_model, tiny_adapter):
     called_seats: set[int] = set()
 

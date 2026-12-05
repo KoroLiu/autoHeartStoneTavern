@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import socket
 
+from autotavern_rl import provenance
 from autotavern_rl.provenance import build_manifest, text_emb_report, write_manifest
 
 
@@ -60,17 +61,22 @@ def test_manifest_has_sim_version_and_no_raw_hostname(tiny_model_zero_text):
 def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_text):
     raw_host = socket.gethostname()
     posix_home = "/" + "home" + "/example/private/runs"
+    posix_srv = "/srv/runs/private"
     win_drive = "X:" + "\\example\\data"
     m = build_manifest(
         kind="train",
-        model_cfg={"d_model": 32},
+        model_cfg={"d_model": 32, "text_model": "BAAI/bge-small-en-v1.5"},
         train_cfg={
             "lr": 1e-4,
             "vps_token": "secret-token-xyz",
+            "accessToken": "camel-token-999",
+            "Authorization": "opaque-auth-hdr",
             "nested": {
                 "api_key": "audit-key-123",
                 "local_dir": posix_home,
+                "srv_dir": posix_srv,
                 "host_note": f"running on {raw_host}",
+                posix_srv: "mapped-val",
             },
         },
         model=tiny_model_zero_text,
@@ -79,18 +85,43 @@ def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_te
         extra={"api_token": "audit-marker", "win_path": win_drive},
     )
     dumped = json.dumps(m)
-    assert "secret-token-xyz" not in dumped
-    assert "audit-key-123" not in dumped
-    assert "audit-marker" not in dumped
-    assert "example/private" not in dumped
-    assert "example\\\\data" not in dumped
-    assert raw_host not in dumped
+    for forbidden in (
+        "secret-token-xyz",
+        "camel-token-999",
+        "opaque-auth-hdr",
+        "audit-key-123",
+        "audit-marker",
+        "example/private",
+        "/srv/runs/private",
+        "example\\\\data",
+        raw_host,
+    ):
+        assert forbidden not in dumped
+    assert m["model_cfg"]["text_model"] == "BAAI/bge-small-en-v1.5"
     assert m["train_cfg"]["vps_token"] == "[REDACTED]"
+    assert m["train_cfg"]["accessToken"] == "[REDACTED]"
+    assert m["train_cfg"]["Authorization"] == "[REDACTED]"
     assert m["train_cfg"]["nested"]["api_key"] == "[REDACTED]"
     assert m["train_cfg"]["nested"]["local_dir"] == "<REDACTED_PATH>"
+    assert m["train_cfg"]["nested"]["srv_dir"] == "<REDACTED_PATH>"
+    assert "<REDACTED_PATH>" in m["train_cfg"]["nested"]
     assert m["extra"]["api_token"] == "[REDACTED]"
     assert m["extra"]["win_path"] == "<REDACTED_PATH>"
     assert len(m["hostname_hash"]) == 12
+
+
+def test_git_info_returns_unknown_when_no_package_git_repo(monkeypatch, tiny_model_zero_text):
+    monkeypatch.setattr(provenance, "_default_repo_dir", lambda: None)
+    m = build_manifest(
+        kind="eval",
+        model_cfg={},
+        train_cfg=None,
+        model=tiny_model_zero_text,
+        seedset=40_000,
+        n_gpus=0,
+    )
+    assert m["git_commit"] == "unknown"
+    assert m["git_dirty"] is None
 
 
 def test_write_manifest_is_atomic_and_valid_json(tmp_path, tiny_model_zero_text):

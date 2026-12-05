@@ -220,6 +220,7 @@ def _answer_state_task_with_record(
         best_ans = st_row["options"][0]["answer"]
         best_key: tuple[float, ...] | None = None
         scores_opt: list[float | None] = []
+        dmg_taken_opt: list[float | None] = []
         valid_keys: list[tuple[float, ...]] = []
         n_applied = 0
         for opt in st_row["options"]:
@@ -227,13 +228,17 @@ def _answer_state_task_with_record(
             ok = tb_engine.apply_ops(g_copy, opt["ops"])
             if not ok:
                 scores_opt.append(None)
+                if use_lookahead:
+                    dmg_taken_opt.append(None)
                 continue
             n_applied += 1
             if use_lookahead:
                 pv = tb_engine.preview(g_copy, a=seat, b=opp_seat, n=lookahead_sims)
                 primary = float(pv["win"] - pv["loss"])
-                key: tuple[float, ...] = (primary, -float(pv["dmg_taken"]))
+                dmg = float(pv["dmg_taken"])
+                key: tuple[float, ...] = (primary, -dmg)
                 scores_opt.append(primary)
+                dmg_taken_opt.append(dmg)
             else:
                 v = _state_score(model, g_copy, seat, adapter, device, value_readout=value_readout)
                 key = (v,)
@@ -260,6 +265,7 @@ def _answer_state_task_with_record(
             "lookahead": use_lookahead,
         }
         if use_lookahead:
+            rec["dmg_taken"] = dmg_taken_opt
             rec["opponent_seat"] = opp_seat
             rec["opponent_source"] = opp_source
         return ans_obj, rec
@@ -273,6 +279,7 @@ def _answer_state_task_with_record(
         best_i = 0
         best_key = None
         scores = []
+        dmg_taken_perm: list[float] = []
         valid_keys = []
         for i, perm in enumerate(st_row["perms"]):
             st_copy = json.loads(st_row["state"])
@@ -281,8 +288,10 @@ def _answer_state_task_with_record(
             if use_lookahead:
                 pv = tb_engine.preview(g, a=seat, b=opp_seat, n=lookahead_sims)
                 primary = float(pv["win"] - pv["loss"])
-                key = (primary, -float(pv["dmg_taken"]))
+                dmg = float(pv["dmg_taken"])
+                key = (primary, -dmg)
                 scores.append(primary)
+                dmg_taken_perm.append(dmg)
             else:
                 v = _state_score(model, g, seat, adapter, device, value_readout=value_readout)
                 key = (v,)
@@ -309,6 +318,7 @@ def _answer_state_task_with_record(
             "lookahead": use_lookahead,
         }
         if use_lookahead:
+            rec["dmg_taken"] = dmg_taken_perm
             rec["opponent_seat"] = opp_seat
             rec["opponent_source"] = opp_source
         return ans_obj, rec
