@@ -28,3 +28,9 @@
 ## Stage 2B B2（Codex 审阅 2026-12-05，`docs/audits/2026-12-05_codex_stage2b_b2.md`）
 
 - **[P2] `masked_kl_divergence` 三项独立 FP32 求和与截断**：`src/autotavern_rl/model.py` `EntityTransformerPolicy.masked_kl_divergence` 分别计算 245 项 `kl_total` 与各组 `kl_type` / `kl_target` 并各自 `clamp_min(0.0)`，FP32 舍入下三者满足 `< 1e-5` 数值恒等而非逐位相等。当前按计划单测 `atol=1e-5` 已验证；如后续需要严格逐位相等，可由 `kl_type + kl_target` 构造返回总值并保留直接 245 项 KL 做数值对照。
+
+## GPU Dashboard 可视化（Codex 审阅 2026-12-05，`docs/audits/2026-12-05_codex_gpu_dashboard.md`）
+
+- **[P2] 异构多卡主机上 CUDA 序号与 NVML 物理序号映射**：`src/autotavern_rl/resource_monitor.py` `resolve_rank_gpu_id`。当前按 `CUDA_VISIBLE_DEVICES` 整数列表与 `device.index` 映射，在同构 8× RTX 4090（node01）上与 NVML 物理索引一致；若未来迁移到异构卡且未设 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 的机器，可用 `torch.cuda.get_device_properties(idx).uuid` 与 NVML UUID 精确匹配。
+- **[P2] 新版静态 HTML 的 GPU 链接通过 `onclick` 透传 `?key=`**：`src/autotavern_rl/dashboard.py` `_render_gpu_monitor_section` / `render_dashboard_html`。右键新标签打开或禁 JS 时会丢 query string（接收端动态生成的链接与索引页已直接将 `?key=` 编入 `href`）；后续可在接收端伺服静态 HTML 时统一补写 `?key=`。
+- **[P2] 旧 HTML 注入定位依赖字符串匹配**：`scripts/dashboard_receiver.py` `_inject_gpu_into_legacy_html`。当前匹配本项目标准模板的 `id="gpu-monitor-section"`、`</head>`、`<section class="grid">`；如需兼容自定义第三方模板，可改用 `html.parser` 定位。
