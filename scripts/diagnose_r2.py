@@ -170,8 +170,10 @@ def _analyze_policy_map_multi_action(
         probsum_ans = json.loads(best_prob_key)
 
         lbl = labels[tid]
-        ok_argmax = bool(tb_score.score_item(lbl, json.dumps({"answer": argmax_ans}))[0])
-        ok_probsum = bool(tb_score.score_item(lbl, json.dumps({"answer": probsum_ans}))[0])
+        row_argmax = {"id": tid, "response": json.dumps({"answer": argmax_ans}), "error": None}
+        row_probsum = {"id": tid, "response": json.dumps({"answer": probsum_ans}), "error": None}
+        ok_argmax = bool(tb_score.score_answer(lbl, row_argmax)[0])
+        ok_probsum = bool(tb_score.score_answer(lbl, row_probsum)[0])
         argmax_correct += int(ok_argmax)
         probsum_correct += int(ok_probsum)
 

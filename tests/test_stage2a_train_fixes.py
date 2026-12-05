@@ -341,17 +341,9 @@ def test_action_filter_counts_cap_hits():
     assert af.cap_hits == 3
 
 
-@pytest.mark.parametrize(
-    "field_name,field_value",
-    [
-        ("opponent_mix", {"bots": 0.5, "snapshots": 0.5}),
-        ("kl_anchor", {"coef": 0.1}),
-        ("init_from", "some_ckpt.pt"),
-    ],
-)
-def test_reserved_stage2b_fields_raise(tmp_path, tiny_model_cfg, field_name, field_value):
-    cfg = TrainConfig(**{field_name: field_value})
-    with pytest.raises(NotImplementedError, match="Stage 2B"):
+def test_reserved_stage2c_library_field_raises(tmp_path, tiny_model_cfg):
+    cfg = TrainConfig(opponent_mix={"learners": 2, "snapshots": 2, "bots": 1, "library": 3})
+    with pytest.raises(NotImplementedError, match="Stage 2C"):
         run_training(
             model_cfg=tiny_model_cfg,
             train_cfg=cfg,

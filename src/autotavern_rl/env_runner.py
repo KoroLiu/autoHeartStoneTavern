@@ -51,14 +51,15 @@ class EnvRunner:
     def load_state_dict(self, state: dict) -> None:
         self._wave_counter = int(state["wave_counter"])
 
-    def make_wave_env(self) -> taverngym.BatchEnv:
+    def make_wave_env(self, controlled: Sequence[int] | None = None) -> taverngym.BatchEnv:
         """Create a fresh BatchEnv wave so zero unfinished episodes carry across policy versions."""
         wave_seed = self.base_seed + self._wave_counter * 1_000_003
         self._wave_counter += 1
+        seats = self.controlled if controlled is None else tuple(int(c) for c in controlled)
         return taverngym.BatchEnv(
             n_games=self.n_games,
             seed=wave_seed,
-            controlled=self.controlled,
+            controlled=seats,
             config=self.config,
             threads=self.threads,
         )

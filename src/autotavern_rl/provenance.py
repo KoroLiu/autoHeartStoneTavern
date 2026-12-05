@@ -59,6 +59,8 @@ TRAIN_CFG_ALLOWLIST: frozenset[str] = frozenset(
         "value_coef",
         "aux_coef",
         "lr",
+        "lr_warmup_iters",
+        "lr_warmup_start",
         "grad_norm_clip",
         "minibatch_size",
         "micro_batch_size",
@@ -107,6 +109,19 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "step",
         "ckpt_name",  # file name only (never a path)
         "ckpt_sha256",
+        "init_from_name",  # file name only (never a path)
+        "init_from_sha256",
+        "kl_anchor_coef",
+        "kl_anchor_hold_iters",
+        "kl_anchor_end_iters",
+        "kl_anchor_ref_name",  # file name only (never a path)
+        "kl_anchor_ref_sha256",
+        "mix_learners",
+        "mix_snapshots",
+        "mix_bots",
+        "mix_library",
+        "mix_max_active",
+        "mix_register_every_iters",
     }
 )
 

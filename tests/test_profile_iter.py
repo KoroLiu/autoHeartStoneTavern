@@ -212,8 +212,11 @@ def test_profile_iter_rejects_bad_iters_and_reserved_stage2b_fields(tmp_path: Pa
             ]
         )
 
-    _, t_reserved = _write_tiny_cfgs(tmp_path / "res", kl_anchor={"coef": 0.1})
-    with pytest.raises(NotImplementedError):
+    _, t_reserved = _write_tiny_cfgs(
+        tmp_path / "res",
+        opponent_mix={"learners": 2, "snapshots": 2, "bots": 1, "library": 3},
+    )
+    with pytest.raises(NotImplementedError, match="Stage 2C"):
         mod.main(
             [
                 "--model-cfg",

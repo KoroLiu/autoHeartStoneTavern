@@ -27,7 +27,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from autotavern_rl import artifact_sync
 from autotavern_rl.card_text_emb import load_or_build_card_tables
-from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
+from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError, _sha256_file
 from autotavern_rl.dashboard import (
     format_duration,
     push_dashboard_if_configured,
@@ -47,6 +47,7 @@ from autotavern_rl.episode_buffer import (
 from autotavern_rl.eval_bench import evaluate_tavernbench, evaluate_vs_bots
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
+from autotavern_rl.opponent_pool import OpponentPool, OpponentSeatMixer
 from autotavern_rl.provenance import build_manifest, write_manifest
 from autotavern_rl.resource_monitor import ResourceMonitor
 from autotavern_rl.watchdog import (
@@ -91,6 +92,8 @@ class TrainConfig:
     value_coef: float = 0.5
     aux_coef: float = 0.1
     lr: float = 3.0e-4
+    lr_warmup_iters: int = 0
+    lr_warmup_start: float | None = None
     grad_norm_clip: float = 1.0
     minibatch_size: int = 8192
     micro_batch_size: int = 512
@@ -121,15 +124,14 @@ class TrainConfig:
     keep_slim: int = 4  # newest slim checkpoints always kept; older ones pruned only once uploaded
     timing_breakdown: bool = True  # CUDA-synchronised backward/optimizer timers
 
-    # Reserved for Stage 2B (opponent mixer, KL anchor, --init-from): must stay None in Stage 2A.
+    # Stage 2B features: init_from, kl_anchor, and opponent_mix (library=0) are active; library>0 is Stage 2C.
     opponent_mix: dict | None = None
     kl_anchor: dict | None = None
     init_from: str | None = None
 
     def check_reserved(self) -> None:
-        for name in ("opponent_mix", "kl_anchor", "init_from"):
-            if getattr(self, name) is not None:
-                raise NotImplementedError(f"Stage 2B: TrainConfig.{name} is reserved and not implemented yet")
+        if self.opponent_mix is not None:
+            _validate_opponent_mix(self.opponent_mix)
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "TrainConfig":
@@ -272,9 +274,12 @@ UPDATE_AVG_KEYS: tuple[str, ...] = (
     "type_entropy",
     "target_entropy",
     "clip_frac",
+    "kl_anchor_total",
+    "kl_anchor_type",
+    "kl_anchor_target",
 )
 UPDATE_TIMING_KEYS: tuple[str, ...] = ("t_backward", "t_optimizer", "t_ddp_sync")
-ROLLOUT_TIMING_KEYS: tuple[str, ...] = ("env_step", "obs_encode", "inference", "rollout_other")
+ROLLOUT_TIMING_KEYS: tuple[str, ...] = ("env_step", "obs_encode", "inference", "snapshot_infer", "rollout_other")
 
 
 def _maybe_cuda_sync(device: torch.device, enabled: bool) -> None:
@@ -324,6 +329,9 @@ def ppo_update_step(
     world_size: int = 1,
     stop_flag_fn: Callable[[], bool] | None = None,
     iteration: int = 0,
+    ref_model: EntityTransformerPolicy | None = None,
+    kl_anchor_beta: float = 0.0,
+    max_first_mb_kl_anchor: float | None = None,
 ) -> dict[str, Any]:
     """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL/NaN checks.
 
@@ -456,6 +464,9 @@ def ppo_update_step(
     tot_norm_ent_cnt = 0
     tot_clip = 0.0
     tot_kl = 0.0
+    tot_kl_anchor_total = 0.0
+    tot_kl_anchor_type = 0.0
+    tot_kl_anchor_target = 0.0
     tot_gnorm = 0.0
     cond_ent_sum = np.zeros(_N_GROUPS, dtype=np.float64)
     cond_ent_cnt = np.zeros(_N_GROUPS, dtype=np.float64)
@@ -463,6 +474,11 @@ def ppo_update_step(
     opt_steps = 0
     kl_pre_step_max = 0.0
     first_mb_ratio_max_err = -1.0
+    kl_anchor_first_mb = -1.0
+    kl_beta = float(kl_anchor_beta)
+    use_kl_anchor = ref_model is not None and kl_beta > 0.0
+    if use_kl_anchor and ref_model is not None:
+        ref_model.eval()
     stopped_early = False
     kl_aborted = False
     nan_detected = False
@@ -491,6 +507,9 @@ def ppo_update_step(
             step_type_ent_sum = 0.0
             step_target_ent_sum = 0.0
             step_clip_sum = 0.0
+            step_ka_total_sum = 0.0
+            step_ka_type_sum = 0.0
+            step_ka_target_sum = 0.0
             step_ce_sum = np.zeros(_N_GROUPS, dtype=np.float64)
             step_ce_cnt = np.zeros(_N_GROUPS, dtype=np.float64)
             step_nonfinite = False
@@ -569,11 +588,36 @@ def ppo_update_step(
                     else:
                         pl_acc = torch.zeros((), dtype=torch.float32, device=device)
 
+                    if use_kl_anchor and ref_model is not None:
+                        with torch.no_grad(), _amp_context(device, amp_dt):
+                            ref_logits, _, _ = ref_model(mb_obs, mb_mask)
+                        if not torch.isfinite(ref_logits).all():
+                            step_nonfinite = True
+                            if is_ddp and acc_i == grad_accum - 1:
+                                dummy = sum(p.sum() for p in model.parameters() if p.requires_grad) * 0.0
+                                dummy.backward()
+                            continue
+                        ka_tot_i, ka_type_i, ka_tgt_i = EntityTransformerPolicy.masked_kl_divergence(
+                            ref_logits.float(), logits.float(), mb_mask
+                        )
+                        ka_tot = ka_tot_i.mean()
+                        ka_type = ka_type_i.mean()
+                        ka_tgt = ka_tgt_i.mean()
+                        if kl_anchor_first_mb < 0.0:
+                            kl_anchor_first_mb = float(ka_tot.detach().item())
+                        ka_loss_term = kl_beta * ka_tot
+                    else:
+                        ka_tot = torch.zeros((), dtype=torch.float32, device=device)
+                        ka_type = torch.zeros((), dtype=torch.float32, device=device)
+                        ka_tgt = torch.zeros((), dtype=torch.float32, device=device)
+                        ka_loss_term = torch.zeros((), dtype=torch.float32, device=device)
+
                     loss = (
                         pi_loss
                         + cfg.value_coef * v_loss
                         + cfg.aux_coef * pl_loss
                         - cfg.entropy_coef * ent_bonus_term
+                        + ka_loss_term
                     ) / float(grad_accum)
                     _maybe_cuda_sync(device, timing_on)
                     t0 = time.perf_counter()
@@ -590,13 +634,24 @@ def ppo_update_step(
                 step_type_ent_sum += float(type_entropy.detach().item())
                 step_target_ent_sum += float(target_entropy.detach().item())
                 step_clip_sum += float(clip_frac.detach().item())
+                step_ka_total_sum += float(ka_tot.detach().item())
+                step_ka_type_sum += float(ka_type.detach().item())
+                step_ka_target_sum += float(ka_tgt.detach().item())
 
             t0 = time.perf_counter()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_norm_clip).item())
             t_optimizer += time.perf_counter() - t0
             local_bad = step_nonfinite or not all(
                 math.isfinite(x)
-                for x in (grad_norm, step_pi_sum, step_v_sum, step_pl_sum, step_ent_sum, step_kl_sum)
+                for x in (
+                    grad_norm,
+                    step_pi_sum,
+                    step_v_sum,
+                    step_pl_sum,
+                    step_ent_sum,
+                    step_kl_sum,
+                    step_ka_total_sum,
+                )
             )
             if _is_distributed(world_size):
                 t0 = time.perf_counter()
@@ -635,6 +690,9 @@ def ppo_update_step(
             tot_target_ent += step_target_ent_sum / grad_accum
             tot_clip += step_clip_sum / grad_accum
             tot_kl += global_step_kl
+            tot_kl_anchor_total += step_ka_total_sum / grad_accum
+            tot_kl_anchor_type += step_ka_type_sum / grad_accum
+            tot_kl_anchor_target += step_ka_target_sum / grad_accum
             tot_gnorm += grad_norm
             cond_ent_sum += step_ce_sum
             cond_ent_cnt += step_ce_cnt
@@ -645,6 +703,28 @@ def ppo_update_step(
                 optimizer.zero_grad(set_to_none=True)
                 kl_aborted = True
                 break
+
+            # Synchronized pre-step zero-update KL anchor parity gate (before first optimizer.step())
+            if (
+                opt_steps == 0
+                and max_first_mb_kl_anchor is not None
+                and use_kl_anchor
+            ):
+                ka_val = max(0.0, kl_anchor_first_mb)
+                if _is_distributed(world_size):
+                    t0 = time.perf_counter()
+                    ka_t = torch.tensor([ka_val], dtype=torch.float64, device=device)
+                    dist.all_reduce(ka_t, op=dist.ReduceOp.MAX)
+                    global_ka_first = float(ka_t.item())
+                    t_ddp_sync += time.perf_counter() - t0
+                else:
+                    global_ka_first = ka_val
+                if global_ka_first >= float(max_first_mb_kl_anchor):
+                    optimizer.zero_grad(set_to_none=True)
+                    raise RuntimeError(
+                        f"Zero-update KL anchor parity check failed before first optimizer.step(): "
+                        f"max kl_anchor_first_mb={global_ka_first:.3e} >= {float(max_first_mb_kl_anchor):.3e}"
+                    )
 
             _maybe_cuda_sync(device, timing_on)
             t0 = time.perf_counter()
@@ -695,6 +775,9 @@ def ppo_update_step(
         "type_entropy": tot_type_ent / denom,
         "target_entropy": tot_target_ent / denom,
         "clip_frac": tot_clip / denom,
+        "kl_anchor_total": tot_kl_anchor_total / denom,
+        "kl_anchor_type": tot_kl_anchor_type / denom,
+        "kl_anchor_target": tot_kl_anchor_target / denom,
         "t_backward": t_backward,
         "t_optimizer": t_optimizer,
         "t_ddp_sync": t_ddp_sync,
@@ -714,6 +797,8 @@ def ppo_update_step(
         "approx_kl": tot_kl / denom,
         "kl_pre_step_max": kl_pre_step_max,
         "kl_post_update": kl_post_update,
+        "kl_anchor_beta": kl_beta,
+        "kl_anchor_first_mb": max(0.0, kl_anchor_first_mb),
         "grad_norm": float("nan") if no_measure else (tot_gnorm / denom),
         "first_mb_ratio_max_err": max(0.0, first_mb_ratio_max_err),
         "global_adv_norm_mean": g_adv_mean,
@@ -858,6 +943,278 @@ def _run_periodic_eval_rank0(
     return out
 
 
+def _scheduled_lr(it: int, cfg: TrainConfig) -> float:
+    """Linear LR warmup from `lr_warmup_start` (default 0.2 * lr) at it=1 to `cfg.lr` at it=lr_warmup_iters."""
+    warmup_iters = int(cfg.lr_warmup_iters)
+    if warmup_iters < 0:
+        raise ValueError(f"lr_warmup_iters must be >= 0, got {warmup_iters}")
+    target_lr = float(cfg.lr)
+    if cfg.lr_warmup_start is not None and float(cfg.lr_warmup_start) < 0.0:
+        raise ValueError(f"lr_warmup_start must be >= 0, got {cfg.lr_warmup_start}")
+    if warmup_iters == 0 or int(it) > warmup_iters:
+        return target_lr
+    if warmup_iters == 1:
+        return target_lr
+    start_lr = float(cfg.lr_warmup_start) if cfg.lr_warmup_start is not None else float(0.2 * target_lr)
+    frac = max(0.0, min(1.0, (int(it) - 1) / float(warmup_iters - 1)))
+    return float(start_lr + frac * (target_lr - start_lr))
+
+
+_INIT_FROM_COMPAT_KEYS: tuple[str, ...] = (
+    "d_model",
+    "n_layers",
+    "n_heads",
+    "d_ff",
+    "factored",
+    "text_emb_dim",
+)
+
+
+def _load_init_from_weights(
+    init_from_path: Path,
+    base_model: EntityTransformerPolicy,
+    model_cfg: ModelConfig,
+    device: torch.device,
+) -> dict[str, str]:
+    """Load policy weights + buffers only (never optimizer/iter), preserving zero->nonzero text_emb safety."""
+    path = Path(init_from_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"init_from checkpoint not found: {path}")
+    sha = _sha256_file(path)
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    if not isinstance(ckpt, dict) or not isinstance(ckpt.get("model"), dict):
+        raise ValueError(f"init_from checkpoint {path.name} missing valid 'model' state_dict")
+
+    ckpt_mcfg = ckpt.get("model_cfg")
+    if isinstance(ckpt_mcfg, dict):
+        mismatches = []
+        for k in _INIT_FROM_COMPAT_KEYS:
+            if k in ckpt_mcfg and ckpt_mcfg[k] != getattr(model_cfg, k):
+                mismatches.append(f"{k}: ckpt={ckpt_mcfg[k]!r} != target={getattr(model_cfg, k)!r}")
+        if mismatches:
+            raise ValueError(
+                f"Incompatible model_cfg in init_from {path.name}: " + ", ".join(mismatches)
+            )
+
+    # Stage 1 -> Stage 2 text_emb transition guard (AGENTS.md §3):
+    # If target run loaded a non-zero card text table while the source checkpoint trained with all-zero
+    # text_emb, preserve the target text_emb table and zero-init text_proj.weight for exact step-0 parity.
+    target_text_emb = base_model.card_enc.text_emb.detach().clone()
+    target_has_text = bool(torch.any(target_text_emb != 0.0).item())
+    src_text_emb = ckpt["model"].get("card_enc.text_emb")
+    src_is_zero = src_text_emb is not None and not bool(torch.any(src_text_emb != 0.0).item())
+
+    base_model.load_state_dict(ckpt["model"])
+    if target_has_text and src_is_zero:
+        with torch.no_grad():
+            base_model.card_enc.text_emb.copy_(target_text_emb)
+            torch.nn.init.zeros_(base_model.card_enc.text_proj.weight)
+
+    return {"init_from_name": path.name, "init_from_sha256": sha}
+
+
+_KL_ANCHOR_KEYS: frozenset[str] = frozenset({"coef", "hold_iters", "end_iters", "ref_ckpt"})
+
+
+def _validate_kl_anchor(kl_anchor: dict | None) -> dict[str, Any] | None:
+    if kl_anchor is None:
+        return None
+    if not isinstance(kl_anchor, dict):
+        raise TypeError(f"kl_anchor must be a dict or None, got {type(kl_anchor).__name__}")
+    unknown = sorted(set(kl_anchor) - _KL_ANCHOR_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown kl_anchor keys: {unknown}")
+    coef = float(kl_anchor.get("coef", 0.03))
+    hold_iters = int(kl_anchor.get("hold_iters", 25))
+    end_iters = int(kl_anchor.get("end_iters", 100))
+    ref_ckpt = kl_anchor.get("ref_ckpt")
+    if coef < 0.0:
+        raise ValueError(f"kl_anchor.coef must be >= 0, got {coef}")
+    if hold_iters < 0:
+        raise ValueError(f"kl_anchor.hold_iters must be >= 0, got {hold_iters}")
+    if end_iters < hold_iters:
+        raise ValueError(f"kl_anchor.end_iters ({end_iters}) must be >= hold_iters ({hold_iters})")
+    return {
+        "coef": coef,
+        "hold_iters": hold_iters,
+        "end_iters": end_iters,
+        "ref_ckpt": str(ref_ckpt) if ref_ckpt is not None else None,
+    }
+
+
+def _kl_anchor_coef(it: int, kl_anchor: dict | None) -> float:
+    """Hold `coef` for `it <= hold_iters`, linearly decay to 0.0 at `end_iters`, then stay 0.0."""
+    cfg = _validate_kl_anchor(kl_anchor)
+    if cfg is None or cfg["coef"] <= 0.0:
+        return 0.0
+    cur_it = int(it)
+    hold = int(cfg["hold_iters"])
+    end = int(cfg["end_iters"])
+    if cur_it <= hold:
+        return float(cfg["coef"])
+    if cur_it >= end or end <= hold:
+        return 0.0
+    frac = float(end - cur_it) / float(end - hold)
+    return float(cfg["coef"] * frac)
+
+
+_OPPONENT_MIX_KEYS: frozenset[str] = frozenset(
+    {
+        "learners",
+        "snapshots",
+        "bots",
+        "library",
+        "register_every_iters",
+        "max_active",
+        "window_tables",
+        "prior_tables",
+        "prior_win_rate",
+        "pfsp_weight",
+        "uniform_weight",
+        "latest_weight",
+        "max_copies_per_table",
+        "blocked_sha256",
+    }
+)
+
+
+def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
+    if opponent_mix is None:
+        return None
+    if not isinstance(opponent_mix, dict):
+        raise TypeError(f"opponent_mix must be a dict or None, got {type(opponent_mix).__name__}")
+    unknown = sorted(set(opponent_mix) - _OPPONENT_MIX_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown opponent_mix keys: {unknown}")
+    library = int(opponent_mix.get("library", 0))
+    if library > 0:
+        raise NotImplementedError("Stage 2C: opponent_mix['library'] > 0 is not implemented in Stage 2B")
+    learners = int(opponent_mix.get("learners", 2))
+    snapshots = int(opponent_mix.get("snapshots", 4))
+    bots = int(opponent_mix.get("bots", 2))
+    if learners < 1 or snapshots < 0 or bots < 0 or library < 0:
+        raise ValueError(
+            f"Invalid opponent_mix seat counts: learners={learners}, snapshots={snapshots}, bots={bots}, library={library}"
+        )
+    if learners + snapshots + bots + library != 8:
+        raise ValueError(
+            f"opponent_mix seats must sum to 8, got learners={learners}, snapshots={snapshots}, bots={bots}, library={library}"
+        )
+    register_every = int(opponent_mix.get("register_every_iters", 50))
+    if register_every < 0:
+        raise ValueError(f"opponent_mix.register_every_iters must be >= 0, got {register_every}")
+    return {
+        "learners": learners,
+        "snapshots": snapshots,
+        "bots": bots,
+        "library": library,
+        "register_every_iters": register_every,
+        "max_active": int(opponent_mix.get("max_active", 12)),
+        "window_tables": int(opponent_mix.get("window_tables", 256)),
+        "prior_tables": float(opponent_mix.get("prior_tables", 16.0)),
+        "prior_win_rate": float(opponent_mix.get("prior_win_rate", 0.5)),
+        "pfsp_weight": float(opponent_mix.get("pfsp_weight", 0.60)),
+        "uniform_weight": float(opponent_mix.get("uniform_weight", 0.25)),
+        "latest_weight": float(opponent_mix.get("latest_weight", 0.15)),
+        "max_copies_per_table": int(opponent_mix.get("max_copies_per_table", 2)),
+        "blocked_sha256": list(opponent_mix.get("blocked_sha256", ())),
+    }
+
+
+def _save_pool_snapshot_atomic(
+    pool_dir: Path,
+    filename: str,
+    model_state: dict[str, Any],
+    model_cfg: dict[str, Any],
+    meta: dict[str, Any],
+    ckpt_mgr: CheckpointManager,
+) -> Path:
+    """Atomically write a policy-only PFSP pool snapshot inside `checkpoints/pool/`."""
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    state = {"model": model_state, "model_cfg": dict(model_cfg), "meta": dict(meta)}
+    model_bytes = sum(int(t.numel() * t.element_size()) for t in model_state.values())
+    ckpt_mgr.check_disk_quota(estimated_bytes=model_bytes)
+    target = pool_dir / filename
+    tmp = pool_dir / f".{filename}.{os.getpid()}.tmp"
+    try:
+        torch.save(state, tmp)
+        ckpt_mgr.check_disk_quota()
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _reconstruct_rank0_error(err_type: str, err_msg: str) -> Exception:
+    exc_map: dict[str, type[Exception]] = {
+        "ValueError": ValueError,
+        "FileNotFoundError": FileNotFoundError,
+        "DiskGuardError": DiskGuardError,
+        "OSError": OSError,
+        "PermissionError": PermissionError,
+        "TypeError": TypeError,
+    }
+    cls = exc_map.get(err_type, RuntimeError)
+    return cls(err_msg)
+
+
+def _pool_refs_sidecar_path(ckpt_path: Path) -> Path:
+    return ckpt_path.with_suffix(".pool_refs.json")
+
+
+def _write_pool_refs_sidecar(ckpt_path: Path, opponent_pool: OpponentPool | None) -> None:
+    if opponent_pool is None:
+        return
+    refs = sorted({str(e["ckpt_path"]) for e in opponent_pool.state_dict().get("entries", ())})
+    sidecar = _pool_refs_sidecar_path(ckpt_path)
+    tmp = sidecar.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps({"pool_refs": refs}, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, sidecar)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _gc_unreferenced_pool_snapshots(
+    pool_dir: Path,
+    opponent_pool: OpponentPool | None,
+    ckpt_mgr: CheckpointManager,
+) -> None:
+    """Delete evicted `pool_dir/snap_step_*.pt` files only when unreferenced by current pool AND all retained full checkpoints."""
+    if opponent_pool is None or not pool_dir.exists():
+        return
+    retained_ckpts = sorted(ckpt_mgr.ckpt_dir.glob("ckpt_step_*.pt"))
+    retained_stems = {p.stem for p in retained_ckpts}
+    # Clean up sidecars whose full checkpoint was already pruned
+    for sc in ckpt_mgr.ckpt_dir.glob("ckpt_step_*.pool_refs.json"):
+        base_stem = sc.name[: -len(".pool_refs.json")]
+        if base_stem not in retained_stems:
+            sc.unlink(missing_ok=True)
+
+    referenced_names: set[str] = {
+        Path(str(e["ckpt_path"])).name for e in opponent_pool.state_dict().get("entries", ())
+    }
+    referenced_names.add("snap_init.pt")  # anchor snapshot is always preserved
+
+    for ckpt_p in retained_ckpts:
+        sidecar = _pool_refs_sidecar_path(ckpt_p)
+        if not sidecar.is_file():
+            # Conservative: if any retained full checkpoint lacks a sidecar, do not unlink any pool snapshot
+            return
+        try:
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+            for ref in data.get("pool_refs", ()):
+                referenced_names.add(Path(str(ref)).name)
+        except (OSError, json.JSONDecodeError):
+            return
+
+    for snap_file in pool_dir.glob("snap_step_*.pt"):
+        if snap_file.name not in referenced_names:
+            snap_file.unlink(missing_ok=True)
+
+
 def _write_run_manifest(
     run_dir: Path,
     model_cfg: ModelConfig,
@@ -865,6 +1222,7 @@ def _write_run_manifest(
     base_model: EntityTransformerPolicy,
     world_size: int,
     start_iter: int,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     """Write the allowlisted provenance manifest at every launch (a resume gets its own file)."""
     run_dir = Path(run_dir)
@@ -879,6 +1237,7 @@ def _write_run_manifest(
             model=base_model,
             seedset=None,
             n_gpus=world_size,
+            extra=extra,
         )
         write_manifest(target, manifest)
     except Exception as exc:  # provenance must never kill a training run
@@ -956,6 +1315,7 @@ def run_training(
 ) -> Path:
     """Main single-process or torchrun DDP training loop with PPO watchdog and periodic eval."""
     train_cfg.check_reserved()
+    _scheduled_lr(1, train_cfg)
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -1035,6 +1395,10 @@ def run_training(
         turn_action_caps=train_cfg.turn_action_caps,
     )
 
+    resumed_from_ckpt = False
+    resumed_pool_state: dict[str, Any] | None = None
+    resumed_kl_ref_sha256: str | None = None
+    manifest_extra: dict[str, Any] = {}
     if resume:
         ckpt = ckpt_mgr.load_latest(map_location=device)
         if ckpt is not None:
@@ -1047,6 +1411,11 @@ def run_training(
                 runner.load_state_dict({"wave_counter": int(ckpt["runner_waves"])})
             if rank == 0 and "watchdog_state" in ckpt:
                 watchdog.load_state_dict(ckpt["watchdog_state"])
+            if "opponent_pool_state" in ckpt and isinstance(ckpt["opponent_pool_state"], dict):
+                resumed_pool_state = ckpt["opponent_pool_state"]
+            if isinstance(ckpt.get("kl_anchor_ref_sha256"), str) and ckpt["kl_anchor_ref_sha256"]:
+                resumed_kl_ref_sha256 = str(ckpt["kl_anchor_ref_sha256"]).lower()
+            resumed_from_ckpt = True
             if rank == 0:
                 print(
                     f"[ppo_train] Resumed from iteration {start_iter} "
@@ -1054,8 +1423,187 @@ def run_training(
                     flush=True,
                 )
 
+    if not resumed_from_ckpt and train_cfg.init_from:
+        init_info = _load_init_from_weights(Path(train_cfg.init_from), base_model, model_cfg, device)
+        manifest_extra.update(init_info)
+        if rank == 0:
+            print(
+                f"[ppo_train] Initialized weights from {init_info['init_from_name']} "
+                f"(sha256={init_info['init_from_sha256'][:12]}, optimizer & iter reset)",
+                flush=True,
+            )
+
+    kl_anchor_cfg = _validate_kl_anchor(train_cfg.kl_anchor)
+    ref_model: EntityTransformerPolicy | None = None
+    kl_anchor_ref_sha256: str | None = resumed_kl_ref_sha256
+    same_init_and_ref = False
+    if kl_anchor_cfg is not None:
+        manifest_extra.update(
+            {
+                "kl_anchor_coef": kl_anchor_cfg["coef"],
+                "kl_anchor_hold_iters": kl_anchor_cfg["hold_iters"],
+                "kl_anchor_end_iters": kl_anchor_cfg["end_iters"],
+            }
+        )
+        needs_kl_ref = any(
+            _kl_anchor_coef(it, kl_anchor_cfg) > 0.0
+            for it in range(start_iter + 1, train_cfg.total_iterations + 1)
+        )
+        if needs_kl_ref:
+            # On resume, if a legacy checkpoint lacks kl_anchor_ref_sha256, fall back to run_manifest.json;
+            # if still unverifiable, refuse to silently bind a new KL reference policy.
+            expected_resumed_sha = resumed_kl_ref_sha256
+            if resumed_from_ckpt and expected_resumed_sha is None:
+                orig_manifest = run_dir / "run_manifest.json"
+                if orig_manifest.is_file():
+                    try:
+                        m_doc = json.loads(orig_manifest.read_text(encoding="utf-8"))
+                        m_sha = (m_doc.get("extra") or {}).get("kl_anchor_ref_sha256")
+                        if isinstance(m_sha, str) and m_sha.strip():
+                            expected_resumed_sha = m_sha.strip().lower()
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                if expected_resumed_sha is None:
+                    raise ValueError(
+                        "Cannot verify KL anchor reference sha256 on --resume: neither checkpoint nor "
+                        "run_manifest.json records 'kl_anchor_ref_sha256'"
+                    )
+            ref_ckpt_str = kl_anchor_cfg["ref_ckpt"] or train_cfg.init_from
+            if not ref_ckpt_str:
+                raise ValueError("kl_anchor requires either kl_anchor['ref_ckpt'] or init_from")
+            ref_model = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(device)
+            ref_info = _load_init_from_weights(Path(ref_ckpt_str), ref_model, model_cfg, device)
+            ref_sha = ref_info["init_from_sha256"].lower()
+            if resumed_from_ckpt and expected_resumed_sha is not None and ref_sha != expected_resumed_sha:
+                raise ValueError(
+                    f"Resumed KL anchor ref_ckpt sha256 mismatch: checkpoint recorded "
+                    f"{expected_resumed_sha[:12]}, got {ref_sha[:12]} ({ref_info['init_from_name']})"
+                )
+            kl_anchor_ref_sha256 = ref_sha
+            ref_model.eval()
+            for p in ref_model.parameters():
+                p.requires_grad_(False)
+            manifest_extra.update(
+                {
+                    "kl_anchor_ref_name": ref_info["init_from_name"],
+                    "kl_anchor_ref_sha256": ref_sha,
+                }
+            )
+            same_init_and_ref = (
+                (not resumed_from_ckpt)
+                and bool(manifest_extra.get("init_from_sha256"))
+                and str(manifest_extra.get("init_from_sha256")).lower() == ref_sha
+            )
+            if rank == 0:
+                print(
+                    f"[ppo_train] Loaded frozen KL anchor ref {ref_info['init_from_name']} "
+                    f"(sha256={ref_sha[:12]}, coef={kl_anchor_cfg['coef']}, "
+                    f"hold={kl_anchor_cfg['hold_iters']}, end={kl_anchor_cfg['end_iters']})",
+                    flush=True,
+                )
+        elif rank == 0:
+            if kl_anchor_ref_sha256 is not None:
+                manifest_extra["kl_anchor_ref_sha256"] = kl_anchor_ref_sha256
+            print(
+                f"[ppo_train] KL anchor schedule inactive for remaining iters "
+                f"({start_iter + 1}..{train_cfg.total_iterations} >= end_iters={kl_anchor_cfg['end_iters']}); "
+                f"skipping ref_model load",
+                flush=True,
+            )
+
+    opponent_mix_cfg = _validate_opponent_mix(train_cfg.opponent_mix)
+    opponent_pool: OpponentPool | None = None
+    opponent_mixer: OpponentSeatMixer | None = None
+    pool_dir = ckpt_mgr.ckpt_dir / "pool"
+    if opponent_mix_cfg is not None:
+        manifest_extra.update(
+            {
+                "mix_learners": opponent_mix_cfg["learners"],
+                "mix_snapshots": opponent_mix_cfg["snapshots"],
+                "mix_bots": opponent_mix_cfg["bots"],
+                "mix_library": opponent_mix_cfg["library"],
+                "mix_max_active": opponent_mix_cfg["max_active"],
+                "mix_register_every_iters": opponent_mix_cfg["register_every_iters"],
+            }
+        )
+        opponent_pool = OpponentPool(
+            max_active=opponent_mix_cfg["max_active"],
+            window_tables=opponent_mix_cfg["window_tables"],
+            prior_tables=opponent_mix_cfg["prior_tables"],
+            prior_win_rate=opponent_mix_cfg["prior_win_rate"],
+            pfsp_weight=opponent_mix_cfg["pfsp_weight"],
+            uniform_weight=opponent_mix_cfg["uniform_weight"],
+            latest_weight=opponent_mix_cfg["latest_weight"],
+            max_copies_per_table=opponent_mix_cfg["max_copies_per_table"],
+            blocked_sha256=opponent_mix_cfg["blocked_sha256"],
+        )
+        if resumed_pool_state is not None:
+            opponent_pool.load_state_dict(resumed_pool_state)
+        elif opponent_mix_cfg["snapshots"] > 0:
+            # Rank 0 validates & writes a self-contained initial snapshot into checkpoints/pool/snap_init.pt
+            # and broadcasts success or error in a single collective so DDP ranks never deadlock.
+            init_payload: dict[str, Any] = {"ok": True}
+            if rank == 0:
+                try:
+                    if train_cfg.init_from:
+                        opponent_pool.assert_allowed_file("init", Path(train_cfg.init_from))
+                    snap_init_path = _save_pool_snapshot_atomic(
+                        pool_dir,
+                        "snap_init.pt",
+                        base_model.state_dict(),
+                        asdict(model_cfg),
+                        {"iteration": 0, "total_decisions": 0, "elapsed_s": 0.0},
+                        ckpt_mgr,
+                    )
+                    opponent_pool.register(
+                        "init",
+                        snap_init_path,
+                        step=0,
+                        protected=True,
+                        stored_path="snap_init.pt",
+                    )
+                    init_payload = {"ok": True, "state": opponent_pool.state_dict()}
+                except Exception as exc:
+                    init_payload = {"ok": False, "err_type": type(exc).__name__, "err_msg": str(exc)}
+            if _is_distributed(world_size):
+                p_box: list[Any] = [init_payload if rank == 0 else None]
+                dist.broadcast_object_list(p_box, src=0)
+                init_payload = p_box[0]
+            if not init_payload.get("ok", False):
+                raise _reconstruct_rank0_error(
+                    str(init_payload.get("err_type", "RuntimeError")),
+                    str(init_payload.get("err_msg", "Unknown rank 0 pool init error")),
+                )
+            if rank != 0:
+                opponent_pool.load_state_dict(init_payload["state"])
+        opponent_mixer = OpponentSeatMixer(
+            pool=opponent_pool,
+            n_learners=opponent_mix_cfg["learners"],
+            n_snapshots=opponent_mix_cfg["snapshots"],
+            n_bots=opponent_mix_cfg["bots"],
+            device=device,
+            seed=train_cfg.seed + rank * 100_003,
+            pool_dir=pool_dir,
+        )
+        if rank == 0:
+            print(
+                f"[ppo_train] Enabled opponent_mix {opponent_mix_cfg['learners']}/"
+                f"{opponent_mix_cfg['snapshots']}/{opponent_mix_cfg['bots']}/0 "
+                f"(pool active={len(opponent_pool.active_names())}, "
+                f"register_every={opponent_mix_cfg['register_every_iters']})",
+                flush=True,
+            )
+
     if rank == 0:
-        _write_run_manifest(run_dir, model_cfg, train_cfg, base_model, world_size, start_iter)
+        _write_run_manifest(
+            run_dir,
+            model_cfg,
+            train_cfg,
+            base_model,
+            world_size,
+            start_iter,
+            extra=manifest_extra or None,
+        )
 
     model: torch.nn.Module = base_model
     if train_cfg.compile and device.type == "cuda":
@@ -1113,13 +1661,17 @@ def run_training(
                     "optimizer": optimizer.state_dict(),
                     "runner_waves": runner.state_dict()["wave_counter"],
                     "watchdog_state": watchdog.state_dict(),
+                    "opponent_pool_state": opponent_pool.state_dict() if opponent_pool is not None else None,
+                    "kl_anchor_ref_sha256": kl_anchor_ref_sha256,
                     "model_cfg": asdict(model_cfg),
                     "train_cfg": asdict(train_cfg),
                 },
             )
+            _write_pool_refs_sidecar(saved, opponent_pool)
+            _gc_unreferenced_pool_snapshots(pool_dir, opponent_pool, ckpt_mgr)
             print(f"[ppo_train] Saved checkpoint: {saved.name}", flush=True)
-        except DiskGuardError as exc:
-            print(f"[ppo_train] DiskGuardError on rank 0 while saving step {step_iter}: {exc}", flush=True)
+        except (DiskGuardError, OSError) as exc:
+            print(f"[ppo_train] Checkpoint save/GC error on rank 0 at step {step_iter}: {exc}", flush=True)
 
     def _save_slim_rank0(step_iter: int) -> None:
         if rank != 0:
@@ -1216,6 +1768,7 @@ def run_training(
                     diag_sample_frac=float(train_cfg.diag_sample_frac),
                     diag_rng_seed=train_cfg.seed + rank * 1_000_003 + it * 7919,
                     calib=(it % 10 == 0),
+                    opponent_mixer=opponent_mixer,
                 )
             finally:
                 if dump_armed:
@@ -1230,6 +1783,11 @@ def run_training(
                 break
             assert batch is not None
 
+            current_lr = _scheduled_lr(it, train_cfg)
+            for pg in optimizer.param_groups:
+                pg["lr"] = current_lr
+            kl_beta = _kl_anchor_coef(it, kl_anchor_cfg)
+
             t_upd0 = time.perf_counter()
             upd = ppo_update_step(
                 model=model,
@@ -1242,6 +1800,9 @@ def run_training(
                 world_size=world_size,
                 stop_flag_fn=lambda: stop_requested["flag"],
                 iteration=it,
+                ref_model=ref_model,
+                kl_anchor_beta=kl_beta,
+                max_first_mb_kl_anchor=(1e-6 if (it == 1 and same_init_and_ref and kl_beta > 0.0) else None),
             )
             t_upd = time.perf_counter() - t_upd0
 
@@ -1285,6 +1846,7 @@ def run_training(
                     float(batch.stats.get("truncated_bootstrap_successor", 0.0)),
                     float(batch.stats.get("truncated_bootstrap_zero", 0.0)),
                     float(batch.stats.get("truncated_bootstrap_last_value", 0.0)),
+                    float(batch.stats.get("completed_tables", 0.0)),
                 ],
                 dtype=torch.float64,
                 device=device,
@@ -1298,9 +1860,33 @@ def run_training(
             g_games = max(1.0, roll_vec[0].item())
             g_valid = roll_vec[1].item()
             g_raw_dec = roll_vec[6].item()
+            g_tables = float(roll_vec[12].item())
             dec_per_game = g_raw_dec / g_games
             action_fracs = action_counts_to_fracs(act_counts_t.cpu().numpy())
             roll_tel = _aggregate_rollout_telemetry(batch, upd, roll_vec, it, train_cfg, device, world_size)
+
+            # Gather opponent exposure & table outcomes across ranks; update PFSP pool on rank 0
+            agg_exposure: dict[str, int] = {}
+            pfsp_win_rates: dict[str, float] = {}
+            if opponent_pool is not None:
+                local_outcomes = batch.stats.get("table_outcomes") or []
+                local_exp = batch.stats.get("opponent_exposure") or {}
+                if _is_distributed(world_size):
+                    gathered_outcomes: list[Any] = [None] * world_size
+                    gathered_exp: list[Any] = [None] * world_size
+                    dist.all_gather_object(gathered_outcomes, local_outcomes)
+                    dist.all_gather_object(gathered_exp, local_exp)
+                else:
+                    gathered_outcomes = [local_outcomes]
+                    gathered_exp = [local_exp]
+                for exp_d in gathered_exp:
+                    for k_name, cnt in (exp_d or {}).items():
+                        agg_exposure[str(k_name)] = agg_exposure.get(str(k_name), 0) + int(cnt)
+                if rank == 0:
+                    for out_list in gathered_outcomes:
+                        for tbl in out_list or ():
+                            opponent_pool.record_table(tbl["learner_placements"], tbl["opp_placements"])
+                    pfsp_win_rates = opponent_pool.win_rates()
 
             # Watchdog evaluation on rank 0, then broadcast halt flag to all ranks in lockstep
             rec: dict[str, Any] = {}
@@ -1314,10 +1900,16 @@ def run_training(
                     "iter_s": round(dt, 2),
                     "rollout_s": round(t_roll, 2),
                     "update_s": round(t_upd, 2),
+                    "lr": current_lr,
                     "total_decisions": total_decisions,
                     "raw_iter_decisions": g_raw_dec,
                     "decisions_per_sec": iter_decisions / dt,
+                    "aligned_learner_decisions_per_hour": float(iter_decisions) * 3600.0 / dt,
+                    "completed_tables": g_tables,
+                    "completed_tables_per_hour": g_tables * 3600.0 / dt,
                     "decisions_per_game": dec_per_game,
+                    "opponent_exposure": agg_exposure,
+                    "pfsp_win_rates": pfsp_win_rates,
                     "mode": train_cfg.mode,
                     "world_size": world_size,
                     "precision": train_cfg.precision,
@@ -1428,6 +2020,45 @@ def run_training(
                         )
                         send_wechat_notification(n_title, n_md, dashboard_url=dash_url)
 
+                    # Register new PFSP pool snapshot BEFORE saving full checkpoint so --resume restores it losslessly.
+                    # Evicted files are NEVER unlinked here; `_gc_unreferenced_pool_snapshots` removes them only after
+                    # a full checkpoint save confirms no retained checkpoint still references them.
+                    periodic_pool_err: dict[str, str] | None = None
+                    if (
+                        opponent_pool is not None
+                        and opponent_mix_cfg is not None
+                        and opponent_mix_cfg["snapshots"] > 0
+                        and upd["stopped_early"] < 0.5
+                    ):
+                        reg_every = int(opponent_mix_cfg["register_every_iters"])
+                        if reg_every > 0 and it % reg_every == 0:
+                            try:
+                                snap_name = f"step_{it:06d}"
+                                snap_filename = f"snap_step_{it:08d}.pt"
+                                snap_path = _save_pool_snapshot_atomic(
+                                    pool_dir,
+                                    snap_filename,
+                                    base_model.state_dict(),
+                                    asdict(model_cfg),
+                                    {"iteration": it, "total_decisions": total_decisions, "elapsed_s": elapsed_s},
+                                    ckpt_mgr,
+                                )
+                                opponent_pool.register(
+                                    snap_name,
+                                    snap_path,
+                                    step=it,
+                                    protected=False,
+                                    stored_path=snap_filename,
+                                )
+                                opponent_pool.pop_evicted()
+                            except (DiskGuardError, OSError) as exc:
+                                print(
+                                    f"[ppo_train] Non-fatal error saving PFSP pool snapshot at iter {it}: {exc}",
+                                    flush=True,
+                                )
+                            except Exception as exc:
+                                periodic_pool_err = {"err_type": type(exc).__name__, "err_msg": str(exc)}
+
                     should_ckpt = (
                         it % max(1, train_cfg.checkpoint_every_iters) == 0
                         or it == train_cfg.total_iterations
@@ -1455,6 +2086,30 @@ def run_training(
             if upd["stopped_early"] > 0.5:
                 stopped_by_signal = True
                 break
+
+            # Broadcast updated PFSP pool state (or fatal registration error) from rank 0 to all ranks
+            if opponent_pool is not None and opponent_mix_cfg is not None:
+                if rank == 0:
+                    sync_payload: dict[str, Any] = (
+                        {"ok": False, **periodic_pool_err}
+                        if periodic_pool_err is not None
+                        else {"ok": True, "state": opponent_pool.state_dict()}
+                    )
+                else:
+                    sync_payload = {"ok": True}
+                if _is_distributed(world_size):
+                    p_box = [sync_payload if rank == 0 else None]
+                    dist.broadcast_object_list(p_box, src=0)
+                    sync_payload = p_box[0]
+                if not sync_payload.get("ok", False):
+                    raise _reconstruct_rank0_error(
+                        str(sync_payload.get("err_type", "RuntimeError")),
+                        str(sync_payload.get("err_msg", "Periodic pool registration failed")),
+                    )
+                if rank != 0:
+                    opponent_pool.load_state_dict(sync_payload["state"])
+                if opponent_mixer is not None:
+                    opponent_mixer.sync_cache()
 
         if rank == 0 and not stopped_by_signal and not halted_by_watchdog:
             write_run_status(
@@ -1513,14 +2168,18 @@ def main() -> None:
     ap.add_argument("--train-cfg", required=True)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--text-emb-cache", default=None)
+    ap.add_argument("--init-from", default=None)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
 
     run_dir = Path(args.run_dir)
+    train_cfg = TrainConfig.from_yaml(args.train_cfg)
+    if args.init_from:
+        train_cfg.init_from = args.init_from
     run_training(
         model_cfg=ModelConfig.from_yaml(args.model_cfg),
-        train_cfg=TrainConfig.from_yaml(args.train_cfg),
+        train_cfg=train_cfg,
         run_dir=run_dir,
         text_emb_cache=Path(args.text_emb_cache) if args.text_emb_cache else None,
         resume=args.resume,
