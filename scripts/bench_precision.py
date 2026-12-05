@@ -472,10 +472,10 @@ def main(argv: list[str] | None = None) -> int:
         device_override=args.device,
         push_run=args.push_run,
     )
-    if args.push_run and report is not None and not upload_ok:
-        return 1
     if report is not None and any(not c.get("parity_gate_passed", False) for c in report.get("cells", {}).values()):
         return 2
+    if args.push_run and report is not None and not upload_ok:
+        return 1
     return 0
 
 

@@ -169,8 +169,9 @@ def test_bench_precision_refuses_cuda_only_cells_on_cpu_and_nonzero_on_gate_fail
                 ]
             )
 
-    # Parity gate failure must keep JSON report AND return non-zero exit code (2)
+    # Parity gate failure must keep JSON report AND return exit code 2 even if --push-run also fails
     monkeypatch.setattr(mod, "_kl_vs_reference", lambda *a, **kw: (0.25, 0.50))
+    monkeypatch.setattr(mod.artifact_sync, "is_configured", lambda: False)
     out_fail = tmp_path / "gate_fail"
     rc = mod.main(
         [
@@ -186,6 +187,8 @@ def test_bench_precision_refuses_cuda_only_cells_on_cpu_and_nonzero_on_gate_fail
             "cpu",
             "--out",
             str(out_fail),
+            "--push-run",
+            "stage2b_bench",
         ]
     )
     assert rc == 2
