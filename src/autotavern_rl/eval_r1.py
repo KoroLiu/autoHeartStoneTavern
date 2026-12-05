@@ -11,7 +11,7 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ import torch
 from autotavern_rl.action_filter import F_TURN, ActionFilter
 from autotavern_rl.diagnose import TurnStatsAccumulator, turn_snapshot
 from autotavern_rl.env_runner import build_env_config
+from autotavern_rl.eval_bench import EvalInterrupted  # noqa: F401  (re-exported for callers)
 from autotavern_rl.firestone_curves import CURVE_SOURCE
 from autotavern_rl.model import EntityTransformerPolicy
 from autotavern_rl.obs_adapter import ObsAdapter
@@ -34,6 +35,9 @@ DECODINGS = ("sample", "greedy")
 N_SEATS = 8
 LIBRARY_SIGMA = 0.25
 GREEDY_MAX_ACTIONS_PER_TURN = 60  # same per-turn cap `evaluate_vs_bots` applies to greedy play
+_FUSE_KEYS = ("zero_mask", "rejected", "max_wave_steps", "library_stall", "sim_guard", "forced_end_turns")
+
+
 
 
 def _seeded_env(seeds: Sequence[int], controlled: Sequence[int], threads: int, config: dict | None) -> Any:
@@ -85,7 +89,9 @@ class _GameLoop:
         timing: dict[str, float],
         max_wave_steps: int,
         max_consecutive_rejected: int,
+        should_stop: Callable[[], bool] | None = None,
     ) -> None:
+        self.should_stop = should_stop
         self.env, self.model, self.adapter = env, model, adapter
         self.learner_slot = np.asarray(learner_slot, dtype=np.int64)
         self.learner_seat = np.asarray(learner_seat, dtype=np.int64)
@@ -146,6 +152,8 @@ class _GameLoop:
         wave_steps = 0
         obs = env.observe()
         while not self.done.all():
+            if self.should_stop is not None and self.should_stop():
+                raise EvalInterrupted("stop requested")
             wave_steps += 1
             if self.max_wave_steps > 0 and wave_steps > self.max_wave_steps:
                 for g in np.flatnonzero(~self.done):
@@ -256,8 +264,10 @@ def evaluate_r1(
     curve_source: str = CURVE_SOURCE,
     max_wave_steps: int = 6000,
     max_consecutive_rejected: int = 10,
+    k_offset: int = 0,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """R1 exam on one tier. T0: learner + 7 engine bots. T1-T4: 8 controlled seats, 7 of them
+    """R1 exam on one tier, games k = k_offset .. k_offset + n_games - 1 (chunks merge exactly by k). T0: learner + 7 engine bots. T1-T4: 8 controlled seats, 7 of them
     library seats injected from the EXAM library and scaled to that tier's curve (sigma 0.25)."""
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}, got {tier!r}")
@@ -279,10 +289,11 @@ def evaluate_r1(
         library_info = {k: lib_meta.get(k) for k in ("library", "split", "n_entries", "sim_version", "source")}
 
     config = build_env_config()
-    seeds = [seed_for(seedset, k) for k in range(int(n_games))]
-    seats = np.array([k % N_SEATS for k in range(int(n_games))], dtype=np.int64)
+    kk = list(range(int(k_offset), int(k_offset) + int(n_games)))
+    seeds = [seed_for(seedset, k) for k in kk]
+    seats = np.array([k % N_SEATS for k in kk], dtype=np.int64)
     diag = TurnStatsAccumulator()
-    fuse = {k: 0 for k in ("zero_mask", "rejected", "max_wave_steps", "library_stall", "sim_guard", "forced_end_turns")}
+    fuse = {k: 0 for k in _FUSE_KEYS}
     timing = {"env_step_s": 0.0, "inject_s": 0.0, "inject_calls": 0}
     placement = np.zeros(int(n_games), dtype=np.int64)
     truncated = np.zeros(int(n_games), dtype=bool)
@@ -293,7 +304,7 @@ def evaluate_r1(
     devices = [device.index or 0] if device.type == "cuda" else []
     try:
         with torch.random.fork_rng(devices=devices):
-            torch.manual_seed(seed_for(seedset, 0))
+            torch.manual_seed(seeds[0])
             if tier == "T0":
                 groups = [(np.flatnonzero(seats == s), (int(s),)) for s in range(N_SEATS)]
             else:
@@ -313,7 +324,7 @@ def evaluate_r1(
                     ]
                 loop = _GameLoop(
                     env, raw_model, adapter, learner_slot, seats[ks], ctls, deterministic, device,
-                    diag, fuse, timing, max_wave_steps, max_consecutive_rejected,
+                    diag, fuse, timing, max_wave_steps, max_consecutive_rejected, should_stop,
                 )
                 loop.run()
                 placement[ks] = loop.placement
@@ -326,39 +337,17 @@ def evaluate_r1(
 
     wall = time.perf_counter() - t_start
     rows = [
-        {"k": k, "seed": seeds[k], "seat": int(seats[k]), "placement": int(placement[k]), "truncated": bool(truncated[k])}
-        for k in range(int(n_games))
+        {"k": kk[i], "seed": seeds[i], "seat": int(seats[i]), "placement": int(placement[i]), "truncated": bool(truncated[i])}
+        for i in range(int(n_games))
     ]
     if out_games is not None:
         _write_jsonl_atomic(Path(out_games), rows)
-    pl = placement[~truncated]
-    n_ok = int(pl.size)
-
-    def _rate(hit: int) -> dict[str, Any]:
-        lo, hi = binom_ci(hit, n_ok)
-        return {"rate": hit / n_ok if n_ok else None, "lo": lo, "hi": hi, "k": hit, "n": n_ok}
-
-    return {
+    head = {
         "tier": tier,
         "decoding": decoding,
         "seedset": int(seedset),
-        "n": int(n_games),
-        "avg_placement": mean_ci(pl) if n_ok else {"mean": None, "lo": None, "hi": None, "n": 0, "n_clusters": 0},
-        "top1": _rate(int((pl == 1).sum())),
-        "top4": _rate(int((pl <= 4).sum())),
-        "truncated": int(truncated.sum()),
-        "inject_fail": int(inject_fail),
-        "fuse": fuse,
         "library": library_info,
         "library_sigma": LIBRARY_SIGMA if tier != "T0" else None,
-        "diag": {str(t): v for t, v in diag.summary().items()},
-        "timing": {
-            "wall_s": wall,
-            "sec_per_game": wall / max(1, int(n_games)),
-            "env_step_s": timing["env_step_s"],
-            "inject_calls": int(timing["inject_calls"]),
-            "inject_ms_mean": 1000.0 * timing["inject_s"] / max(1, timing["inject_calls"]),
-        },
         "manifest": build_manifest(
             kind="eval_r1",
             model_cfg=getattr(raw_model, "cfg", None),
@@ -374,6 +363,72 @@ def evaluate_r1(
             },
         ),
     }
+    timing_out = {
+        "wall_s": wall,
+        "env_step_s": timing["env_step_s"],
+        "inject_s": timing["inject_s"],
+        "inject_calls": int(timing["inject_calls"]),
+    }
+    return _summarize(head, rows, inject_fail, fuse, timing_out, diag)
+
+
+def _summarize(
+    head: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    inject_fail: int,
+    fuse: Mapping[str, int],
+    timing: Mapping[str, float],
+    diag: TurnStatsAccumulator,
+) -> dict[str, Any]:
+    pl = np.array([r["placement"] for r in rows if not r["truncated"]], dtype=np.float64)
+    n_ok = int(pl.size)
+
+    def _rate(hit: int) -> dict[str, Any]:
+        lo, hi = binom_ci(hit, n_ok)
+        return {"rate": hit / n_ok if n_ok else None, "lo": lo, "hi": hi, "k": hit, "n": n_ok}
+
+    n = len(rows)
+    manifest = dict(head["manifest"])
+    manifest["extra"] = {**manifest.get("extra", {}), "n_games": n}
+    return {
+        **head,
+        "n": n,
+        "avg_placement": mean_ci(pl) if n_ok else {"mean": None, "lo": None, "hi": None, "n": 0, "n_clusters": 0},
+        "top1": _rate(int((pl == 1).sum())),
+        "top4": _rate(int((pl <= 4).sum())),
+        "truncated": int(sum(bool(r["truncated"]) for r in rows)),
+        "inject_fail": int(inject_fail),
+        "fuse": dict(fuse),
+        "diag": {str(t): v for t, v in diag.summary().items()},
+        "diag_state": diag.state_dict(),
+        "timing": {
+            **dict(timing),
+            "sec_per_game": float(timing["wall_s"]) / max(1, n),
+            "inject_ms_mean": 1000.0 * float(timing["inject_s"]) / max(1, int(timing["inject_calls"])),
+        },
+        "manifest": manifest,
+    }
+
+
+def merge_r1(parts: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Combine chunk results of one tier/decoding (rows = all chunks' game rows, any order)."""
+    if not parts:
+        raise ValueError("no parts to merge")
+    diag = TurnStatsAccumulator()
+    fuse = {k: 0 for k in _FUSE_KEYS}
+    timing = {"wall_s": 0.0, "env_step_s": 0.0, "inject_s": 0.0, "inject_calls": 0}
+    for p in parts:
+        diag.merge_state(p["diag_state"])
+        for k in fuse:
+            fuse[k] += int(p["fuse"].get(k, 0))
+        for k in timing:
+            timing[k] += p["timing"][k]
+    head = {k: parts[0][k] for k in ("tier", "decoding", "seedset", "library", "library_sigma", "manifest")}
+    rows = sorted(rows, key=lambda r: int(r["k"]))
+    ks = [int(r["k"]) for r in rows]
+    if len(set(ks)) != len(ks):
+        raise ValueError("duplicate game k across chunks")
+    return _summarize(head, rows, sum(int(p["inject_fail"]) for p in parts), fuse, timing, diag)
 
 
 def _read_games(path: Path) -> dict[int, dict]:

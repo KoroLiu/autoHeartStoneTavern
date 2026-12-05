@@ -1,0 +1,446 @@
+"""Evaluation suite: R1 / R2 / R3 for one checkpoint (or every new slim checkpoint in watch mode).
+
+Output `evals/<name>/`: `manifest.json`, `r1_<tier>_<decoding>.json` + `_games.jsonl`,
+`r2_<mode>.json` + `_items.jsonl`, `r3.json` + `_tables.jsonl`, `summary.json`.
+
+Resume (Review Focus 4): every finished subtask is written atomically (data file first, then its
+JSON) and listed in `summary.json`; a restart skips it. Inside a subtask, R1 runs in chunks of games
+and R3 in chunks of tables (persisted under `.parts/`), R2 appends one line per answered question.
+On SIGTERM the run stops at the next game step / question: finished chunks and questions are kept,
+the partial chunk is dropped, and the process exits with `EXIT_INTERRUPTED` so a side worker can
+restart the same command later.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from autotavern_rl import artifact_sync
+from autotavern_rl.arena import HELD_OUT, load_policy, play_tables, rate
+from autotavern_rl.eval_bench import EvalInterrupted, evaluate_tavernbench
+from autotavern_rl.eval_r1 import TIERS, _write_jsonl_atomic, evaluate_r1, merge_r1
+from autotavern_rl.firestone_curves import load_curves
+from autotavern_rl.provenance import build_manifest, write_manifest
+from autotavern_rl.stats import SEEDSET_ACCEPT, SEEDSET_SELECT, SEEDSET_SMOKE
+
+SEEDSETS = {"accept": SEEDSET_ACCEPT, "select": SEEDSET_SELECT, "smoke": SEEDSET_SMOKE}
+EXIT_INTERRUPTED = 75  # EX_TEMPFAIL: stopped on request, safe to rerun the same command
+_SLIM_RE = re.compile(r"^slim_step_(\d{8})\.pt$")
+
+
+def _after_subtask(key: str) -> None:
+    """Test hook, called after each subtask is committed."""
+
+
+class _Stop:
+    def __init__(self) -> None:
+        self.flag = False
+
+    def set(self, *_: Any) -> None:
+        self.flag = True
+
+    def is_set(self) -> bool:
+        return self.flag
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(8 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _write_json(path: Path, obj: Any) -> None:
+    write_manifest(path, obj)  # atomic temp-file + os.replace JSON writer
+
+
+def _read_json(path: Path) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    out = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            break  # a torn last line from a killed writer: everything before it is intact
+    return out
+
+
+def _pool_paths(spec: str | None) -> list[Path]:
+    if not spec:
+        return []
+    p = Path(spec)
+    if p.is_dir():
+        return sorted(q for q in p.iterdir() if q.is_file() and q.suffix == ".pt")
+    return [Path(x) for x in spec.split(",") if x.strip()]
+
+
+def _subtasks(args: argparse.Namespace) -> list[str]:
+    keys = [f"r1_{t}_{d}" for t in args.r1_tiers for d in args.decoding]
+    keys += [f"r2_{m}" for m in args.r2]
+    if args.r3_pool:
+        keys.append("r3")
+    return keys
+
+
+class _Suite:
+    def __init__(self, args: argparse.Namespace, stop: _Stop) -> None:
+        self.args = args
+        self.stop = stop
+        self.device = torch.device(args.device)
+        self.seedset = SEEDSETS[args.seedset]
+        self.curves, self.curve_meta = (None, {})
+        if args.curves:
+            self.curves, self.curve_meta = load_curves(Path(args.curves))
+        self.pool = _pool_paths(args.r3_pool)
+
+    # ---------------------------------------------------------------- config / bookkeeping
+    def _config(self, ckpt_sha: str) -> dict[str, Any]:
+        a = self.args
+        return {
+            "ckpt_sha256": ckpt_sha,
+            "seedset": a.seedset,
+            "r1_tiers": list(a.r1_tiers),
+            "r1_games": a.r1_games,
+            "r1_chunk": a.r1_chunk,
+            "r2": list(a.r2),
+            "r2_max_per_scenario": a.r2_max_per_scenario,
+            "lookahead_sims": a.lookahead_sims,
+            "r3_pool": {p.stem: _sha256(p) for p in self.pool},
+            "r3_tables": a.r3_tables,
+            "r3_chunk": a.r3_chunk,
+            "decoding": list(a.decoding),
+            "library_sha256": _sha256(Path(a.library)) if a.library else None,
+            "curves_sha256": _sha256(Path(a.curves)) if a.curves else None,
+        }
+
+    def _upload(self, d: Path, name: str, files: list[Path]) -> None:
+        if not self.args.push_run or not artifact_sync.is_configured():
+            return
+        for f in files:
+            ok = artifact_sync.upload_file(f, self.args.push_run, "evals", remote_name=f"{name}__{f.name}")
+            print(f"[eval_suite] upload {name}__{f.name}: {'OK' if ok else 'FAILED (kept locally)'}", flush=True)
+
+    # ---------------------------------------------------------------- subtasks
+    def _r1(self, model, adapter, d: Path, key: str) -> dict:
+        _, tier, decoding = key.split("_")
+        a = self.args
+        parts_dir = d / ".parts" / key
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        parts, rows = [], []
+        for c, k0 in enumerate(range(0, a.r1_games, a.r1_chunk)):
+            pj, pg = parts_dir / f"chunk_{c:04d}.json", parts_dir / f"chunk_{c:04d}_games.jsonl"
+            if not (pj.exists() and pg.exists()):
+                if self.stop.is_set():
+                    raise EvalInterrupted("stop requested")
+                res = evaluate_r1(
+                    model,
+                    adapter,
+                    tier=tier,
+                    library_path=Path(a.library) if a.library else None,
+                    curves=self.curves,
+                    n_games=min(a.r1_chunk, a.r1_games - k0),
+                    seedset=self.seedset,
+                    decoding=decoding,
+                    device=self.device,
+                    threads=a.threads,
+                    out_games=pg,
+                    curve_source=self.curve_meta.get("curve_source") or "37.2",
+                    k_offset=k0,
+                    should_stop=self.stop.is_set,
+                )
+                _write_json(pj, res)
+            parts.append(_read_json(pj))
+            rows += _read_jsonl(pg)
+        merged = merge_r1(parts, rows)
+        merged.pop("diag_state", None)
+        _write_jsonl_atomic(d / f"{key}_games.jsonl", sorted(rows, key=lambda r: r["k"]))
+        _write_json(d / f"{key}.json", merged)
+        shutil.rmtree(parts_dir, ignore_errors=True)
+        return {
+            "avg_placement": merged["avg_placement"],
+            "top4": merged["top4"]["rate"],
+            "top1": merged["top1"]["rate"],
+            "n": merged["n"],
+            "truncated": merged["truncated"],
+            "sec_per_game": merged["timing"]["sec_per_game"],
+        }
+
+    def _r2(self, model, adapter, d: Path, key: str) -> dict:
+        mode = key.split("_", 1)[1]
+        a = self.args
+        if not a.bench_root:
+            raise SystemExit("R2 needs --bench-root or AUTOTAVERN_BENCH_ROOT")
+        (d / ".parts").mkdir(parents=True, exist_ok=True)
+        progress = d / ".parts" / f"{key}.progress.jsonl"
+        done = {r["id"]: r for r in _read_jsonl(progress)} if progress.exists() else {}
+        with open(progress, "a", encoding="utf-8") as fp:
+
+            def _on_item(rec: dict) -> None:
+                fp.write(json.dumps(rec) + "\n")
+                fp.flush()
+
+            res = evaluate_tavernbench(
+                model,
+                adapter,
+                Path(a.bench_root),
+                device=self.device,
+                max_per_scenario=a.r2_max_per_scenario,
+                mode=mode,
+                lookahead_sims=a.lookahead_sims,
+                out_items=d / f"{key}_items.jsonl",
+                resume=done,
+                on_item=_on_item,
+                should_stop=self.stop.is_set,
+            )
+        _write_json(d / f"{key}.json", res)
+        progress.unlink(missing_ok=True)
+        return {
+            "decision_accuracy": res["decision_accuracy"],
+            "groups": {g: v["acc"] for g, v in res["groups"].items()},
+            "fallback_count": res["fallback_count"],
+        }
+
+    def _r3(self, model, name: str, info: dict, d: Path) -> dict:
+        a = self.args
+        policies = {name: model}
+        pol_info = {name: info}
+        for p in self.pool:
+            if p.stem == name:
+                continue
+            m, _, i = load_policy(p, self.device)
+            policies[p.stem], pol_info[p.stem] = m, i
+        decoding = a.decoding[0]  # primary decoding (sample unless overridden)
+        parts_dir = d / ".parts" / "r3"
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        tables: list[dict] = []
+        for c, k0 in enumerate(range(0, a.r3_tables, a.r3_chunk)):
+            pt = parts_dir / f"chunk_{c:04d}_tables.jsonl"
+            if not pt.exists():
+                if self.stop.is_set():
+                    raise EvalInterrupted("stop requested")
+                play_tables(
+                    policies,
+                    n_tables=min(a.r3_chunk, a.r3_tables - k0),
+                    seedset=self.seedset,
+                    decoding=decoding,
+                    device=self.device,
+                    threads=a.threads,
+                    out_tables=pt,
+                    k_offset=k0,
+                    should_stop=self.stop.is_set,
+                )
+            tables += _read_jsonl(pt)
+        tables.sort(key=lambda t: t["k"])
+        ratings = rate(tables)
+        held = {}
+        for ref in HELD_OUT:
+            if ref in ratings and ref != name and name in ratings:
+                diff = ratings[name]["conservative"] - ratings[ref]["conservative"]
+                held[ref] = {
+                    "ref_conservative": ratings[ref]["conservative"],
+                    "candidate_conservative": ratings[name]["conservative"],
+                    "candidate_minus_ref": diff,
+                    "candidate_above_ref": diff > 0,
+                }
+        out = {
+            "candidate": name,
+            "decoding": decoding,
+            "seedset": self.seedset,
+            "n_tables": len(tables),
+            "truncated": sum(1 for t in tables if t["truncated"]),
+            "pool": sorted(policies),
+            "ratings": ratings,
+            "held_out": held,
+            "policies": pol_info,
+            "manifest": build_manifest(
+                kind="eval_r3",
+                model_cfg=getattr(model, "cfg", None),
+                train_cfg=None,
+                model=model,
+                seedset=self.seedset,
+                n_gpus=1 if self.device.type == "cuda" else 0,
+                extra={"label": name, "decoding": decoding, "n_tables": len(tables)},
+            ),
+        }
+        _write_jsonl_atomic(d / "r3_tables.jsonl", tables)
+        _write_json(d / "r3.json", out)
+        shutil.rmtree(parts_dir, ignore_errors=True)
+        return {"candidate": ratings.get(name), "held_out": held, "n_tables": len(tables)}
+
+    # ---------------------------------------------------------------- one checkpoint
+    def run_one(self, ckpt: Path, name: str) -> int:
+        d = Path(self.args.out) / name
+        d.mkdir(parents=True, exist_ok=True)
+        ckpt_sha = _sha256(ckpt)
+        cfg = self._config(ckpt_sha)
+        summ_path = d / "summary.json"
+        summary = _read_json(summ_path) if summ_path.exists() else {"name": name, "completed": [], "results": {}}
+        if "config" in summary and summary["config"] != cfg:
+            changed = sorted(k for k in cfg if summary["config"].get(k) != cfg[k])
+            raise SystemExit(
+                f"eval_suite: {d.name} was started with a different config ({', '.join(changed)}); "
+                "use a new --name or delete that directory"
+            )
+        summary["config"] = cfg
+        keys = _subtasks(self.args)
+        model, adapter, info = load_policy(ckpt, self.device)
+        if not (d / "manifest.json").exists():
+            man = build_manifest(
+                kind="eval_suite",
+                model_cfg=model.cfg,
+                train_cfg=None,
+                model=model,
+                seedset=self.seedset,
+                n_gpus=1 if self.device.type == "cuda" else 0,
+                extra={"label": name, "seedset_name": self.args.seedset, "ckpt_name": ckpt.name, "ckpt_sha256": ckpt_sha},
+            )
+            _write_json(d / "manifest.json", man)
+            self._upload(d, name, [d / "manifest.json"])
+        for key in keys:
+            if key in summary["completed"]:
+                continue
+            summary.update(status="running", pending=[k for k in keys if k not in summary["completed"]])
+            _write_json(summ_path, summary)
+            t0 = time.perf_counter()
+            try:
+                if self.stop.is_set():
+                    raise EvalInterrupted("stop requested")
+                if key.startswith("r1_"):
+                    head = self._r1(model, adapter, d, key)
+                    files = [d / f"{key}.json", d / f"{key}_games.jsonl"]
+                elif key.startswith("r2_"):
+                    head = self._r2(model, adapter, d, key)
+                    files = [d / f"{key}.json", d / f"{key}_items.jsonl"]
+                else:
+                    head = self._r3(model, name, info, d)
+                    files = [d / "r3.json", d / "r3_tables.jsonl"]
+            except EvalInterrupted:
+                summary.update(status="interrupted", pending=[k for k in keys if k not in summary["completed"]])
+                _write_json(summ_path, summary)
+                print(f"[eval_suite] {name}: stopped during {key}; rerun the same command to resume", flush=True)
+                return EXIT_INTERRUPTED
+            head["wall_s"] = round(time.perf_counter() - t0, 3)
+            summary["completed"].append(key)
+            summary["results"][key] = head
+            summary["pending"] = [k for k in keys if k not in summary["completed"]]
+            _write_json(summ_path, summary)
+            print(f"[eval_suite] {name}: {key} done in {head['wall_s']:.1f}s", flush=True)
+            self._upload(d, name, files + [summ_path])
+            _after_subtask(key)
+            if self.stop.is_set() and summary["pending"]:
+                summary["status"] = "interrupted"
+                _write_json(summ_path, summary)
+                return EXIT_INTERRUPTED
+        summary["status"] = "complete"
+        _write_json(summ_path, summary)
+        self._upload(d, name, [summ_path])
+        shutil.rmtree(d / ".parts", ignore_errors=True)
+        return 0
+
+    # ---------------------------------------------------------------- watch mode
+    def watch(self, ckpt_dir: Path, prefix: str) -> int:
+        polls = 0
+        while not self.stop.is_set():
+            for p in sorted(ckpt_dir.iterdir()):
+                m = _SLIM_RE.match(p.name)
+                if not m:
+                    continue
+                name = f"{prefix}_step{m.group(1)}"
+                summ = Path(self.args.out) / name / "summary.json"
+                if summ.exists() and _read_json(summ).get("status") == "complete":
+                    continue
+                rc = self.run_one(p, name)
+                if rc != 0:
+                    return rc
+            polls += 1
+            if self.args.max_polls and polls >= self.args.max_polls:
+                return 0
+            for _ in range(int(self.args.poll_s)):
+                if self.stop.is_set():
+                    break
+                time.sleep(1)
+        return EXIT_INTERRUPTED
+
+
+def _csv(raw: str) -> list[str]:
+    return [x.strip() for x in raw.split(",") if x.strip()]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="R1/R2/R3 evaluation suite for a checkpoint (resumable)")
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--ckpt", help="Checkpoint to evaluate")
+    src.add_argument("--watch", help="<run>/checkpoints: evaluate every slim checkpoint as it appears")
+    ap.add_argument("--every-slim", action="store_true", help="With --watch: evaluate every slim_step_*.pt")
+    ap.add_argument("--name", required=True, help="Eval label (watch mode: prefix; `<name>_stepNNNNNNNN`)")
+    ap.add_argument("--out", required=True, help="Output root, e.g. <run>/evals")
+    ap.add_argument("--seedset", choices=sorted(SEEDSETS), default="accept")
+    ap.add_argument("--r1-tiers", type=_csv, default=list(TIERS))
+    ap.add_argument("--r1-games", type=int, default=512)
+    ap.add_argument("--r1-chunk", type=int, default=64, help="Games per resumable R1 chunk")
+    ap.add_argument("--r2", type=_csv, default=["network", "lookahead"])
+    ap.add_argument("--r2-max-per-scenario", type=int, default=None, help="Smoke only; default = all 288 tasks")
+    ap.add_argument("--lookahead-sims", type=int, default=256)
+    ap.add_argument("--bench-root", default=os.environ.get("AUTOTAVERN_BENCH_ROOT"))
+    ap.add_argument("--r3-pool", default=None, help="Directory of .pt files or comma list; names = file stems")
+    ap.add_argument("--r3-tables", type=int, default=256)
+    ap.add_argument("--r3-chunk", type=int, default=16, help="Tables per resumable R3 chunk")
+    ap.add_argument("--decoding", type=_csv, default=["sample", "greedy"], help="First one is the primary (R3 uses it)")
+    ap.add_argument("--library", default=None, help="R1 exam library (.jsonl.gz, split=exam)")
+    ap.add_argument("--curves", default=None, help="R1 curves JSON from firestone_curves")
+    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--push-run", default=None, help="Upload results to the VPS under this run (category evals)")
+    ap.add_argument("--poll-s", type=int, default=60)
+    ap.add_argument("--max-polls", type=int, default=0, help="Watch mode: stop after N polls (0 = forever)")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    bad = [t for t in args.r1_tiers if t not in TIERS] + [x for x in args.decoding if x not in ("sample", "greedy")]
+    bad += [m for m in args.r2 if m not in ("network", "lookahead")]
+    if bad:
+        raise SystemExit(f"eval_suite: unknown tier/decoding/r2 mode: {bad}")
+    if any(t != "T0" for t in args.r1_tiers) and not (args.library and args.curves):
+        raise SystemExit("eval_suite: R1 tiers T1-T4 need --library (exam split) and --curves")
+    if args.watch and not args.every_slim:
+        raise SystemExit("eval_suite: --watch needs --every-slim")
+    if min(args.r1_chunk, args.r3_chunk) < 1:
+        raise SystemExit("eval_suite: chunk sizes must be >= 1")
+    stop = _Stop()
+    handlers: dict[int, Callable] = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        handlers[sig] = signal.signal(sig, stop.set)
+    try:
+        suite = _Suite(args, stop)
+        if args.watch:
+            return suite.watch(Path(args.watch), args.name)
+        return suite.run_one(Path(args.ckpt), args.name)
+    finally:
+        for sig, h in handlers.items():
+            signal.signal(sig, h)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

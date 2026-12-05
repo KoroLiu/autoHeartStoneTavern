@@ -8,6 +8,7 @@ import json
 import sys
 import time
 from collections import defaultdict
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,10 @@ POLICY_MAP = frozenset({"D2", "D4", "N1", "N2"})
 LOOKAHEAD_SCENARIOS = frozenset({*(f"{c}{k}" for c in "POT" for k in range(1, 6)), "E3", "D3", "D5"})
 VALUE_RANK = frozenset({"D1"}) | LOOKAHEAD_SCENARIOS
 _GROUP_ORDER = ("policy_map", "value_rank", "engine_combat")
+
+
+class EvalInterrupted(RuntimeError):
+    """An evaluation loop saw `should_stop()` and returned control without a final result."""
 
 
 def _scenario_group(sc: str) -> str:
@@ -432,8 +437,17 @@ def evaluate_tavernbench(
     lookahead_sims: int = 256,
     value_readout: str = "scalar",
     out_items: Path | None = None,
+    resume: Mapping[str, Mapping[str, Any]] | None = None,
+    on_item: Callable[[dict[str, Any]], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate policy on TavernBench state-backed play tasks and score via official `tavernbench.score`."""
+    """Evaluate policy on TavernBench state-backed play tasks and score via official `tavernbench.score`.
+
+    Resume (Review Focus 4): `resume` maps question id -> a finished item record (as passed to
+    `on_item`, which is called after every newly answered question); those questions are scored
+    from the record instead of re-answered. When `should_stop()` turns true after a question,
+    `EvalInterrupted` is raised.
+    """
     if mode not in ("network", "lookahead"):
         raise ValueError(f"Unsupported mode: {mode!r} (expected 'network' or 'lookahead')")
     if value_readout not in ("scalar", "placement"):
@@ -489,32 +503,45 @@ def evaluate_tavernbench(
                 continue
             sc_counts[sc] += 1
 
-            t0 = time.perf_counter()
-            ans_obj, rec = _answer_state_task_with_record(
-                sc,
-                st_row,
-                raw_model,
-                adapter,
-                device,
-                tb_engine,
-                combat_rollouts=combat_rollouts,
-                mode=mode,
-                lookahead_sims=lookahead_sims,
-                value_readout=value_readout,
-            )
-            dt = time.perf_counter() - t0
-            row = {
-                "id": tid,
-                "model": "autotavern_rl",
-                "response": json.dumps(ans_obj),
-                "error": None,
-                "latency_s": round(dt, 4),
-            }
+            prev = resume.get(tid) if resume is not None else None
+            if prev is not None:
+                rec = dict(prev)
+                row = {
+                    "id": tid,
+                    "model": "autotavern_rl",
+                    "response": rec["response"],
+                    "error": None,
+                    "latency_s": rec.get("latency_s"),
+                }
+                ok_int = int(bool(rec["correct"]))
+                graded_f = float(rec["graded"])
+                dt = float(rec.get("latency_s") or 0.0)
+            else:
+                t0 = time.perf_counter()
+                ans_obj, rec = _answer_state_task_with_record(
+                    sc,
+                    st_row,
+                    raw_model,
+                    adapter,
+                    device,
+                    tb_engine,
+                    combat_rollouts=combat_rollouts,
+                    mode=mode,
+                    lookahead_sims=lookahead_sims,
+                    value_readout=value_readout,
+                )
+                dt = time.perf_counter() - t0
+                row = {
+                    "id": tid,
+                    "model": "autotavern_rl",
+                    "response": json.dumps(ans_obj),
+                    "error": None,
+                    "latency_s": round(dt, 4),
+                }
+                ok, graded = tb_score.score_answer(labels[tid], row)
+                ok_int = int(ok)
+                graded_f = float(graded)
             rows.append(row)
-
-            ok, graded = tb_score.score_answer(labels[tid], row)
-            ok_int = int(ok)
-            graded_f = float(graded)
             sc_correct[sc] += ok_int
             sc_graded[sc] += graded_f
 
@@ -528,7 +555,10 @@ def evaluate_tavernbench(
             rec["correct"] = bool(ok_int)
             rec["graded"] = graded_f
             rec["latency_s"] = round(dt, 4)
+            rec["response"] = row["response"]
             item_records.append(rec)
+            if prev is None and on_item is not None:
+                on_item(rec)
 
             if sc in _COMBAT_SCENARIOS:
                 combat_correct += ok_int
@@ -538,6 +568,8 @@ def evaluate_tavernbench(
                 decision_correct += ok_int
                 decision_graded += graded_f
                 decision_n += 1
+            if should_stop is not None and should_stop():
+                raise EvalInterrupted("stop requested")
     finally:
         if was_training:
             raw_model.train()

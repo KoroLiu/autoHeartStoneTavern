@@ -679,3 +679,14 @@ def test_pull_all_counts_unreadable_file_listing(tmp_path, receiver, monkeypatch
     monkeypatch.setattr(pull, "list_vps_files", lambda *a, **k: None)
     stats = pull.main(["--base-url", base, "--view-key", _VIEW, "--all", "--what", "ckpt", "--out-dir", str(tmp_path / "o")])
     assert stats["failed"] >= 1
+
+
+def test_remote_name_stores_under_prefixed_name_and_is_validated(tmp_path, receiver):
+    base, data_dir, _, _, _ = receiver
+    src = tmp_path / "r1_T1_sample.json"
+    src.write_text('{"x": 1}', encoding="utf-8")
+    ok = artifact_sync.upload_file(src, "runA", "evals", base_url=base, token=_TOKEN, remote_name="L-575__r1_T1_sample.json")
+    assert ok is True
+    assert (data_dir / "files" / "runA" / "evals" / "L-575__r1_T1_sample.json").read_bytes() == src.read_bytes()
+    assert not (data_dir / "files" / "runA" / "evals" / src.name).exists()
+    assert artifact_sync.upload_file(src, "runA", "evals", base_url=base, token=_TOKEN, remote_name="../x.json") is False

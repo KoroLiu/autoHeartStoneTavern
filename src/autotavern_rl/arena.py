@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,13 @@ from autotavern_rl.action_filter import F_TURN, ActionFilter
 from autotavern_rl.card_text_emb import load_or_build_card_tables
 from autotavern_rl.env_runner import build_env_config
 from autotavern_rl.eval_bench import _resolve_model_cfg_for_ckpt
-from autotavern_rl.eval_r1 import GREEDY_MAX_ACTIONS_PER_TURN, N_SEATS, _seeded_env, _write_jsonl_atomic
+from autotavern_rl.eval_r1 import (
+    GREEDY_MAX_ACTIONS_PER_TURN,
+    N_SEATS,
+    EvalInterrupted,
+    _seeded_env,
+    _write_jsonl_atomic,
+)
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
 from autotavern_rl.provenance import text_emb_report
@@ -78,8 +84,10 @@ def play_tables(
     out_tables: Path | None = None,
     max_wave_steps: int = 8000,
     max_consecutive_rejected: int = 10,
+    k_offset: int = 0,
+    should_stop: Callable[[], bool] | None = None,
 ) -> list[dict]:
-    """All 8 seats controlled, each by its own version's model; batched inference per version.
+    """Tables k = k_offset .. k_offset + n_tables - 1. All 8 seats controlled, each by its own version's model; batched inference per version.
 
     Fuses (a table is truncated, never hangs): all-zero mask on a ready unfinished seat,
     `max_consecutive_rejected` rejected actions on one seat, `max_wave_steps`.
@@ -91,8 +99,9 @@ def play_tables(
         raise ValueError("no policies")
     deterministic = decoding == "greedy"
     adapter = ObsAdapter(taverngym.layout())
-    seeds = [seed_for(seedset, k) for k in range(int(n_tables))]
-    lineups = [_lineup(names, k, seeds[k]) for k in range(int(n_tables))]
+    kk = list(range(int(k_offset), int(k_offset) + int(n_tables)))
+    seeds = [seed_for(seedset, k) for k in kk]
+    lineups = [_lineup(names, k, seed) for k, seed in zip(kk, seeds)]
     env = _seeded_env(seeds, tuple(range(N_SEATS)), threads, build_env_config())
     n_slots = env.n_slots
     slot_name = np.array([lineups[s // N_SEATS][s % N_SEATS] for s in range(n_slots)], dtype=object)
@@ -122,6 +131,8 @@ def play_tables(
         obs = env.observe()
         steps = 0
         while not slot_done.all():
+            if should_stop is not None and should_stop():
+                raise EvalInterrupted("stop requested")
             steps += 1
             if max_wave_steps > 0 and steps > max_wave_steps:
                 for t in range(int(n_tables)):
@@ -185,7 +196,7 @@ def play_tables(
         trunc = bool(table_trunc[t])
         tables.append(
             {
-                "k": t,
+                "k": kk[t],
                 "seed": seeds[t],
                 "decoding": decoding,
                 "seats": seats,

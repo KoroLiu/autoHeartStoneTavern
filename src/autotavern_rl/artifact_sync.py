@@ -237,6 +237,7 @@ def upload_file_digest(
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     timeout_s: float = 120.0,
     size: int | None = None,
+    remote_name: str | None = None,
 ) -> str | None:
     """Upload `path` and return the sha256 the VPS verified on commit, or None on any failure.
 
@@ -248,8 +249,9 @@ def upload_file_digest(
     replayed after resume), this copy is stored under `versioned_name()` instead of overwriting it.
     """
     path = Path(path)
-    if not _valid_run(run) or category not in CATEGORIES or not _valid_name(path.name):
-        print(f"[artifact_sync] refusing upload: bad run/category/name ({run!r}, {category!r}, {path.name!r})", flush=True)
+    base_name = path.name if remote_name is None else str(remote_name)
+    if not _valid_run(run) or category not in CATEGORIES or not _valid_name(base_name):
+        print(f"[artifact_sync] refusing upload: bad run/category/name ({run!r}, {category!r}, {base_name!r})", flush=True)
         return None
     base, tok = resolve_endpoint(base_url, token)
     if not base:
@@ -262,10 +264,10 @@ def upload_file_digest(
             raise OSError(f"{path} is smaller ({cur}) than the requested prefix ({n})")
         sha = _prefix_sha256(path, n)
         opener = _opener()
-        name = path.name
+        name = base_name
         outcome = _upload_once(opener, base, tok, path, run, category, name, n, sha, chunk, timeout_s)
         if outcome == "immutable":
-            name = versioned_name(path.name, sha)
+            name = versioned_name(base_name, sha)
             print(f"[artifact_sync] {path.name}: VPS holds different bytes under this name; uploading as {name}", flush=True)
             outcome = _upload_once(opener, base, tok, path, run, category, name, n, sha, chunk, timeout_s)
         return sha if outcome == "ok" else None
@@ -282,10 +284,15 @@ def upload_file(
     base_url: str | None = None,
     token: str | None = None,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+    remote_name: str | None = None,
 ) -> bool:
-    """Best-effort resumable upload; True only once the VPS has committed a sha256-verified copy."""
+    """Best-effort resumable upload; True only once the VPS has committed a sha256-verified copy.
+    `remote_name` stores the file under another (allowlisted) name, e.g. `<eval>__r1_T1_sample.json`."""
     return (
-        upload_file_digest(path, run, category, base_url=base_url, token=token, chunk_bytes=chunk_bytes) is not None
+        upload_file_digest(
+            path, run, category, base_url=base_url, token=token, chunk_bytes=chunk_bytes, remote_name=remote_name
+        )
+        is not None
     )
 
 
