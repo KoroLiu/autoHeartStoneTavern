@@ -1,0 +1,150 @@
+{
+ "heroStats": [
+  {
+   "heroCardId": "FAKE_HERO_A",
+   "dataPoints": 1,
+   "averagePosition": 4.5,
+   "warbandStats": [
+    {
+     "turn": 1,
+     "averageStats": 2.0
+    },
+    {
+     "turn": 2,
+     "averageStats": 8.0
+    },
+    {
+     "turn": 3,
+     "averageStats": 18.0
+    },
+    {
+     "turn": 4,
+     "averageStats": 32.0
+    },
+    {
+     "turn": 5,
+     "averageStats": 10.0
+    },
+    {
+     "turn": 7,
+     "averageStats": 98.0
+    },
+    {
+     "turn": 8,
+     "averageStats": 128.0
+    },
+    {
+     "turn": 9,
+     "averageStats": 162.0
+    },
+    {
+     "turn": 10,
+     "averageStats": 200.0
+    },
+    {
+     "turn": 11,
+     "averageStats": 242.0
+    },
+    {
+     "turn": 12,
+     "averageStats": 288.0
+    },
+    {
+     "turn": 13,
+     "averageStats": 338.0
+    },
+    {
+     "turn": 14,
+     "averageStats": 392.0
+    },
+    {
+     "turn": 15,
+     "averageStats": 450.0
+    },
+    {
+     "turn": 16,
+     "averageStats": 512.0
+    }
+   ],
+   "mmrPercentile": 100,
+   "timePeriod": "last-patch"
+  },
+  {
+   "heroCardId": "FAKE_HERO_B",
+   "dataPoints": 3,
+   "averagePosition": 4.5,
+   "warbandStats": [
+    {
+     "turn": 1,
+     "averageStats": 2.0
+    },
+    {
+     "turn": 2,
+     "averageStats": 8.0
+    },
+    {
+     "turn": 3,
+     "averageStats": 18.0
+    },
+    {
+     "turn": 4,
+     "averageStats": 32.0
+    },
+    {
+     "turn": 5,
+     "averageStats": 30.0
+    },
+    {
+     "turn": 7,
+     "averageStats": 98.0
+    },
+    {
+     "turn": 8,
+     "averageStats": 128.0
+    },
+    {
+     "turn": 9,
+     "averageStats": 162.0
+    },
+    {
+     "turn": 10,
+     "averageStats": 200.0
+    },
+    {
+     "turn": 11,
+     "averageStats": 242.0
+    },
+    {
+     "turn": 12,
+     "averageStats": 288.0
+    },
+    {
+     "turn": 13,
+     "averageStats": 338.0
+    },
+    {
+     "turn": 14,
+     "averageStats": 392.0
+    },
+    {
+     "turn": 15,
+     "averageStats": 450.0
+    },
+    {
+     "turn": 16,
+     "averageStats": 512.0
+    }
+   ],
+   "mmrPercentile": 100,
+   "timePeriod": "last-patch"
+  }
+ ],
+ "lastUpdateDate": "2026-12-05T00:00:00Z",
+ "dataPoints": 4,
+ "mmrPercentiles": [
+  {
+   "percentile": 100,
+   "mmr": 0
+  }
+ ]
+}
