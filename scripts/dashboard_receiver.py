@@ -81,6 +81,23 @@ def _committed_sha(target: Path, meta_path: Path) -> str | None:
     return None
 
 
+def _verified_committed_sha(target: Path, meta_path: Path) -> str | None:
+    """Like `_committed_sha` but also re-hashes the bytes: used wherever a reply would vouch for the VPS
+    copy (status "committed", idempotent commit), so even same-size corruption is never confirmed."""
+    sha = _committed_sha(target, meta_path)
+    if sha is None:
+        return None
+    try:
+        if _sha256_path(target) == sha:
+            return sha
+    except OSError:
+        pass
+    # Bytes no longer match: un-commit it (metadata gone -> listed nowhere, re-uploadable, not immutable).
+    print(f"[dashboard_receiver] committed file failed sha256 re-check, un-committing: {target}", flush=True)
+    meta_path.unlink(missing_ok=True)
+    return None
+
+
 def _state_paths(target: Path) -> tuple[Path, Path, Path]:
     d, n = target.parent, target.name
     return d / f".{n}.part", d / f".{n}.part.json", d / f".{n}.meta.json"
@@ -550,6 +567,8 @@ def make_handler(
             with _file_lock(target):
                 done_sha = _committed_sha(target, meta)
                 if done_sha == sha:
+                    done_sha = _verified_committed_sha(target, meta)  # None (and un-committed) if corrupted
+                if done_sha == sha:
                     self._send_json(HTTPStatus.OK, {"committed": True, "offset": total, "sha256": sha, "size": total})
                     return
                 if done_sha is not None and self._q(qs, "category") in IMMUTABLE_CATEGORIES:
@@ -599,6 +618,13 @@ def make_handler(
                 if done_sha is not None and done_sha != sha and self._q(qs, "category") in IMMUTABLE_CATEGORIES:
                     self._send_json(HTTPStatus.CONFLICT, {"error": "immutable", "committed_sha256": done_sha})
                     return
+                if done_sha == sha:
+                    # Same bytes already committed (e.g. a concurrent duplicate upload): never stage a second
+                    # copy that a later commit would swap in. The commit step re-verifies the stored file.
+                    part.unlink(missing_ok=True)
+                    part_meta.unlink(missing_ok=True)
+                    self._send_json(HTTPStatus.OK, {"offset": offset + len(body)})
+                    return
                 target.parent.mkdir(parents=True, exist_ok=True)
                 pm = _read_json(part_meta) or {}
                 if pm.get("sha256") != sha or int(pm.get("total", -1)) != total:
@@ -626,13 +652,19 @@ def make_handler(
             part, part_meta, meta = _state_paths(target)
             with _file_lock(target):
                 done_sha = _committed_sha(target, meta)
+                if done_sha == sha:
+                    # Idempotent re-commit: never touch the committed file or its metadata; vouch only for
+                    # bytes that still hash to `sha`.
+                    part.unlink(missing_ok=True)
+                    part_meta.unlink(missing_ok=True)
+                    if _verified_committed_sha(target, meta) == sha:
+                        self._send_json(HTTPStatus.OK, {"committed": True, "sha256": sha, "size": target.stat().st_size})
+                    else:
+                        self._send(HTTPStatus.CONFLICT, b"Committed copy failed verification\n")
+                    return
                 pm = _read_json(part_meta)
                 if pm is None or not part.exists():
-                    if done_sha == sha:  # idempotent re-commit, verified against the on-disk size
-                        size = target.stat().st_size
-                        self._send_json(HTTPStatus.OK, {"committed": True, "sha256": sha, "size": size})
-                    else:
-                        self._send(HTTPStatus.CONFLICT, b"No matching partial upload\n")
+                    self._send(HTTPStatus.CONFLICT, b"No matching partial upload\n")
                     return
                 if done_sha is not None and done_sha != sha and self._q(qs, "category") in IMMUTABLE_CATEGORIES:
                     self._send_json(HTTPStatus.CONFLICT, {"error": "immutable", "committed_sha256": done_sha})

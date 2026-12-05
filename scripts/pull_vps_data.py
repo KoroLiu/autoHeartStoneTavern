@@ -279,13 +279,18 @@ def main(argv: list[str] | None = None) -> dict[str, int] | None:
                 raise SystemExit("ERROR: with --what, pass --out-dir or set AUTOTAVERN_LOCAL_DATA_ROOT")
             out_root = Path(data_root) / "runs"
         targets = list(args.run)
+        total = {"downloaded": 0, "skipped": 0, "failed": 0}
         if args.all:
-            names = {str(f.get("run")) for f in (list_vps_files(base_url, view_key, None, no_proxy) or [])}
+            all_files = list_vps_files(base_url, view_key, None, no_proxy)
+            if all_files is None:
+                # Cannot see the artifact store: count it, and still pull what the run list shows.
+                print("[pull_vps_data] --all: file listing unavailable; runs known only from it are missed", file=sys.stderr)
+                total["failed"] += 1
+            names = {str(f.get("run")) for f in (all_files or []) if isinstance(f, dict)}
             names |= {str(r.get("run_name")) for r in list_vps_runs(base_url, view_key, no_proxy=no_proxy)}
             targets = sorted(n for n in names if _safe_component(n))
-        if not targets:
+        if not targets and not total["failed"]:
             raise SystemExit("ERROR: with --what, pass --run NAME (repeatable) or --all")
-        total = {"downloaded": 0, "skipped": 0, "failed": 0}
         for name in targets:
             st = pull_artifacts(base_url, view_key, name, what, out_root, no_proxy=no_proxy)
             for k in total:

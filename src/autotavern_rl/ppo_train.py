@@ -1074,7 +1074,11 @@ def run_training(
             sync_worker.submit(
                 "slim",
                 lambda: artifact_sync.sync_slim_checkpoints(
-                    ckpt_mgr, run_dir.name, train_cfg.keep_slim, should_stop=sync_worker.cancelled.is_set
+                    ckpt_mgr,
+                    run_dir.name,
+                    train_cfg.keep_slim,
+                    should_stop=sync_worker.cancelled.is_set,
+                    mutation_lock=sync_worker.mutation_lock,
                 ),
             )
 

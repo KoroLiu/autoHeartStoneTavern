@@ -316,7 +316,11 @@ def test_gpu_claims_keep_two_side_workers_apart_and_under_the_cap(tmp_path):
     assert lg.side_worker_gpu_budget(node, 4, lambda pid: pid in (100, 101), claims_b.active()) == 1
     # a claim whose owner died is ignored and cleaned up
     dead = lg.GpuClaims(tmp_path / "claims", owner_pid=333, pid_alive=lambda pid: pid == 333)
-    assert dead.active() == set() and not (tmp_path / "claims" / "gpu_7.json").exists()
+    # Codex M3 R2 #11: a lock-free read ignores but never deletes (it could race a fresh claim) ...
+    assert dead.active() == set() and (tmp_path / "claims" / "gpu_7.json").exists()
+    with dead.locked():  # ... only a reader holding the lock cleans up
+        assert dead.active(cleanup=True) == set()
+    assert not (tmp_path / "claims" / "gpu_7.json").exists()
 
 
 def test_side_worker_rejects_bad_gpu_counts():
@@ -438,3 +442,51 @@ def test_run_side_worker_script_uses_tmux_log_and_side_worker_mode():
     assert "set -euo pipefail" in txt and "tmux new-session -d" in txt
     assert "--side-worker" in txt and "--cmd" in txt and "--state-file" in txt
     assert "$AUTOTAVERN_ROOT/env_node01.sh" in txt and "tee -a" in txt
+
+
+def test_job_surviving_sigkill_is_reported_failed_not_yielded(tmp_path):
+    # Codex M3 R2 #13: never record `yielded` (and relaunch) while the old job still holds processes.
+    proc = _FakeProc(5000)
+    states: list[tuple[str, dict]] = []
+    launched: list[int] = []
+
+    def _popen(c, e):
+        launched.append(1)
+        return proc
+
+    def _signal(p, sig):
+        p.returncode = -int(sig)  # leader exits, but a group member never does
+
+    polls = iter([_only7(()), _only7(()), _only7({5000, 4242})])
+    rc = lg.run_side_worker(
+        ["x"], n_gpus=1, guard_cfg={"idle_poll_s": 30, "idle_confirm_polls": 2, "max_gpus_total": 4},
+        query_fn=lambda: next(polls), sleep_fn=lambda s: None, popen_fn=_popen, signal_fn=_signal,
+        owned_pids_fn=lambda p: {p.pid}, group_alive_fn=lambda p: True,
+        is_own_pid=lambda pid: pid in (100, 101, 5000), on_state=lambda st, i: states.append((st, i)),
+    )
+    assert rc == 1 and len(launched) == 1
+    assert [st for st, _ in states][-1] == "failed" and "yielded" not in [st for st, _ in states]
+
+
+def test_interrupt_right_after_launch_still_stops_the_job(tmp_path):
+    # Codex M3 R2 #14: a signal arriving while the "running" state is being recorded must not orphan the job.
+    proc = _FakeProc(5000)
+    sigs: list[int] = []
+
+    def _signal(p, sig):
+        sigs.append(int(sig))
+        p.returncode = -int(sig)
+
+    def _on_state(st, info):
+        if st == "running":
+            raise SystemExit(129)  # SIGHUP handler fires here
+
+    polls = iter([_only7(()), _only7(())])
+    with pytest.raises(SystemExit):
+        lg.run_side_worker(
+            ["x"], n_gpus=1, guard_cfg={"idle_poll_s": 30, "idle_confirm_polls": 2, "max_gpus_total": 4},
+            query_fn=lambda: next(polls), sleep_fn=lambda s: None, popen_fn=lambda c, e: proc, signal_fn=_signal,
+            owned_pids_fn=lambda p: {p.pid}, group_alive_fn=lambda p: p.poll() is None,
+            is_own_pid=lambda pid: pid in (100, 101), on_state=_on_state,
+        )
+    assert sigs == [int(_signal_mod_sigterm())]

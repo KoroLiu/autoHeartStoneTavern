@@ -15,6 +15,7 @@ False/None and print a warning; nothing here raises into the training loop.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -314,6 +315,9 @@ class BackgroundSync:
         self._q: queue.Queue[tuple[str, Callable[[], Any]] | None] = queue.Queue()
         self._queued: set[str] = set()
         self.cancelled = threading.Event()
+        # Held around every local mutation a job makes (mark_uploaded / prune_slim) and by close(): once
+        # close() returns, no job can still mark or delete local checkpoints.
+        self.mutation_lock = threading.Lock()
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
@@ -357,12 +361,18 @@ class BackgroundSync:
 
     def close(self) -> None:
         """Cancel queued jobs; a running job stops before its next local mark/prune (see `should_stop`)."""
-        self.cancelled.set()
+        with self.mutation_lock:
+            self.cancelled.set()
         self._q.put(None)
 
 
 def sync_slim_checkpoints(
-    ckpt_mgr: Any, run: str, keep: int, should_stop: Callable[[], bool] = lambda: False, **kwargs: Any
+    ckpt_mgr: Any,
+    run: str,
+    keep: int,
+    should_stop: Callable[[], bool] = lambda: False,
+    mutation_lock: Any = None,
+    **kwargs: Any,
 ) -> list[Path]:
     """Upload every slim checkpoint not yet marked uploaded, mark verified ones, then prune old uploaded ones.
 
@@ -370,6 +380,7 @@ def sync_slim_checkpoints(
     Returns the newly uploaded paths.
     """
     done: list[Path] = []
+    lock = mutation_lock if mutation_lock is not None else contextlib.nullcontext()
     for p in ckpt_mgr.slim_paths():
         if should_stop():
             return done
@@ -379,13 +390,17 @@ def sync_slim_checkpoints(
         except OSError:
             continue
         digest = upload_file_digest(p, run, "ckpt", **kwargs)
-        if digest is None or should_stop():
+        if digest is None:
             continue
-        ckpt_mgr.mark_uploaded(p, digest)
+        with lock:
+            if should_stop():
+                return done
+            ckpt_mgr.mark_uploaded(p, digest)
         done.append(p)
         print(f"[artifact_sync] uploaded {p.name} ({digest[:12]})", flush=True)
-    if not should_stop():
-        ckpt_mgr.prune_slim(keep)
+    with lock:
+        if not should_stop():
+            ckpt_mgr.prune_slim(keep)
     return done
 
 

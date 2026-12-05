@@ -536,7 +536,9 @@ class GpuClaims:
                 if flock is not None:
                     flock(fh.fileno(), fcntl.LOCK_UN)
 
-    def active(self) -> set[int]:
+    def active(self, cleanup: bool = False) -> set[int]:
+        """Claimed GPU indices with a live owner. Stale files are only deleted when `cleanup` is True, which
+        callers pass only while holding `locked()` (a lock-free reader must never delete a fresh claim)."""
         out: set[int] = set()
         for f in self.root.glob("gpu_*.json"):
             try:
@@ -546,7 +548,7 @@ class GpuClaims:
                 continue
             if self._pid_alive(pid):
                 out.add(idx)
-            else:
+            elif cleanup:
                 f.unlink(missing_ok=True)
         return out
 
@@ -689,12 +691,9 @@ def run_side_worker(
             except Exception as exc:
                 print(f"[lab_guard] side worker state hook failed (non-fatal): {exc}", flush=True)
 
-    def _active_claims() -> set[int]:
-        return claims.active() if claims is not None else set()
-
-    def _query_with_claims() -> list[GpuStatus]:
+    def _query_with_claims(cleanup: bool = False) -> list[GpuStatus]:
         # GPUs claimed by other side workers count as busy (their job may not be visible on the GPU yet).
-        cl = _active_claims()
+        cl = claims.active(cleanup=cleanup) if claims is not None else set()
         claimed_now["set"] = cl
         return [GpuStatus(g.index, max(g.used_mib, max_vram) if g.index in cl else g.used_mib, g.pids) for g in query_fn()]
 
@@ -716,7 +715,7 @@ def run_side_worker(
         )
         if claims is not None:
             with claims.locked():  # re-check and claim atomically w.r.t. other side workers on this node
-                fresh = _query_with_claims()
+                fresh = _query_with_claims(cleanup=True)
                 idle_now = {g.index for g in fresh if g.used_mib < max_vram and not g.pids}
                 if not set(selected) <= idle_now or _budget(fresh) < n:
                     print("[lab_guard] side worker: GPUs taken during claim; waiting again", flush=True)
@@ -729,11 +728,11 @@ def run_side_worker(
             env["RAYON_NUM_THREADS"] = str(threads)
             launches += 1
             proc = popen_fn(list(cmd), env)
-            _state("running", gpus=list(selected), pid=int(proc.pid), launch=launches)
-            warned: set[tuple[int, int]] = set()
             yielded_on: list[tuple[int, int]] | None = None
             group_gone = True
-            try:
+            try:  # covers everything from launch on: any interruption stops the job before propagating
+                _state("running", gpus=list(selected), pid=int(proc.pid), launch=launches)
+                warned: set[tuple[int, int]] = set()
                 while True:
                     sleep_fn(poll_s)
                     if proc.poll() is not None:
@@ -760,9 +759,14 @@ def run_side_worker(
                     _stop_side_job(proc, signal_fn, group_alive_fn, time.sleep)
                 raise
             rc = proc.returncode
+            if yielded_on is not None and not group_gone:
+                # Processes survived SIGKILL: do not pretend we yielded, and do not start another copy.
+                _state("failed", gpus=list(selected), collisions=[list(c) for c in yielded_on], rc=rc,
+                       reason="job processes survived SIGKILL after yield")
+                return 1
             if yielded_on is not None:
                 _state("yielded", gpus=list(selected), collisions=[list(c) for c in yielded_on], rc=rc,
-                       group_gone=bool(group_gone))
+                       group_gone=True)
                 continue
             rc = int(rc or 0)
             _state("completed" if rc == 0 else "failed", gpus=list(selected), rc=rc)

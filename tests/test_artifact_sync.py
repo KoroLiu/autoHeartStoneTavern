@@ -608,3 +608,74 @@ def test_run_training_survives_sync_setup_errors(tmp_path, monkeypatch, tiny_mod
     monkeypatch.setattr(artifact_sync, "is_configured", _boom)
     metrics = run_training(tiny_model_cfg, _tiny_train_cfg(total_iterations=1), tmp_path / "runs" / "boom", device_override="cpu")
     assert len(metrics.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_same_size_corruption_on_vps_is_never_confirmed_and_gets_repaired(tmp_path, receiver):
+    # Codex M3 R2 #1: status / idempotent commit re-hash the bytes before vouching for them.
+    base, data_dir, _, _, _ = receiver
+    f = _rand_file(tmp_path / "slim_step_00000125.pt", 400_000, seed=60)
+    assert artifact_sync.upload_file(f, "runS", "ckpt", base_url=base, token=_TOKEN)
+    stored = data_dir / "files" / "runS" / "ckpt" / f.name
+    raw = bytearray(stored.read_bytes())
+    raw[1234] ^= 0xFF  # same size, different bytes
+    stored.write_bytes(bytes(raw))
+    assert artifact_sync.upload_file_digest(f, "runS", "ckpt", base_url=base, token=_TOKEN) == _sha(f)
+    assert _sha(stored) == _sha(f)  # repaired under the same name, not confirmed as-is
+
+
+def test_duplicate_upload_of_committed_bytes_never_stages_a_replacement(tmp_path, receiver):
+    # Codex M3 R2 #3: a second client sending the same committed ckpt must not write a .part / re-commit.
+    base, data_dir, _, _, _ = receiver
+    f = _rand_file(tmp_path / "slim_step_00000150.pt", 300_000, seed=61)
+    assert artifact_sync.upload_file(f, "runT", "ckpt", base_url=base, token=_TOKEN)
+    d = data_dir / "files" / "runT" / "ckpt"
+    meta_before = (d / f".{f.name}.meta.json").read_bytes()
+    data = f.read_bytes()
+    h = hashlib.sha256(data).hexdigest()
+    q = f"run=runT&category=ckpt&name={f.name}&total={len(data)}&sha256={h}"
+    assert _post(base, f"/upload_chunk?{q}&offset=0&chunk_sha256={h}", data) == 200
+    assert not (d / f".{f.name}.part").exists()
+    assert _post(base, f"/upload_commit?run=runT&category=ckpt&name={f.name}&sha256={h}", b"") == 200
+    assert (d / f".{f.name}.meta.json").read_bytes() == meta_before and _sha(d / f.name) == h
+
+
+def test_close_waits_for_an_in_flight_mark_and_blocks_later_prune(tmp_path, monkeypatch):
+    # Codex M3 R2 #6: once close() returns, the old job can no longer mark or prune local checkpoints.
+    import time as _time
+
+    in_mark, events = threading.Event(), []
+    bg = artifact_sync.BackgroundSync()
+
+    class _Mgr:
+        def slim_paths(self):
+            return [tmp_path / "slim_step_00000001.pt", tmp_path / "slim_step_00000002.pt"]
+
+        def is_uploaded(self, p):
+            return False
+
+        def mark_uploaded(self, p, d):
+            in_mark.set()
+            _time.sleep(0.3)
+            events.append(("mark", p.name))
+
+        def prune_slim(self, keep):
+            events.append(("prune", keep))
+
+    monkeypatch.setattr(artifact_sync, "upload_file_digest", lambda *a, **k: "a" * 64)
+    mgr = _Mgr()
+    bg.submit("slim", lambda: artifact_sync.sync_slim_checkpoints(
+        mgr, "runU", 1, should_stop=bg.cancelled.is_set, mutation_lock=bg.mutation_lock))
+    assert in_mark.wait(5)
+    bg.close()
+    n_at_close = len(events)
+    bg._thread.join(5)
+    assert n_at_close == 1 and events == [("mark", "slim_step_00000001.pt")]  # no 2nd mark, no prune
+
+
+def test_pull_all_counts_unreadable_file_listing(tmp_path, receiver, monkeypatch):
+    # Codex M3 R2 #16: `--all` must not treat a failed /api/files read as "no artifact-only runs".
+    base, data_dir, _, _, _ = receiver
+    pull = _load_script("pull_vps_data")
+    monkeypatch.setattr(pull, "list_vps_files", lambda *a, **k: None)
+    stats = pull.main(["--base-url", base, "--view-key", _VIEW, "--all", "--what", "ckpt", "--out-dir", str(tmp_path / "o")])
+    assert stats["failed"] >= 1
