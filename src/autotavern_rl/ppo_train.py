@@ -35,11 +35,22 @@ from autotavern_rl.dashboard import (
     write_run_status,
 )
 from autotavern_rl.env_runner import DEFAULT_TURN_ACTION_CAPS, EnvRunner
-from autotavern_rl.episode_buffer import RolloutBatch, collect_complete_episodes
+from autotavern_rl.diagnose import TurnStatsAccumulator
+from autotavern_rl.episode_buffer import (
+    CALIB_BUCKETS,
+    RolloutBatch,
+    collect_complete_episodes,
+    summarize_value_calib,
+    truncated_bootstrap_label,
+)
 from autotavern_rl.eval_bench import evaluate_tavernbench, evaluate_vs_bots
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
+from autotavern_rl.provenance import build_manifest, write_manifest
+from autotavern_rl.resource_monitor import ResourceMonitor
 from autotavern_rl.watchdog import (
+    ACTION_GROUP_NAMES,
+    ACTION_GROUPS,
     PPOWatchdog,
     WatchdogConfig,
     WatchdogReport,
@@ -67,6 +78,9 @@ class TrainConfig:
     gamma: float = 1.0
     gae_lambda: float = 0.995
     clip_eps: float = 0.2
+    # `target_kl` is NOT a routine early-stopping target: it is only the base of the KL circuit
+    # breaker. Each minibatch's rank-averaged pre-step KL is compared with kl_abort_mult * target_kl
+    # BEFORE optimizer.step(); if exceeded, that minibatch is discarded and the update ends.
     target_kl: float = 0.05
     kl_abort_mult: float = 3.0
     entropy_coef: float = 0.002
@@ -97,6 +111,22 @@ class TrainConfig:
     max_runs_gb: float = 15.0
     min_partition_free_gb: float = 20.0
     keep_full_checkpoints: int = 2
+
+    # Stage 2A telemetry
+    diag_sample_frac: float = 0.05  # fraction of slots per wave sampled for per-turn diagnostics
+    slim_every_iters: int = 25  # policy-only slim checkpoint cadence (0 disables)
+    keep_slim: int = 4  # newest slim checkpoints always kept; older ones pruned only once uploaded
+    timing_breakdown: bool = True  # CUDA-synchronised backward/optimizer timers
+
+    # Reserved for Stage 2B (opponent mixer, KL anchor, --init-from): must stay None in Stage 2A.
+    opponent_mix: dict | None = None
+    kl_anchor: dict | None = None
+    init_from: str | None = None
+
+    def check_reserved(self) -> None:
+        for name in ("opponent_mix", "kl_anchor", "init_from"):
+            if getattr(self, name) is not None:
+                raise NotImplementedError(f"Stage 2B: TrainConfig.{name} is reserved and not implemented yet")
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "TrainConfig":
@@ -221,6 +251,62 @@ def _compute_explained_variance(
     return float(1.0 - d_var / y_var)
 
 
+_ACTION_GROUP_LUT = np.empty(245, dtype=np.int64)
+for _gi, (_gname, _glo, _ghi) in enumerate(ACTION_GROUPS):
+    _ACTION_GROUP_LUT[_glo:_ghi] = _gi
+_N_GROUPS = len(ACTION_GROUPS)
+
+# Optimisation metrics averaged across DDP ranks (`all_reduce(AVG)` semantics) with per-rank copies kept.
+UPDATE_AVG_KEYS: tuple[str, ...] = (
+    "policy_loss",
+    "value_loss",
+    "placement_loss",
+    "placement_acc",
+    "entropy",
+    "type_entropy",
+    "target_entropy",
+    "clip_frac",
+)
+UPDATE_TIMING_KEYS: tuple[str, ...] = ("t_backward", "t_optimizer", "t_ddp_sync")
+ROLLOUT_TIMING_KEYS: tuple[str, ...] = ("env_step", "obs_encode", "inference", "rollout_other")
+
+
+def _maybe_cuda_sync(device: torch.device, enabled: bool) -> None:
+    if enabled and device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _gather_per_rank(values: list[float], device: torch.device, world_size: int) -> list[list[float]]:
+    """All-gather a fixed-length float vector from every rank (rank order)."""
+    local = torch.tensor(values, dtype=torch.float64, device=device)
+    if not _is_distributed(world_size):
+        return [local.cpu().tolist()]
+    bufs = [torch.zeros_like(local) for _ in range(world_size)]
+    dist.all_gather(bufs, local)
+    return [b.cpu().tolist() for b in bufs]
+
+
+def _group_cond_entropy_sums(logits: torch.Tensor, mask: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+    """Per action group g: sum over rows with >=1 legal action in g of H(target | type=g), and row counts."""
+    lg = logits.detach().float()
+    mb = mask.bool()
+    sums = np.zeros(_N_GROUPS, dtype=np.float64)
+    cnts = np.zeros(_N_GROUPS, dtype=np.float64)
+    for gi, (_name, lo, hi) in enumerate(ACTION_GROUPS):
+        g_mask = mb[:, lo:hi]
+        rows = g_mask.any(dim=-1)
+        n_rows = int(rows.sum().item())
+        if n_rows == 0:
+            continue
+        x = lg[rows, lo:hi].masked_fill(~g_mask[rows], -1e30)
+        lp = F.log_softmax(x, dim=-1)
+        p = lp.exp()
+        h = -(p * torch.where(g_mask[rows], lp, torch.zeros_like(lp))).sum(dim=-1)
+        sums[gi] = float(h.sum().item())
+        cnts[gi] = float(n_rows)
+    return sums, cnts
+
+
 def ppo_update_step(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -232,9 +318,20 @@ def ppo_update_step(
     world_size: int = 1,
     stop_flag_fn: Callable[[], bool] | None = None,
     iteration: int = 0,
-) -> dict[str, float]:
-    """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL/NaN checks."""
+) -> dict[str, Any]:
+    """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL/NaN checks.
+
+    The KL circuit breaker is evaluated on each minibatch's (rank-averaged) pre-step KL *before*
+    `optimizer.step()`: a tripped breaker discards that minibatch's gradients and ends the update.
+    Optimisation metrics are rank-averaged (`UPDATE_AVG_KEYS`) and also kept per rank in `per_rank`.
+    Timing: `t_backward` includes DDP's gradient all-reduce (overlapped inside backward); `t_ddp_sync`
+    counts only the explicit control/metric collectives (0.0 in a single process).
+    """
     amp_dt = _amp_dtype(cfg.precision, device)
+    timing_on = bool(getattr(cfg, "timing_breakdown", True))
+    t_backward = 0.0
+    t_optimizer = 0.0
+    t_ddp_sync = 0.0
 
     micro_bs = int(cfg.micro_batch_size)
     grad_accum = max(1, round(cfg.minibatch_size / max(1, world_size * micro_bs)))
@@ -243,9 +340,11 @@ def ppo_update_step(
     # 1. Align sample count across DDP ranks (all_reduce MIN) so collective counts match strictly
     local_len = int(len(batch.actions))
     if _is_distributed(world_size):
+        t0 = time.perf_counter()
         len_t = torch.tensor([local_len], dtype=torch.int64, device=device)
         dist.all_reduce(len_t, op=dist.ReduceOp.MIN)
         min_len = int(len_t.item())
+        t_ddp_sync += time.perf_counter() - t0
     else:
         min_len = local_len
 
@@ -270,17 +369,21 @@ def ppo_update_step(
         features = batch.features[keep_idx]
         cards = batch.cards[keep_idx]
         masks = batch.action_mask[keep_idx]
-        actions_t = torch.from_numpy(batch.actions[keep_idx]).to(device)
+        actions_np = batch.actions[keep_idx]
+        raw_adv_np = batch.advantages[keep_idx]
+        actions_t = torch.from_numpy(actions_np).to(device)
         old_lp_t = torch.from_numpy(batch.old_log_probs[keep_idx]).to(device)
         values_t = torch.from_numpy(batch.values[keep_idx]).to(device)
         returns_t = torch.from_numpy(batch.returns[keep_idx]).to(device)
-        raw_adv_t = torch.from_numpy(batch.advantages[keep_idx]).to(device)
+        raw_adv_t = torch.from_numpy(raw_adv_np).to(device)
         placements_t = torch.from_numpy(batch.placements[keep_idx]).to(device)
         has_pl_t = torch.from_numpy(batch.has_placement[keep_idx]).to(device)
     else:
         features = batch.features
         cards = batch.cards
         masks = batch.action_mask
+        actions_np = batch.actions
+        raw_adv_np = batch.advantages
         actions_t = torch.from_numpy(batch.actions).to(device)
         old_lp_t = torch.from_numpy(batch.old_log_probs).to(device)
         values_t = torch.from_numpy(batch.values).to(device)
@@ -292,6 +395,33 @@ def ppo_update_step(
     # 2. Global cross-rank advantage normalization & explained variance
     adv_t, g_adv_mean, g_adv_std = _global_normalize_advantages(raw_adv_t, device, world_size)
     explained_var = _compute_explained_variance(returns_t, values_t, device, world_size)
+
+    # 2b. Raw (pre-normalisation) GAE advantage statistics per action group on the aligned sample
+    g_ids = _ACTION_GROUP_LUT[np.clip(np.asarray(actions_np, dtype=np.int64), 0, 244)]
+    adv_f64 = np.asarray(raw_adv_np, dtype=np.float64)
+    adv_vec = torch.from_numpy(
+        np.concatenate(
+            [
+                np.bincount(g_ids, minlength=_N_GROUPS).astype(np.float64),
+                np.bincount(g_ids, weights=adv_f64, minlength=_N_GROUPS),
+                np.bincount(g_ids, weights=adv_f64 * adv_f64, minlength=_N_GROUPS),
+            ]
+        )
+    ).to(device)
+    if _is_distributed(world_size):
+        t0 = time.perf_counter()
+        dist.all_reduce(adv_vec, op=dist.ReduceOp.SUM)
+        t_ddp_sync += time.perf_counter() - t0
+    adv_arr = adv_vec.cpu().numpy().reshape(3, _N_GROUPS)
+    adv_by_type: dict[str, dict[str, float]] = {}
+    for gi, name in enumerate(ACTION_GROUP_NAMES):
+        n_g = float(adv_arr[0, gi])
+        if n_g > 0:
+            mean_g = adv_arr[1, gi] / n_g
+            std_g = math.sqrt(max(0.0, adv_arr[2, gi] / n_g - mean_g * mean_g))
+            adv_by_type[name] = {"mean": float(mean_g), "std": float(std_g), "n": int(n_g)}
+        else:
+            adv_by_type[name] = {"mean": 0.0, "std": 0.0, "n": 0}
 
     model.train()
     # Deterministic per-rank, per-iteration permutation seed
@@ -310,7 +440,11 @@ def ppo_update_step(
     tot_clip = 0.0
     tot_kl = 0.0
     tot_gnorm = 0.0
+    cond_ent_sum = np.zeros(_N_GROUPS, dtype=np.float64)
+    cond_ent_cnt = np.zeros(_N_GROUPS, dtype=np.float64)
+    n_measured = 0  # minibatches with finite losses whose pre-step KL was measured (incl. a KL-aborted one)
     opt_steps = 0
+    kl_pre_step_max = 0.0
     first_mb_ratio_max_err = -1.0
     stopped_early = False
     kl_aborted = False
@@ -322,7 +456,11 @@ def ppo_update_step(
         perm = torch.randperm(aligned_len, generator=perm_gen).numpy()
         for start in range(0, aligned_len, step_chunk):
             # Lockstep stop check before every optimizer step
-            if _sync_stop_flag(stop_flag_fn, device, world_size):
+            t0 = time.perf_counter()
+            stop_now = _sync_stop_flag(stop_flag_fn, device, world_size)
+            if _is_distributed(world_size):
+                t_ddp_sync += time.perf_counter() - t0
+            if stop_now:
                 stopped_early = True
                 break
 
@@ -336,6 +474,8 @@ def ppo_update_step(
             step_type_ent_sum = 0.0
             step_target_ent_sum = 0.0
             step_clip_sum = 0.0
+            step_ce_sum = np.zeros(_N_GROUPS, dtype=np.float64)
+            step_ce_cnt = np.zeros(_N_GROUPS, dtype=np.float64)
             step_nonfinite = False
 
             for acc_i in range(grad_accum):
@@ -385,6 +525,9 @@ def ppo_update_step(
                     mb_ne_sum, mb_ne_cnt = compute_normalized_entropy(ent_per_item.detach(), mb_mask)
                     tot_norm_ent_sum += mb_ne_sum
                     tot_norm_ent_cnt += mb_ne_cnt
+                    ce_s, ce_c = _group_cond_entropy_sums(logits, mb_mask)
+                    step_ce_sum += ce_s
+                    step_ce_cnt += ce_c
 
                     log_ratio = new_lp - mb_old_lp
                     ratio = torch.exp(log_ratio)
@@ -415,7 +558,11 @@ def ppo_update_step(
                         + cfg.aux_coef * pl_loss
                         - cfg.entropy_coef * ent_bonus_term
                     ) / float(grad_accum)
+                    _maybe_cuda_sync(device, timing_on)
+                    t0 = time.perf_counter()
                     loss.backward()
+                    _maybe_cuda_sync(device, timing_on)
+                    t_backward += time.perf_counter() - t0
 
                 step_kl_sum += float(approx_kl.detach().item())
                 step_pi_sum += float(pi_loss.detach().item())
@@ -427,15 +574,19 @@ def ppo_update_step(
                 step_target_ent_sum += float(target_entropy.detach().item())
                 step_clip_sum += float(clip_frac.detach().item())
 
+            t0 = time.perf_counter()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_norm_clip).item())
+            t_optimizer += time.perf_counter() - t0
             local_bad = step_nonfinite or not all(
                 math.isfinite(x)
                 for x in (grad_norm, step_pi_sum, step_v_sum, step_pl_sum, step_ent_sum, step_kl_sum)
             )
             if _is_distributed(world_size):
+                t0 = time.perf_counter()
                 bad_t = torch.tensor([1 if local_bad else 0], dtype=torch.int64, device=device)
                 dist.all_reduce(bad_t, op=dist.ReduceOp.MAX)
                 any_bad = bool(bad_t.item())
+                t_ddp_sync += time.perf_counter() - t0
             else:
                 any_bad = local_bad
 
@@ -445,17 +596,19 @@ def ppo_update_step(
                 nan_detected = True
                 break
 
-            optimizer.step()
-            opt_steps += 1
-
+            # Rank-averaged KL of this minibatch, measured with the pre-step parameters
             step_kl = step_kl_sum / grad_accum
             if _is_distributed(world_size):
+                t0 = time.perf_counter()
                 kl_t = torch.tensor([step_kl], dtype=torch.float64, device=device)
                 dist.all_reduce(kl_t, op=dist.ReduceOp.AVG)
                 global_step_kl = float(kl_t.item())
+                t_ddp_sync += time.perf_counter() - t0
             else:
                 global_step_kl = step_kl
 
+            n_measured += 1
+            kl_pre_step_max = max(kl_pre_step_max, global_step_kl)
             tot_pi_loss += step_pi_sum / grad_accum
             tot_v_loss += step_v_sum / grad_accum
             tot_pl_loss += step_pl_sum / grad_accum
@@ -466,48 +619,145 @@ def ppo_update_step(
             tot_clip += step_clip_sum / grad_accum
             tot_kl += global_step_kl
             tot_gnorm += grad_norm
+            cond_ent_sum += step_ce_sum
+            cond_ent_cnt += step_ce_cnt
 
-            # Lockstep KL safety circuit breaker (only on extreme divergence)
+            # Lockstep KL safety circuit breaker, judged BEFORE optimizer.step(): a minibatch whose
+            # pre-step KL already exceeds kl_abort_mult * target_kl is discarded, not applied.
             if cfg.target_kl > 0 and global_step_kl > cfg.kl_abort_mult * cfg.target_kl:
+                optimizer.zero_grad(set_to_none=True)
                 kl_aborted = True
                 break
+
+            _maybe_cuda_sync(device, timing_on)
+            t0 = time.perf_counter()
+            optimizer.step()
+            _maybe_cuda_sync(device, timing_on)
+            t_optimizer += time.perf_counter() - t0
+            opt_steps += 1
 
         if stopped_early or kl_aborted or nan_detected:
             break
 
-    # Cross-rank exact aggregation for normalized entropy
+    # Cross-rank exact aggregation for normalized entropy and per-group conditional entropy
+    ne_vec = torch.from_numpy(
+        np.concatenate([[tot_norm_ent_sum, float(tot_norm_ent_cnt)], cond_ent_sum, cond_ent_cnt])
+    ).to(device=device, dtype=torch.float64)
     if _is_distributed(world_size):
-        ne_vec = torch.tensor([tot_norm_ent_sum, float(tot_norm_ent_cnt)], dtype=torch.float64, device=device)
+        t0 = time.perf_counter()
         dist.all_reduce(ne_vec, op=dist.ReduceOp.SUM)
-        g_ne_sum, g_ne_cnt = float(ne_vec[0].item()), float(ne_vec[1].item())
-    else:
-        g_ne_sum, g_ne_cnt = tot_norm_ent_sum, float(tot_norm_ent_cnt)
+        t_ddp_sync += time.perf_counter() - t0
+    ne_arr = ne_vec.cpu().numpy()
+    g_ne_sum, g_ne_cnt = float(ne_arr[0]), float(ne_arr[1])
     norm_entropy = (g_ne_sum / g_ne_cnt) if g_ne_cnt > 0.0 else 0.0
+    g_ce_sum = ne_arr[2 : 2 + _N_GROUPS]
+    g_ce_cnt = ne_arr[2 + _N_GROUPS :]
+    cond_entropy_by_type = {
+        name: (float(g_ce_sum[gi] / g_ce_cnt[gi]) if g_ce_cnt[gi] > 0 else 0.0)
+        for gi, name in enumerate(ACTION_GROUP_NAMES)
+    }
 
-    denom = max(1, opt_steps)
-    return {
-        "aligned_samples_per_rank": float(aligned_len),
-        "opt_steps": float(opt_steps),
-        "policy_loss": float("nan") if (nan_detected and opt_steps == 0) else (tot_pi_loss / denom),
-        "value_loss": float("nan") if (nan_detected and opt_steps == 0) else (tot_v_loss / denom),
-        "placement_loss": float("nan") if (nan_detected and opt_steps == 0) else (tot_pl_loss / denom),
+    # Post-update KL(old || new) recomputed with the final parameters on the whole aligned sample.
+    # Skipped on a (lockstep-synced, hence rank-consistent) stop signal so shutdown reaches the save path fast.
+    if stopped_early:
+        kl_post_update = float("nan")
+    else:
+        kl_post_update = _post_update_kl(
+            model, adapter, features, cards, masks, actions_t, old_lp_t, aligned_len, micro_bs, device, amp_dt,
+            world_size,
+        )
+
+    denom = max(1, n_measured)
+    no_measure = nan_detected and n_measured == 0
+    local = {
+        "policy_loss": float("nan") if no_measure else (tot_pi_loss / denom),
+        "value_loss": float("nan") if no_measure else (tot_v_loss / denom),
+        "placement_loss": float("nan") if no_measure else (tot_pl_loss / denom),
         "placement_acc": tot_pl_acc / denom,
-        "explained_variance": explained_var,
         "entropy": tot_ent / denom,
         "type_entropy": tot_type_ent / denom,
         "target_entropy": tot_target_ent / denom,
+        "clip_frac": tot_clip / denom,
+        "t_backward": t_backward,
+        "t_optimizer": t_optimizer,
+        "t_ddp_sync": t_ddp_sync,
+    }
+    gather_keys = (*UPDATE_AVG_KEYS, *UPDATE_TIMING_KEYS)
+    rows = _gather_per_rank([local[k] for k in gather_keys], device, world_size)
+    per_rank = {str(r): {k: float(v) for k, v in zip(gather_keys, row)} for r, row in enumerate(rows)}
+    rank_avg = {k: float(np.mean([row[i] for row in rows])) for i, k in enumerate(UPDATE_AVG_KEYS)}
+
+    return {
+        "aligned_samples_per_rank": float(aligned_len),
+        "opt_steps": float(opt_steps),
+        **rank_avg,
+        "explained_variance": explained_var,
         "norm_entropy": norm_entropy,
         "norm_entropy_samples": g_ne_cnt,
-        "clip_frac": tot_clip / denom,
         "approx_kl": tot_kl / denom,
-        "grad_norm": float("nan") if (nan_detected and opt_steps == 0) else (tot_gnorm / denom),
+        "kl_pre_step_max": kl_pre_step_max,
+        "kl_post_update": kl_post_update,
+        "grad_norm": float("nan") if no_measure else (tot_gnorm / denom),
         "first_mb_ratio_max_err": max(0.0, first_mb_ratio_max_err),
         "global_adv_norm_mean": g_adv_mean,
         "global_adv_norm_std": g_adv_std,
+        "adv_by_type": adv_by_type,
+        "cond_entropy_by_type": cond_entropy_by_type,
+        # Timing: this rank's own seconds at top level (rank 0 in metrics.jsonl); every rank in per_rank
+        "t_backward": t_backward,
+        "t_optimizer": t_optimizer,
+        "t_ddp_sync": t_ddp_sync,
+        "per_rank": per_rank,
         "stopped_early": 1.0 if stopped_early else 0.0,
         "kl_aborted": 1.0 if kl_aborted else 0.0,
         "nan_detected": 1.0 if nan_detected else 0.0,
     }
+
+
+@torch.no_grad()
+def _post_update_kl(
+    model: torch.nn.Module,
+    adapter: ObsAdapter,
+    features: np.ndarray,
+    cards: np.ndarray,
+    masks: np.ndarray,
+    actions_t: torch.Tensor,
+    old_lp_t: torch.Tensor,
+    aligned_len: int,
+    micro_bs: int,
+    device: torch.device,
+    amp_dt: torch.dtype | None,
+    world_size: int,
+) -> float:
+    """Rank-weighted mean of k3 KL estimator E[(r-1) - log r] under the updated policy (eval mode)."""
+    raw = model.module if hasattr(model, "module") else model
+    was_training = raw.training
+    raw.eval()
+    kl_sum = 0.0
+    n = 0
+    try:
+        step = max(1, int(micro_bs))
+        for start in range(0, int(aligned_len), step):
+            idx = np.arange(start, min(int(aligned_len), start + step))
+            obs = adapter.encode_batch(features[idx], cards[idx], device=device)
+            m = torch.from_numpy(masks[idx]).to(device, non_blocking=True)
+            with _amp_context(device, amp_dt):
+                logits, _, _ = raw(obs, m)
+            idx_t = torch.from_numpy(idx).to(device)
+            # log_softmax instead of Categorical: non-finite logits (NaN-guarded update) must yield a NaN
+            # metric (sanitized to null in metrics.jsonl), never a distribution-validation crash.
+            new_lp = F.log_softmax(logits.float(), dim=-1).gather(1, actions_t[idx_t].long().unsqueeze(1)).squeeze(1)
+            log_ratio = new_lp - old_lp_t[idx_t]
+            kl_sum += float(((torch.exp(log_ratio) - 1.0) - log_ratio).double().sum().item())
+            n += len(idx)
+    finally:
+        if was_training:
+            raw.train()
+    vec = torch.tensor([kl_sum, float(n)], dtype=torch.float64, device=device)
+    if _is_distributed(world_size):
+        dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+    tot_n = float(vec[1].item())
+    return float(vec[0].item() / tot_n) if tot_n > 0 else 0.0
 
 
 def _seed_everything(seed: int) -> None:
@@ -591,6 +841,94 @@ def _run_periodic_eval_rank0(
     return out
 
 
+def _write_run_manifest(
+    run_dir: Path,
+    model_cfg: ModelConfig,
+    train_cfg: TrainConfig,
+    base_model: EntityTransformerPolicy,
+    world_size: int,
+    start_iter: int,
+) -> None:
+    """Write the allowlisted provenance manifest at every launch (a resume gets its own file)."""
+    run_dir = Path(run_dir)
+    target = run_dir / "run_manifest.json"
+    if target.exists():
+        target = run_dir / f"run_manifest_resume_iter{int(start_iter):06d}.json"
+    try:
+        manifest = build_manifest(
+            kind="train",
+            model_cfg=model_cfg,
+            train_cfg=train_cfg,
+            model=base_model,
+            seedset=None,
+            n_gpus=world_size,
+        )
+        write_manifest(target, manifest)
+    except Exception as exc:  # provenance must never kill a training run
+        print(f"[ppo_train] run manifest write failed (non-fatal): {exc}", flush=True)
+
+
+def _aggregate_rollout_telemetry(
+    batch: RolloutBatch,
+    upd: dict[str, Any],
+    roll_vec: torch.Tensor,
+    iteration: int,
+    train_cfg: TrainConfig,
+    device: torch.device,
+    world_size: int,
+) -> dict[str, Any]:
+    """Cross-rank rollout telemetry; collective, so every rank must call it. Adds timings to `upd["per_rank"]`.
+
+    `roll_vec` must already be SUM-reduced: indices 6..11 = raw decisions, rejected actions,
+    filter cap hits, and successor / zero / last_value truncation-bootstrap counts.
+    """
+    timing = batch.stats.get("timing", {}) or {}
+    rows = _gather_per_rank([float(timing.get(k, 0.0)) for k in ROLLOUT_TIMING_KEYS], device, world_size)
+    per_rank = upd.setdefault("per_rank", {})
+    for r, row in enumerate(rows):
+        dst = per_rank.setdefault(str(r), {})
+        for k, v in zip(ROLLOUT_TIMING_KEYS, row):
+            dst[f"t_{k}"] = float(v)
+
+    g_raw_dec = float(roll_vec[6].item())
+    g_rej = float(roll_vec[7].item())
+    n_succ, n_zero, n_last = (float(roll_vec[i].item()) for i in (9, 10, 11))
+    out: dict[str, Any] = {
+        # this rank's (rank 0 in metrics.jsonl) rollout timings at top level; all ranks in per_rank
+        **{f"t_{k}": float(timing.get(k, 0.0)) for k in ROLLOUT_TIMING_KEYS},
+        "rejected_actions": g_rej,
+        "rejected_rate": g_rej / max(1.0, g_raw_dec),
+        "filter_cap_hits": float(roll_vec[8].item()),
+        "truncated_bootstrap_successor": n_succ,
+        "truncated_bootstrap_zero": n_zero,
+        "truncated_bootstrap_last_value": n_last,
+        "truncated_bootstrap_source": truncated_bootstrap_label(n_succ, n_zero, n_last),
+    }
+
+    if iteration % 10 == 0:
+        raw = batch.stats.get("value_calib_raw")
+        if raw is None:
+            raw = [0.0] * (len(CALIB_BUCKETS) * 4)
+        cal = torch.tensor(raw, dtype=torch.float64, device=device)
+        if _is_distributed(world_size):
+            dist.all_reduce(cal, op=dist.ReduceOp.SUM)
+        out["value_calib"] = summarize_value_calib(cal.cpu().numpy())
+
+    if float(train_cfg.diag_sample_frac) > 0.0:
+        state = batch.stats.get("diag_state") or {}
+        if _is_distributed(world_size):
+            states: list[Any] = [None] * world_size
+            dist.all_gather_object(states, state)
+        else:
+            states = [state]
+        acc = TurnStatsAccumulator()
+        for st in states:
+            if st:
+                acc.merge_state(st)
+        out["diag_turns"] = {str(t): v for t, v in acc.summary().items()}
+    return out
+
+
 def run_training(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
@@ -600,6 +938,7 @@ def run_training(
     device_override: str | None = None,
 ) -> Path:
     """Main single-process or torchrun DDP training loop with PPO watchdog and periodic eval."""
+    train_cfg.check_reserved()
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -698,6 +1037,9 @@ def run_training(
                     flush=True,
                 )
 
+    if rank == 0:
+        _write_run_manifest(run_dir, model_cfg, train_cfg, base_model, world_size, start_iter)
+
     model: torch.nn.Module = base_model
     if train_cfg.compile and device.type == "cuda":
         model = torch.compile(model, dynamic=True)
@@ -730,6 +1072,34 @@ def run_training(
         except DiskGuardError as exc:
             print(f"[ppo_train] DiskGuardError on rank 0 while saving step {step_iter}: {exc}", flush=True)
 
+    def _save_slim_rank0(step_iter: int) -> None:
+        if rank != 0:
+            return
+        try:
+            # Reserve room for the next full checkpoint so un-uploaded slims can never starve it of quota:
+            # size of the latest full checkpoint, else ~3x model bytes (weights + two Adam moments) plus a
+            # 10% + 64 MiB margin for Adam step tensors, cfg/watchdog state and serialization overhead.
+            latest_full = ckpt_mgr.latest_path()
+            if latest_full is not None and latest_full.exists():
+                reserve = int(latest_full.stat().st_size)
+            else:
+                model_bytes = sum(int(t.numel() * t.element_size()) for t in base_model.state_dict().values())
+                reserve = int(3.3 * model_bytes) + (64 << 20)
+            saved = ckpt_mgr.save_slim(
+                step_iter,
+                base_model.state_dict(),
+                asdict(model_cfg),
+                {"iteration": step_iter, "total_decisions": total_decisions, "elapsed_s": elapsed_s},
+                reserve_bytes=reserve,
+            )
+            print(f"[ppo_train] Saved slim checkpoint: {saved.name}", flush=True)
+            # TODO(Stage 2A Task 13, M3): upload `saved` via artifact_sync.upload_file(..., category="ckpt")
+            # and call ckpt_mgr.mark_uploaded(saved) on success. Until then nothing is marked uploaded,
+            # so prune_slim deletes nothing (the runs/ disk guard still bounds total size).
+            ckpt_mgr.prune_slim(train_cfg.keep_slim)
+        except DiskGuardError as exc:
+            print(f"[ppo_train] DiskGuardError on rank 0 while saving slim step {step_iter}: {exc}", flush=True)
+
     def _refresh_dashboard_rank0() -> None:
         if rank != 0:
             return
@@ -750,6 +1120,21 @@ def run_training(
 
     stopped_by_signal = False
     halted_by_watchdog = False
+
+    # Rank 0 samples GPU/CPU/RSS/disk into resources.jsonl; every rank's PID counts as "own" (not foreign).
+    if _is_distributed(world_size):
+        all_pids: list[Any] = [None] * world_size
+        dist.all_gather_object(all_pids, os.getpid())
+    else:
+        all_pids = [os.getpid()]
+    res_monitor: ResourceMonitor | None = None
+    if rank == 0:
+        try:
+            res_monitor = ResourceMonitor(run_dir / "resources.jsonl", own_pids=[int(p) for p in all_pids])
+            res_monitor.start()
+        except Exception as exc:
+            print(f"[ppo_train] resource monitor failed to start (non-fatal): {exc}", flush=True)
+            res_monitor = None
 
     try:
         for it in range(start_iter + 1, train_cfg.total_iterations + 1):
@@ -776,6 +1161,9 @@ def run_training(
                     should_stop=lambda: stop_requested["flag"],
                     max_wave_steps=train_cfg.rollout_max_wave_steps,
                     max_consecutive_rejected=train_cfg.rollout_max_consecutive_rejected,
+                    diag_sample_frac=float(train_cfg.diag_sample_frac),
+                    diag_rng_seed=train_cfg.seed + rank * 1_000_003 + it * 7919,
+                    calib=(it % 10 == 0),
                 )
             finally:
                 if dump_armed:
@@ -805,8 +1193,10 @@ def run_training(
             )
             t_upd = time.perf_counter() - t_upd0
 
-            # If stopped cleanly by signal before any optimizer step ran, do not log zeroed metrics or advance iter
-            if upd["opt_steps"] == 0.0 and upd.get("nan_detected", 0.0) < 0.5:
+            # If stopped cleanly by signal before any optimizer step ran, do not log zeroed metrics or advance
+            # iter. (A KL-breaker abort on the first minibatch also has opt_steps == 0 but is a real, logged
+            # iteration, as is a NaN-guarded one.)
+            if upd["opt_steps"] == 0.0 and upd["stopped_early"] > 0.5:
                 stopped_by_signal = True
                 _safe_save_rank0(it - 1)
                 _refresh_dashboard_rank0()
@@ -830,7 +1220,20 @@ def run_training(
             raw_dec = float(batch.stats.get("collected_decisions", float(len(batch.actions))))
 
             roll_vec = torch.tensor(
-                [n_completed, n_valid, pl_sum, t1_sum, t4_sum, n_truncated, raw_dec],
+                [
+                    n_completed,
+                    n_valid,
+                    pl_sum,
+                    t1_sum,
+                    t4_sum,
+                    n_truncated,
+                    raw_dec,
+                    float(batch.stats.get("rejected_actions", 0.0)),
+                    float(batch.stats.get("filter_cap_hits", 0.0)),
+                    float(batch.stats.get("truncated_bootstrap_successor", 0.0)),
+                    float(batch.stats.get("truncated_bootstrap_zero", 0.0)),
+                    float(batch.stats.get("truncated_bootstrap_last_value", 0.0)),
+                ],
                 dtype=torch.float64,
                 device=device,
             )
@@ -845,6 +1248,7 @@ def run_training(
             g_raw_dec = roll_vec[6].item()
             dec_per_game = g_raw_dec / g_games
             action_fracs = action_counts_to_fracs(act_counts_t.cpu().numpy())
+            roll_tel = _aggregate_rollout_telemetry(batch, upd, roll_vec, it, train_cfg, device, world_size)
 
             # Watchdog evaluation on rank 0, then broadcast halt flag to all ranks in lockstep
             rec: dict[str, Any] = {}
@@ -874,7 +1278,10 @@ def run_training(
                     "truncated_game_rate": roll_vec[5].item() / g_games,
                     "action_fracs": action_fracs,
                     **upd,
+                    **roll_tel,
                 }
+                if res_monitor is not None:
+                    rec["resources"] = res_monitor.window_summary()
                 if train_cfg.watchdog_enabled:
                     wd_report = watchdog.evaluate(rec)
                     halt_int = 1 if wd_report.should_halt else 0
@@ -977,6 +1384,9 @@ def run_training(
                     if should_ckpt:
                         _safe_save_rank0(it)
 
+                    if train_cfg.slim_every_iters > 0 and it % train_cfg.slim_every_iters == 0:
+                        _save_slim_rank0(it)
+
                     should_dash = (
                         should_ckpt
                         or did_eval
@@ -1030,6 +1440,8 @@ def run_training(
             )
         raise
     finally:
+        if res_monitor is not None:
+            res_monitor.stop()
         if did_init_dist and dist.is_initialized():
             dist.destroy_process_group()
 

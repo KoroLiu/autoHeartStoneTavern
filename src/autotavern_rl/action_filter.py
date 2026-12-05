@@ -69,6 +69,17 @@ def filter_mask(
     return out[0] if squeeze else out
 
 
+def _count_family_removals(orig: np.ndarray, out: np.ndarray) -> int:
+    """Count (row, family) pairs where filtering removed a legal Freeze, Cancel, or Move action."""
+    if orig.ndim == 1:
+        orig = orig[None, :]
+        out = out[None, :]
+    removed = orig & ~out
+    hits = int(removed[:, A_FREEZE].sum()) + int(removed[:, A_CANCEL].sum())
+    hits += int(removed[:, A_MOVE_START:].any(axis=1).sum())
+    return hits
+
+
 class ActionFilter:
     """Per-slot turn tracker for reversible action caps in batched rollouts/evaluation."""
 
@@ -86,6 +97,9 @@ class ActionFilter:
         self.turn = np.full(self.n_slots, -1.0, dtype=np.float32)
         self.moves = np.zeros(self.n_slots, dtype=np.int64)
         self.cancels = np.zeros(self.n_slots, dtype=np.int64)
+        # Telemetry: number of (row, action-family) pairs where a cap/no-refreeze rule removed
+        # at least one otherwise-legal action from the mask (Stage 2A `filter_cap_hits`).
+        self.cap_hits = 0
 
     @classmethod
     def from_model(cls, n_slots: int, model: torch.nn.Module) -> "ActionFilter":
@@ -114,7 +128,7 @@ class ActionFilter:
             self.moves[reset_slots] = 0
             self.cancels[reset_slots] = 0
             self.turn[reset_slots] = turns[new_turn]
-        return filter_mask(
+        out = filter_mask(
             features=features,
             mask=mask,
             moves_this_turn=self.moves[idx],
@@ -123,6 +137,8 @@ class ActionFilter:
             cancels_this_turn=self.cancels[idx],
             cancel_cap=self.cancel_cap,
         )
+        self.cap_hits += _count_family_removals(np.asarray(mask, dtype=bool), out)
+        return out
 
     def record(self, idx: np.ndarray, actions: np.ndarray) -> None:
         """Update per-slot Move and Cancel counters after actions are chosen."""

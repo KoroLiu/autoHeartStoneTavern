@@ -141,6 +141,28 @@ class TurnStatsAccumulator:
             self._sell_opp[turn] += 1
             self._sell_taken[turn] += 1
 
+    def state_dict(self) -> dict[str, Any]:
+        """Plain-container (picklable / JSON-able) raw state for cross-process merging."""
+        return {
+            "counts": {int(t): int(c) for t, c in self._counts.items()},
+            "metrics": {int(t): {k: list(v) for k, v in b.items()} for t, b in self._metrics.items()},
+            "sell_opp": {int(t): int(c) for t, c in self._sell_opp.items()},
+            "sell_taken": {int(t): int(c) for t, c in self._sell_taken.items()},
+        }
+
+    def merge_state(self, state: Mapping[str, Any]) -> None:
+        """Merge raw state produced by another accumulator's `state_dict()` (e.g. another DDP rank)."""
+        for t, c in state.get("counts", {}).items():
+            self._counts[int(t)] += int(c)
+        for t, bucket in state.get("metrics", {}).items():
+            dst = self._metrics[int(t)]
+            for k, vals in bucket.items():
+                dst[k].extend(float(v) for v in vals)
+        for t, c in state.get("sell_opp", {}).items():
+            self._sell_opp[int(t)] += int(c)
+        for t, c in state.get("sell_taken", {}).items():
+            self._sell_taken[int(t)] += int(c)
+
     def summary(self, max_turn: int = 15) -> dict[int, dict[str, Any]]:
         out: dict[int, dict[str, Any]] = {}
         for turn in sorted(self._counts):

@@ -2,13 +2,38 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
 
 _GIB = 1024.0**3
+UPLOADED_MARKER = ".uploaded"
+
+
+def _sha256_file(path: Path, chunk: int = 8 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(chunk)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _state_nbytes(obj: object) -> int:
+    """Rough serialized size estimate: total tensor bytes inside nested dicts/lists."""
+    if isinstance(obj, torch.Tensor):
+        return int(obj.numel() * obj.element_size())
+    if isinstance(obj, dict):
+        return sum(_state_nbytes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(_state_nbytes(v) for v in obj)
+    return 0
 
 
 class DiskGuardError(RuntimeError):
@@ -87,6 +112,86 @@ class CheckpointManager:
             raise
         self._prune_old_full()
         return target
+
+    # --- Slim policy-only checkpoints (Stage 2A Task 12) -----------------------------------------
+
+    def save_slim(
+        self,
+        step: int,
+        model_state: dict,
+        model_cfg: dict,
+        meta: dict,
+        reserve_bytes: int = 0,
+    ) -> Path:
+        """Atomically save `{"model", "model_cfg", "meta"}` (no optimizer) as `slim_step_XXXXXXXX.pt`.
+
+        `reserve_bytes` is extra headroom the quota check must leave free (e.g. the next full checkpoint),
+        so accumulating slim files can never starve a later full save. Re-saving the same step replaces the
+        file; its upload mark is content-hash bound, so the new content counts as NOT uploaded.
+        """
+        state = {"model": model_state, "model_cfg": dict(model_cfg), "meta": dict(meta)}
+        reserve = max(0, int(reserve_bytes))
+        self.check_disk_quota(estimated_bytes=_state_nbytes(model_state) + reserve)
+        target = self.ckpt_dir / f"slim_step_{int(step):08d}.pt"
+        tmp = self.ckpt_dir / f".slim_step_{int(step):08d}.{os.getpid()}.tmp"
+        try:
+            torch.save(state, tmp)
+            self.check_disk_quota(estimated_bytes=reserve)
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return target
+
+    def slim_paths(self) -> list[Path]:
+        return sorted(self.ckpt_dir.glob("slim_step_*.pt"))
+
+    def _uploaded_records(self) -> dict[str, str]:
+        """`{file name: sha256}` from `checkpoints/.uploaded` (tab-separated; later lines win)."""
+        marker = self.ckpt_dir / UPLOADED_MARKER
+        out: dict[str, str] = {}
+        if not marker.exists():
+            return out
+        for ln in marker.read_text(encoding="utf-8").splitlines():
+            parts = ln.strip().split("\t")
+            if len(parts) == 2 and parts[0] and parts[1]:
+                out[parts[0]] = parts[1]
+        return out
+
+    def is_uploaded(self, path: Path) -> bool:
+        """True only if `path` was marked uploaded AND its current content still has the recorded sha256."""
+        p = Path(path)
+        rec = self._uploaded_records().get(p.name)
+        if rec is None or not p.exists():
+            return False
+        return _sha256_file(p) == rec
+
+    def mark_uploaded(self, path: Path, sha256: str | None = None) -> None:
+        """Record a verified upload (Task 13 uploader calls this after the VPS commit succeeds).
+
+        The mark is bound to the content hash (`sha256`, or computed from the file), so a later overwrite
+        of the same file name is not treated as uploaded.
+        """
+        p = Path(path)
+        digest = sha256 if sha256 is not None else _sha256_file(p)
+        with open(self.ckpt_dir / UPLOADED_MARKER, "a", encoding="utf-8") as f:
+            f.write(f"{p.name}\t{digest}\n")
+
+    def prune_slim(self, keep: int, uploaded: Callable[[Path], bool] | None = None) -> list[Path]:
+        """Delete slim checkpoints older than the newest `keep`, but ONLY those `uploaded(p)` confirms.
+
+        Default predicate is `is_uploaded` (the `.uploaded` marker), so a slim checkpoint that was never
+        marked as uploaded is never deleted.
+        """
+        pred = self.is_uploaded if uploaded is None else uploaded
+        paths = self.slim_paths()
+        n_old = max(0, len(paths) - max(0, int(keep)))
+        deleted: list[Path] = []
+        for old in paths[:n_old]:
+            if pred(old):
+                old.unlink(missing_ok=True)
+                deleted.append(old)
+        return deleted
 
     def latest_path(self) -> Path | None:
         ckpts = sorted(self.ckpt_dir.glob("ckpt_step_*.pt"))
