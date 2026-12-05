@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-05（Stage 2A M5 合并与 node01 基线复评/剖析全部完成，Stage 2A 收口）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-05（Codex `xhigh` 科研设计轮完成，Koro 拍板 `v2` 参数，Stage 2B 实现计划就绪）。
 > 读完本文件后，再读 `AGENTS.md`、当前阶段的设计文档和计划（见第 2 节）。
 
 ---
@@ -12,9 +12,10 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | Stage 1 | 18M 模型在 4v4 mixed bots 里热身（`paper18m_stage1`） | 完成。结论见 `docs/EXPERIMENT_LOG.md` 与 `docs/audits/2026-12-04_codex_stage1_rl_dynamics.md` |
-| **Stage 2A** | 地基：三把尺子、全量监控、数据回传、4 卡调度、基线复评、耗时剖析 | **已完成**（M1～M5 全通，基线与剖析见 `docs/EXPERIMENT_LOG.md` §5 与 `results/stage2a_baselines/`） |
-| **Stage 2 设计轮** | Codex（`xhigh`）根据 2A 基线与剖析设计 2B/2C 训练机制，Koro 拍板 | **下一个** |
-| Stage 2B/2C | 历史快照对手池 + KL Anchor 接着训 → 切入校准对手库 | 未开始 |
+| Stage 2A | 地基：三把尺子、全量监控、数据回传、4 卡调度、基线复评、耗时剖析 | **已完成**（M1～M5 全通，基线与剖析见 `docs/EXPERIMENT_LOG.md` §5 与 `results/stage2a_baselines/`） |
+| Stage 2 设计轮 | Codex（`xhigh`）根据 2A 基线与剖析设计 2B/2C 训练机制，Koro 拍板 | **已完成**（原文见 `docs/audits/2026-12-05_codex_stage2b_research_design.md`，设计文档 §5.5 已升至 `v2`） |
+| **Stage 2B** | 精度与诊断前置 → `--init-from L-600` + KL Anchor + PFSP `2/4/2/0` 主线训练 + 副卡消融 | **下一个**（计划：`docs/superpowers/plans/2026-12-05-stage2b-training-plan.md`，从 **Milestone B1** 开始） |
+| Stage 2C | 校准训练库（6 条验收通过后）+ `2/2/1/3` 自适应难度控制器 + 并入胜出消融 | 未开始（2B 达标后另写计划） |
 | Stage 3 | 模拟器跟上线上版本 → 真人对局（模型给建议，Koro 操作） | 未开始 |
 
 **Stage 2A 里程碑**（计划：`docs/superpowers/plans/2026-12-05-stage2a-foundation-plan.md`）
@@ -35,7 +36,8 @@
 |---|---|
 | `AGENTS.md` | 项目约定、不变量（§3）、审阅规则（§4，含轮数上限）、合规边界（§5） |
 | `docs/superpowers/specs/2026-12-05-stage2-foundation-design.md` | Stage 2 设计（三把尺子、监控、回传、调度、训练机制框架、版本策略）。**改设计只做局部替换，并在 §8 记录** |
-| `docs/superpowers/plans/2026-12-05-stage2a-foundation-plan.md` | 2A 的 15 个任务（接口、测试、命令模板） |
+| `docs/superpowers/plans/2026-12-05-stage2a-foundation-plan.md` | 2A 的 15 个任务（已完成） |
+| `docs/superpowers/plans/2026-12-05-stage2b-training-plan.md` | **2B 的 8 个任务（B1/B2/B3 里程碑、接口、测试、审阅重点）** |
 | `docs/audits/` | 每个里程碑的 Codex 审阅原文；Stage 1 的独立诊断 |
 | `docs/research/` | Gemini 调研报告（数据源、方法、评估、提速） |
 | `docs/backlog.md` | 审阅里的 P2 与非阻塞项 |
@@ -106,11 +108,7 @@ PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"; export PYTHONPATH="$
 
 ## 6. 下一步
 
-### 1. Codex 科研设计轮（`xhigh`）——下一个
-- 输入（通过 stdin，不预设结论）：`results/stage2a_baselines/` 基线与剖析汇总、`docs/EXPERIMENT_LOG.md` §5、`docs/audits/2026-12-04_codex_stage1_rl_dynamics.md`、`docs/research/2026-12-05_gemini_stage2_survey.md`、设计文档 §5.5 框架与相关源码。
-- 产出：2B/2C 的对手配比、KL Anchor 参数、消融优先级（含 18M `bf16`/`compile` 与 `type_only` 熵 / `gae_lambda=1.0` / 特权 critic / 真实文本 embedding 排序），以及 R1-v0 倍率是否保留。
-- Antigravity 列出共识、分歧与建议，交 Koro 拍板后更新设计文档 §5.5。
-
-### 2. Stage 2B 计划 → 实现
-- `--init-from`、KL Anchor、`opponent_pool.py`（PFSP 快照池，留出参照 `HELD_OUT` 永远不进训练池）、small 消融实验与 18M 主线训练。
-- 文本 embedding 消融前提已核实（2026-12-05 node01）：无本地 BGE 缓存、`sentence_transformers` 未装，但 `hf-mirror.com` 返回 HTTP 200，需要时在现有 conda 环境安装并设 `HF_ENDPOINT=https://hf-mirror.com`。
+### Stage 2B — 按 `docs/superpowers/plans/2026-12-05-stage2b-training-plan.md` 分 3 个里程碑推进
+1. **Milestone B1（Tasks 1–3，下一个）**：补齐 `eval_r1.py` `move_undo`/`sell_rate` + 0 成本 R2 双读数脚本；修正 `model.py` FP32 head 隔离 + 18M 精度四格基准脚本；加 `max_aligned_decisions_per_iter` 与 `SEEDSET_FINAL = 50_000`。合并后在 node01 跑 5 分钟 R2 双读数 + 约 0.8 小时 18M 精度基准。
+2. **Milestone B2（Tasks 4–6，训练核心）**：实现 `--init-from` + LR warmup（`1.5e-5→7.5e-5`）、masked-245 forward KL Anchor（`β=0.03→0`）、PFSP 对手池 `opponent_pool.py` 与 `2/4/2/0` 多角色席位混合器。经 Codex 审阅合并后在 node01 跑 20 轮 2B smoke。
+3. **Milestone B3（Tasks 7–8）**：Stage 2B 主线/对照/消融 YAML 配置、node01 手册与 2C 建库前置只读核查（隐藏 counter + 多样性）。合并后在 node01 启动 18M Run 1（400 iter 先导）与副卡消融。
