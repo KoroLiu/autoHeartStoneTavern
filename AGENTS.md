@@ -3,9 +3,10 @@
 Canonical project guide for all AI coding agents (Claude Code, Antigravity, Codex) working on `KoroLiu/autoHeartStoneTavern`.
 
 ## 1. Read First Before Designing or Coding
-1. `docs/EXPERIMENT_LOG.md` — Complete verified run ledger, granular trajectories, root-cause post-mortems, and immediate Stage 2 priorities.
-2. `docs/RESEARCH_AND_ROADMAP.md` — Paper (`arXiv:2610.33845`) method notes, community ablations, data compliance boundaries, and 3-stage roadmap.
-3. `results/<run_name>/` — Sanitized `metrics.jsonl` and full 200-game + 288-task `TavernBench` `eval.json` archives.
+1. `docs/HANDOFF.md` — Current status, roles and review workflow, node01/VPS command templates, known pitfalls and next steps (updated at every milestone).
+2. `docs/EXPERIMENT_LOG.md` — Complete verified run ledger, granular trajectories, root-cause post-mortems, and immediate Stage 2 priorities.
+3. `docs/RESEARCH_AND_ROADMAP.md` — Paper (`arXiv:2610.33845`) method notes, community ablations, data compliance boundaries, and 3-stage roadmap.
+4. `results/<run_name>/` — Sanitized `metrics.jsonl` and full 200-game + 288-task `TavernBench` `eval.json` archives.
 
 ## 2. Environment, Verification & Data Sync
 - **Local Python env**: Conda env `autoHeartStoneTavern` (run tests with `PYTHONPATH=<repo>/src` and `AUTOTAVERN_BENCH_ROOT=<path-to-AutoTavern>/tavernbench`).
