@@ -82,6 +82,116 @@ def test_bf16_rounding_stats_detects_swallowed_tiny_step() -> None:
     assert st_big["frac_bf16_changed"] == pytest.approx(1.0)
     assert st_big["bf16_to_master_ratio"] == pytest.approx(1.0)
 
+    # Shape mismatch must raise, never silently shrink denominator
+    bad_before = {"weight": torch.zeros(4, 4)}
+    with pytest.raises(ValueError, match="shape mismatch"):
+        mod.compute_bf16_rounding_stats(bad_before, lin)
+
+
+def test_probe_outputs_detects_unmasked_illegal_logits(tiny_adapter) -> None:
+    """_probe_outputs must NOT mask illegal logits itself; a broken model that leaks illegal prob must be caught."""
+    import numpy as np
+    import taverngym
+
+    mod = _load_bench_mod()
+
+    class _LeakyModel(torch.nn.Module):
+        def forward(self, obs, mask):
+            bsz = mask.shape[0]
+            return torch.zeros((bsz, mask.shape[1]), dtype=torch.float32), torch.zeros(bsz), torch.zeros((bsz, 8))
+
+    env = taverngym.BatchEnv(n_games=1, seed=40000, controlled=(0,), threads=1)
+    obs = env.observe()
+    _, _, illegal_max = mod._probe_outputs(
+        _LeakyModel(), tiny_adapter, obs["features"], obs["cards"], obs["action_mask"], torch.device("cpu"), None
+    )
+    assert illegal_max > 0.0
+
+
+def test_bench_precision_refuses_cuda_only_cells_on_cpu_and_nonzero_on_gate_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_bench_mod()
+    m_path = tmp_path / "model.yaml"
+    t_path = tmp_path / "train.yaml"
+    m_path.write_text(
+        yaml.safe_dump(
+            {
+                "d_model": 32,
+                "n_layers": 1,
+                "n_heads": 4,
+                "d_ff": 64,
+                "dropout": 0.0,
+                "text_emb_dim": 16,
+                "use_text_emb": False,
+                "factored": True,
+                "move_cap": 6,
+                "no_refreeze": True,
+                "cancel_cap": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_path.write_text(
+        yaml.safe_dump(
+            {
+                "seed": 40000,
+                "mode": "bots",
+                "n_games_per_rank": 2,
+                "threads_per_rank": 1,
+                "target_decisions_per_iter": 64,
+                "total_iterations": 2,
+                "minibatch_size": 32,
+                "micro_batch_size": 16,
+                "epochs": 1,
+                "diag_sample_frac": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for bad_cell in ("fp32_compile", "bf16_eager", "bf16_compile"):
+        with pytest.raises(SystemExit):
+            mod.main(
+                [
+                    "--model-cfg",
+                    str(m_path),
+                    "--train-cfg",
+                    str(t_path),
+                    "--iters",
+                    "1",
+                    "--cells",
+                    bad_cell,
+                    "--device",
+                    "cpu",
+                    "--out",
+                    str(tmp_path / f"bad_{bad_cell}"),
+                ]
+            )
+
+    # Parity gate failure must keep JSON report AND return non-zero exit code (2)
+    monkeypatch.setattr(mod, "_kl_vs_reference", lambda *a, **kw: (0.25, 0.50))
+    out_fail = tmp_path / "gate_fail"
+    rc = mod.main(
+        [
+            "--model-cfg",
+            str(m_path),
+            "--train-cfg",
+            str(t_path),
+            "--iters",
+            "1",
+            "--cells",
+            "fp32_eager",
+            "--device",
+            "cpu",
+            "--out",
+            str(out_fail),
+        ]
+    )
+    assert rc == 2
+    rep = json.loads((out_fail / "precision_bench.json").read_text(encoding="utf-8"))
+    assert rep["cells"]["fp32_eager"]["parity_gate_passed"] is False
+
 
 def test_bench_precision_cpu_tiny_runs_fp32_cell(tmp_path: Path) -> None:
     mod = _load_bench_mod()

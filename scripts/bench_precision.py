@@ -84,7 +84,7 @@ def compute_bf16_rounding_stats(
         prev = params_before[name].detach().float().cpu()
         curr = p.detach().float().cpu()
         if prev.shape != curr.shape:
-            continue
+            raise ValueError(f"parameter {name!r} shape mismatch: {prev.shape} vs {curr.shape}")
         n = int(curr.numel())
         total_elems += n
         diff = (curr - prev).abs()
@@ -112,23 +112,22 @@ def _probe_outputs(
     device: torch.device,
     amp_dt: torch.dtype | None,
 ) -> tuple[torch.Tensor, torch.Tensor, float]:
-    raw = model.module if hasattr(model, "module") else model
-    was_training = raw.training
-    raw.eval()
+    """Evaluate model directly without extra masking so any unmasked illegal logit is caught."""
+    was_training = model.training
+    model.eval()
     try:
         obs = adapter.encode_batch(probe_f, probe_c, device=device)
         mask_t = torch.from_numpy(probe_m).to(device)
         with _amp_context(device, amp_dt):
-            logits, val, _ = raw(obs, mask_t)
+            logits, val, _ = model(obs, mask_t)
         logits_f = logits.float()
-        masked = logits_f.masked_fill(~mask_t.bool(), float("-inf"))
-        log_p = F.log_softmax(masked, dim=-1)
+        log_p = F.log_softmax(logits_f, dim=-1)
         probs = torch.exp(log_p)
         illegal_max = float(probs[~mask_t.bool()].max().item()) if bool((~mask_t.bool()).any()) else 0.0
         return log_p.cpu(), val.float().cpu(), illegal_max
     finally:
         if was_training:
-            raw.train()
+            model.train()
 
 
 def _kl_vs_reference(
@@ -176,6 +175,12 @@ def bench_precision_cells(
         torch.cuda.set_device(device)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
+    else:
+        cuda_only = [c for c in cells if CELL_SPECS[c][0] == "amp_bf16" or CELL_SPECS[c][1]]
+        if cuda_only:
+            raise SystemExit(
+                f"bench_precision: cells {cuda_only} require CUDA (ppo_train only enables amp_bf16/compile on CUDA)"
+            )
 
     did_init_dist = False
     if world_size > 1 and not dist.is_initialized():
@@ -239,19 +244,6 @@ def bench_precision_cells(
             optimizer = torch.optim.AdamW(base_model.parameters(), lr=cfg.lr)
 
             amp_dt = _amp_dtype(cfg.precision, device)
-            mean_kl_vs_fp32 = 0.0
-            p99_kl_vs_fp32 = 0.0
-            max_abs_v_diff = 0.0
-            illegal_prob_max = 0.0
-            if rank == 0:
-                assert probe_f is not None and probe_c is not None and probe_m is not None
-                assert ref_log_p is not None and ref_val is not None
-                c_log_p, c_val, illegal_prob_max = _probe_outputs(
-                    base_model, adapter, probe_f, probe_c, probe_m, device, amp_dt
-                )
-                mean_kl_vs_fp32, p99_kl_vs_fp32 = _kl_vs_reference(ref_log_p, c_log_p, probe_m)
-                max_abs_v_diff = float((c_val - ref_val).abs().max().item())
-
             model: torch.nn.Module = base_model
             if cfg.compile and device.type == "cuda":
                 model = torch.compile(model, dynamic=True)
@@ -338,6 +330,21 @@ def bench_precision_cells(
                     last_rounding = compute_bf16_rounding_stats(params_before, base_model)
 
             if rank == 0:
+                # Probe parity AFTER the timed loop using a fresh copy of initial weights wrapped with the
+                # exact same precision/compile configuration (never warms up cold-start; tests compiled graph).
+                assert probe_f is not None and probe_c is not None and probe_m is not None
+                assert ref_log_p is not None and ref_val is not None
+                probe_base = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(device)
+                probe_base.load_state_dict(init_state)
+                probe_mod: torch.nn.Module = (
+                    torch.compile(probe_base, dynamic=True) if (cfg.compile and device.type == "cuda") else probe_base
+                )
+                c_log_p, c_val, illegal_prob_max = _probe_outputs(
+                    probe_mod, adapter, probe_f, probe_c, probe_m, device, amp_dt
+                )
+                mean_kl_vs_fp32, p99_kl_vs_fp32 = _kl_vs_reference(ref_log_p, c_log_p, probe_m)
+                max_abs_v_diff = float((c_val - ref_val).abs().max().item())
+
                 cold_rows = iter_rows[:cold_n]
                 steady_rows = iter_rows[cold_n:] if cold_n < len(iter_rows) else iter_rows
                 cold_s = sum(r["iter_s"] for r in cold_rows)
@@ -467,6 +474,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.push_run and report is not None and not upload_ok:
         return 1
+    if report is not None and any(not c.get("parity_gate_passed", False) for c in report.get("cells", {}).values()):
+        return 2
     return 0
 
 

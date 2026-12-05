@@ -96,6 +96,8 @@ def _analyze_policy_map_multi_action(
     sc_counts: dict[str, int] = defaultdict(int)
     by_scenario: dict[str, dict[str, int]] = {}
     n_tasks = 0
+    n_legal_tasks = 0
+    n_all_illegal = 0
     n_dup = 0
     argmax_correct = 0
     probsum_correct = 0
@@ -132,28 +134,40 @@ def _analyze_policy_map_multi_action(
         ans_prob: dict[str, float] = defaultdict(float)
         best_a = None
         best_score = -1e30
+        n_legal_mapped = 0
         for a_str, ans_val in st_row["map"].items():
             a_idx = int(a_str)
             ans_key = json.dumps(ans_val, sort_keys=True)
             ans_to_actions[ans_key].append(a_idx)
             is_legal = bool(mask_np[a_idx])
-            score = float(logits_np[a_idx]) if is_legal else -1e20
-            if score > best_score:
-                best_score = score
-                best_a = a_str
             if is_legal:
+                n_legal_mapped += 1
+                score = float(logits_np[a_idx])
                 ans_prob[ans_key] += float(probs_np[a_idx])
+                if score > best_score:
+                    best_score = score
+                    best_a = a_str
 
         has_dup = any(len(v) > 1 for v in ans_to_actions.values())
         if has_dup:
             n_dup += 1
 
+        sb = by_scenario.setdefault(
+            sc, {"n": 0, "n_legal_tasks": 0, "n_all_illegal": 0, "n_dup": 0, "argmax_correct": 0, "probsum_correct": 0, "n_disagree": 0}
+        )
+        sb["n"] += 1
+        sb["n_dup"] += int(has_dup)
+
+        if n_legal_mapped == 0 or best_a is None:
+            n_all_illegal += 1
+            sb["n_all_illegal"] += 1
+            continue
+
+        n_legal_tasks += 1
+        sb["n_legal_tasks"] += 1
         argmax_ans = st_row["map"][best_a]
-        if ans_prob:
-            best_prob_key = max(ans_prob.items(), key=lambda kv: kv[1])[0]
-            probsum_ans = json.loads(best_prob_key)
-        else:
-            probsum_ans = argmax_ans
+        best_prob_key = max(ans_prob.items(), key=lambda kv: kv[1])[0]
+        probsum_ans = json.loads(best_prob_key)
 
         lbl = labels[tid]
         ok_argmax = bool(tb_score.score_item(lbl, json.dumps({"answer": argmax_ans}))[0])
@@ -161,11 +175,6 @@ def _analyze_policy_map_multi_action(
         argmax_correct += int(ok_argmax)
         probsum_correct += int(ok_probsum)
 
-        sb = by_scenario.setdefault(
-            sc, {"n": 0, "n_dup": 0, "argmax_correct": 0, "probsum_correct": 0, "n_disagree": 0}
-        )
-        sb["n"] += 1
-        sb["n_dup"] += int(has_dup)
         sb["argmax_correct"] += int(ok_argmax)
         sb["probsum_correct"] += int(ok_probsum)
 
@@ -185,6 +194,8 @@ def _analyze_policy_map_multi_action(
 
     return {
         "n_tasks": n_tasks,
+        "n_legal_tasks": n_legal_tasks,
+        "n_all_illegal": n_all_illegal,
         "n_with_duplicate_answers": n_dup,
         "argmax_correct": argmax_correct,
         "probsum_correct": probsum_correct,

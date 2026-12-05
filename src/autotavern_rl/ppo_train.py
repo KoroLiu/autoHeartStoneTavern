@@ -71,8 +71,9 @@ class TrainConfig:
     learner_seats: list[int] | None = None
     n_games_per_rank: int = 64
     threads_per_rank: int = 8
-    target_decisions_per_iter: int = 16384
-    max_aligned_decisions_per_iter: int | None = None  # optional uniform per-iter update cap (Stage 2B)
+    target_decisions_per_iter: int = 16384  # global across all DDP ranks
+    # Optional GLOBAL per-iter aligned-sample cap across all DDP ranks (split evenly as cap // world_size per rank).
+    max_aligned_decisions_per_iter: int | None = None
     total_iterations: int = 100
     turn_action_caps: list[int] | None = field(default_factory=lambda: list(DEFAULT_TURN_ACTION_CAPS))
     dashboard_every_iters: int = 5

@@ -99,3 +99,31 @@ def test_max_aligned_decisions_rejects_non_positive(tiny_model, tiny_adapter) ->
     cfg = TrainConfig(minibatch_size=32, micro_batch_size=16, max_aligned_decisions_per_iter=0)
     with pytest.raises(ValueError, match="max_aligned_decisions_per_iter"):
         ppo_update_step(tiny_model, opt, batch, tiny_adapter, cfg, torch.device("cpu"))
+
+
+def test_max_aligned_decisions_splits_global_budget_across_ranks(tiny_model, tiny_adapter) -> None:
+    """max_aligned_decisions_per_iter is GLOBAL across DDP ranks (same unit as target_decisions_per_iter)."""
+    batch = _synthetic_two_half_batch(tiny_model, tiny_adapter, n_total=256)
+    opt = torch.optim.AdamW(tiny_model.parameters(), lr=1e-4)
+    cfg = TrainConfig(
+        seed=7,
+        minibatch_size=64,
+        micro_batch_size=32,
+        epochs=1,
+        max_aligned_decisions_per_iter=128,
+        timing_breakdown=False,
+    )
+    upd = ppo_update_step(
+        model=tiny_model,
+        optimizer=opt,
+        batch=batch,
+        adapter=tiny_adapter,
+        cfg=cfg,
+        device=torch.device("cpu"),
+        rank=0,
+        world_size=2,
+        iteration=1,
+    )
+    # Global cap 128 across 2 ranks -> 64 aligned samples per rank (128 total across both ranks)
+    assert upd["aligned_samples_per_rank"] == 64.0
+
