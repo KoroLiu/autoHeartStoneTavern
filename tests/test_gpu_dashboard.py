@@ -208,20 +208,49 @@ def test_parse_visible_gpu_ids_valid_and_invalid(monkeypatch):
     parse_fn = resource_monitor.parse_visible_gpu_ids
     assert parse_fn("4,5,6,7") == [4, 5, 6, 7]
     assert parse_fn(" 2 , 0 , 2 ") == [2, 0]
-    assert parse_fn("") is None
-    assert parse_fn("   ") is None
-    assert parse_fn("-1") is None
+    # Explicit empty or -1 hides all GPUs in CUDA -> [] (no GPUs), distinct from None (unset/unknown)
+    assert parse_fn("") == []
+    assert parse_fn("   ") == []
+    assert parse_fn("-1") == []
+    assert parse_fn("NoDevFiles") == []
+    # UUID / MIG / malformed tokens -> unknown mapping (None)
     assert parse_fn("GPU-1234abcd-5678") is None
     assert parse_fn("0,MIG-GPU-1234") is None
     assert parse_fn("0,abc") is None
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
     assert parse_fn() == [4, 5, 6, 7]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert parse_fn() == []
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     assert parse_fn() is None
 
 
-def test_ppo_train_passes_parsed_gpu_ids_to_resource_monitor(tmp_path, monkeypatch):
+def test_rank_gpu_resolution_and_ddp_aggregation():
+    # Pure CPU ranks -> []
+    assert resource_monitor.resolve_rank_gpu_id("cpu", None, "4,5,6,7") is None
+    assert resource_monitor.aggregate_rank_gpu_ids([None, None]) == []
+
+    # Shared CUDA_VISIBLE_DEVICES="4,5,6,7" across 4 DDP ranks (local_rank 0..3)
+    per_rank = [resource_monitor.resolve_rank_gpu_id("cuda", r, "4,5,6,7") for r in range(4)]
+    assert per_rank == [4, 5, 6, 7]
+    assert resource_monitor.aggregate_rank_gpu_ids(per_rank) == [4, 5, 6, 7]
+
+    # Per-rank isolated CUDA_VISIBLE_DEVICES ("4", "5", "6", "7") each seeing cuda:0
+    isolated = [resource_monitor.resolve_rank_gpu_id("cuda", 0, str(g)) for g in (4, 5, 6, 7)]
+    assert isolated == [4, 5, 6, 7]
+    assert resource_monitor.aggregate_rank_gpu_ids(isolated) == [4, 5, 6, 7]
+
+    # Unset CUDA_VISIBLE_DEVICES -> device index directly
+    assert resource_monitor.resolve_rank_gpu_id("cuda", 2, None) == 2
+
+    # UUID mapping unknown -> falls back to None (unfiltered)
+    unk = resource_monitor.resolve_rank_gpu_id("cuda", 0, "GPU-1234-abcd")
+    assert unk == resource_monitor.UNKNOWN_GPU_ID
+    assert resource_monitor.aggregate_rank_gpu_ids([4, unk]) is None
+
+
+def test_ppo_train_cpu_passes_empty_gpu_ids_to_resource_monitor(tmp_path, monkeypatch):
     captured: dict = {}
 
     class _StubMonitor:
@@ -258,7 +287,8 @@ def test_ppo_train_passes_parsed_gpu_ids_to_resource_monitor(tmp_path, monkeypat
         min_partition_free_gb=0.001,
     )
     ppo_train.run_training(model_cfg, train_cfg, run_dir, device_override="cpu")
-    assert captured["gpu_ids"] == [4, 5, 6, 7]
+    # CPU training MUST pass [] so host GPUs are never attributed to a CPU run
+    assert captured["gpu_ids"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +343,17 @@ def test_select_task_gpu_ids_all_priorities(impl_name):
 
     # Empty telemetry
     assert selector([], [], world_size=4, status_reason="") == []
+
+    # P1 #3: Heuristic MUST NOT pad with idle or foreign GPUs when fewer than world_size are active
+    partial_samples = _make_8gpu_resource_samples(active_ids=(4, 5), foreign_ids=(0, 1, 2, 3))
+    assert selector([], partial_samples, world_size=4, status_reason="") == [4, 5]
+
+    # All-idle GPUs (e.g. CPU job on a GPU host) -> MUST return [] even when observed <= world_size
+    all_idle = _make_8gpu_resource_samples(active_ids=(), foreign_ids=())
+    assert selector([], all_idle, world_size=4, status_reason="") == []
+    assert selector([], all_idle, world_size=None, status_reason="") == []
+    two_idle = [{**s, "gpus": s["gpus"][:2]} for s in all_idle]
+    assert selector([], two_idle, world_size=4, status_reason="") == []
 
 
 # ---------------------------------------------------------------------------
@@ -397,15 +438,118 @@ def test_dashboard_backward_compat_without_resources(tmp_path):
 
 
 def test_dashboard_receiver_remains_stdlib_only():
+    import sys
+
     src_path = Path(__file__).resolve().parents[1] / "scripts" / "dashboard_receiver.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    allowed = set(sys.stdlib_module_names) | {"__future__"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                assert not alias.name.startswith("autotavern_rl"), f"Forbidden import: {alias.name}"
+                top = alias.name.split(".")[0]
+                assert top in allowed, f"Non-stdlib import: {alias.name}"
         elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert not mod.startswith("autotavern_rl"), f"Forbidden from-import: {mod}"
+            mod = (node.module or "").split(".")[0]
+            assert mod in allowed, f"Non-stdlib from-import: {node.module}"
+
+
+def test_codex_p1_regressions_receiver_and_dashboard(tmp_path):
+    """Regression tests for Codex Round 1 P1 findings #4, #5, #6, #7."""
+    receiver = _load_receiver_module()
+    data_dir = tmp_path / "vps_p1"
+    data_dir.mkdir()
+
+    # P1 #4: Stale inferred `gpu_ids` in <run>.json MUST NOT override newer `status_reason`
+    run_move = "moved_run"
+    samples = _make_8gpu_resource_samples(active_ids=(4, 5, 6, 7), foreign_ids=(), n_samples=4)
+    (data_dir / f"{run_move}.json").write_text(
+        json.dumps(
+            {
+                "run_name": run_move,
+                "status": "running",
+                "status_reason": "已分配 GPU [4, 5, 6, 7]，训练运行中",
+                "world_size": 4,
+                "gpu_ids": [0, 1, 2, 3],  # stale inferred guess, NOT allocated_gpu_ids
+                "iteration": 10,
+                "received_at": 1796472500.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_dir = data_dir / "files" / run_move / "resources"
+    res_dir.mkdir(parents=True)
+    (res_dir / "resources.jsonl").write_text("\n".join(json.dumps(s) for s in samples) + "\n", encoding="utf-8")
+    gpu_page = receiver.render_gpu_page_html(data_dir, run_move).decode("utf-8")
+    for gid in (4, 5, 6, 7):
+        assert f'data-gpu-id="{gid}"' in gpu_page
+    for old in (0, 1, 2, 3):
+        assert f'data-gpu-id="{old}"' not in gpu_page
+
+    # P1 #5: Malformed JSON fields (Infinity id, null/NaN iteration, null elapsed_s) MUST NOT crash rendering
+    run_bad = "bad_fields_run"
+    bad_dir = tmp_path / "runs" / run_bad
+    bad_dir.mkdir(parents=True)
+    bad_metric_line = (
+        '{"iteration": null, "wall_time_s": 1700000000.0, "elapsed_s": null, "world_size": 4, '
+        '"resources": {"gpus": [{"id": Infinity, "util_mean": 50.0}, '
+        '{"id": 4, "util_mean": 60.0, "util_max": 90.0, "mem_used_mb_mean": 8000.0, "mem_used_mb_max": 8000.0, '
+        '"mem_total_mb_mean": 49140.0, "power_w_mean": 250.0, "power_w_max": 350.0, "temp_c_mean": 50.0, "temp_c_max": 55.0, "foreign_pids_max": 0.0}]}}'
+    )
+    bad_metric_line2 = (
+        '{"iteration": NaN, "wall_time_s": 1700000020.0, "elapsed_s": 20.0, "world_size": 4, '
+        '"resources": {"gpus": [{"id": 4, "util_mean": Infinity, "util_max": 90.0, "mem_used_mb_mean": 8000.0}]}}'
+    )
+    (bad_dir / "metrics.jsonl").write_text(bad_metric_line + "\n" + bad_metric_line2 + "\n", encoding="utf-8")
+    doc_bad, summary_bad = dashboard.render_dashboard_html(bad_dir)
+    assert summary_bad["gpu_ids"] == [4]
+    assert 'data-gpu-id="4"' in doc_bad
+
+    (data_dir / f"{run_bad}.json").write_text(
+        json.dumps({"run_name": run_bad, "iteration": None, "elapsed_s": None, "world_size": 4, "received_at": 1796472510.0}),
+        encoding="utf-8",
+    )
+    (data_dir / f"{run_bad}.metrics.jsonl").write_text(bad_metric_line + "\n" + bad_metric_line2 + "\n", encoding="utf-8")
+    (data_dir / f"{run_bad}.html").write_text(
+        '<!doctype html><html><head></head><body><section class="grid"></section></body></html>',
+        encoding="utf-8",
+    )
+    bad_gpu_page = receiver.render_gpu_page_html(data_dir, run_bad).decode("utf-8")
+    assert 'data-gpu-id="4"' in bad_gpu_page
+    idx_bad = receiver._render_index(data_dir, "").decode("utf-8")
+    assert run_bad in idx_bad
+
+    # P1 #6: Tail loader strictly caps read bytes & returns last N valid records
+    big_file = tmp_path / "big_resources.jsonl"
+    lines = [json.dumps({"t": 1700000000.0 + i, "gpus": [{"id": 4, "util": float(i % 100)}]}) for i in range(200)]
+    big_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tail = receiver._load_jsonl_tail(big_file, max_lines=5, max_read_bytes=1024)
+    assert len(tail) == 5
+    assert [int(x["t"] - 1700000000.0) for x in tail] == [195, 196, 197, 198, 199]
+
+    # P1 #7: Run legitimately named `trial.gpu` is NOT shadowed at `/runs/trial.gpu.html`,
+    # and its GPU page works at `/runs/trial.gpu/gpu.html`
+    (data_dir / "trial.gpu.html").write_text("<html><body>TRIAL_GPU_DASHBOARD</body></html>", encoding="utf-8")
+    (data_dir / "trial.gpu.json").write_text(
+        json.dumps({"run_name": "trial.gpu", "status": "running", "received_at": 1796472520.0}),
+        encoding="utf-8",
+    )
+    srv = receiver.create_server("127.0.0.1", 0, data_dir, upload_token="up", view_token="vk")
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        dash_trial_gpu = direct.open(f"http://127.0.0.1:{port}/runs/trial.gpu.html?key=vk").read().decode("utf-8")
+        assert "TRIAL_GPU_DASHBOARD" in dash_trial_gpu
+
+        gpu_trial_gpu = direct.open(f"http://127.0.0.1:{port}/runs/trial.gpu/gpu.html?key=vk").read().decode("utf-8")
+        assert "GPU Monitor" in gpu_trial_gpu and "trial.gpu" in gpu_trial_gpu
+
+        gpu_moved_slash = direct.open(f"http://127.0.0.1:{port}/runs/{run_move}/gpu.html?key=vk").read().decode("utf-8")
+        assert 'data-gpu-id="4"' in gpu_moved_slash
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_receiver_gpu_page_live_injection_and_index(tmp_path):

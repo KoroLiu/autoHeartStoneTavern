@@ -49,7 +49,7 @@ from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
 from autotavern_rl.opponent_pool import OpponentPool, OpponentSeatMixer
 from autotavern_rl.provenance import build_manifest, write_manifest
-from autotavern_rl.resource_monitor import ResourceMonitor, parse_visible_gpu_ids
+from autotavern_rl.resource_monitor import ResourceMonitor, aggregate_rank_gpu_ids, resolve_rank_gpu_id
 from autotavern_rl.watchdog import (
     ACTION_GROUP_NAMES,
     ACTION_GROUPS,
@@ -1725,20 +1725,27 @@ def run_training(
     stopped_by_signal = False
     halted_by_watchdog = False
 
-    # Rank 0 samples GPU/CPU/RSS/disk into resources.jsonl; every rank's PID counts as "own" (not foreign).
+    # Rank 0 samples GPU/CPU/RSS/disk into resources.jsonl; gather every rank's PID & actual GPU ID.
+    local_dev_idx = (
+        (device.index if device.index is not None else torch.cuda.current_device())
+        if device.type == "cuda"
+        else None
+    )
+    local_rank_info = (os.getpid(), resolve_rank_gpu_id(device.type, local_dev_idx))
     if _is_distributed(world_size):
-        all_pids: list[Any] = [None] * world_size
-        dist.all_gather_object(all_pids, os.getpid())
+        all_rank_info: list[Any] = [None] * world_size
+        dist.all_gather_object(all_rank_info, local_rank_info)
     else:
-        all_pids = [os.getpid()]
+        all_rank_info = [local_rank_info]
+    all_pids = [int(info[0]) for info in all_rank_info]
+    monitor_gpu_ids = aggregate_rank_gpu_ids(info[1] for info in all_rank_info)
     res_monitor: ResourceMonitor | None = None
     if rank == 0:
         try:
-            visible_gpu_ids = parse_visible_gpu_ids()
             res_monitor = ResourceMonitor(
                 run_dir / "resources.jsonl",
-                gpu_ids=visible_gpu_ids,
-                own_pids=[int(p) for p in all_pids],
+                gpu_ids=monitor_gpu_ids,
+                own_pids=all_pids,
             )
             res_monitor.start()
         except Exception as exc:

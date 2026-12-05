@@ -182,20 +182,24 @@ def load_resource_samples(
     max_samples: int = 360,
     max_read_bytes: int = 4 * 1024 * 1024,
 ) -> list[dict[str, Any]]:
-    """Safely tail-read `resources.jsonl` without loading unbounded files into memory."""
+    """Safely tail-read `resources.jsonl` using bounded FD reads and reverse parsing."""
     if not resources_path.is_file():
         return []
     try:
-        size = resources_path.stat().st_size
         with open(resources_path, "rb") as f:
-            if size > max_read_bytes:
+            size = os.fstat(f.fileno()).st_size
+            seeked = size > max_read_bytes
+            if seeked:
                 f.seek(size - max_read_bytes)
-                f.readline()  # discard partial leading line
-            raw = f.read().decode("utf-8", errors="replace")
+            raw_bytes = f.read(max_read_bytes)
     except OSError:
         return []
+    if seeked:
+        nl = raw_bytes.find(b"\n")
+        raw_bytes = raw_bytes[nl + 1 :] if nl != -1 else b""
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
     out: list[dict[str, Any]] = []
-    for line in raw.splitlines():
+    for line in reversed(lines):
         line = line.strip()
         if not line:
             continue
@@ -203,19 +207,43 @@ def load_resource_samples(
             obj = json.loads(line)
             if isinstance(obj, dict):
                 out.append(obj)
+                if max_samples > 0 and len(out) >= max_samples:
+                    break
         except json.JSONDecodeError:
             continue
-    return out[-max_samples:] if max_samples > 0 else out
+    out.reverse()
+    return out
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if not _is_finite(val):
+        return default
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _as_gpu_id(val: Any) -> int | None:
-    if isinstance(val, bool) or val is None:
+    if not _is_finite(val):
         return None
     try:
-        gid = int(val)
+        fv = float(val)
+        if not fv.is_integer():
+            return None
+        gid = int(fv)
         return gid if gid >= 0 else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _parse_status_reason_gpu_ids(status_reason: str) -> list[int]:
+    if not status_reason:
+        return []
+    m = _STATUS_GPU_RE.search(status_reason)
+    if not m:
+        return []
+    return sorted({int(tok.strip()) for tok in m.group(1).split(",") if tok.strip().isdigit()})
 
 
 def select_task_gpu_ids(
@@ -229,10 +257,10 @@ def select_task_gpu_ids(
     """Identify ONLY the physical GPU IDs occupied by this training task.
 
     Priority:
-      1. `explicit_gpu_ids` (filtered to observed GPUs)
+      1. `explicit_gpu_ids` (confirmed allocation, filtered to observed GPUs)
       2. GPU list parsed from `status_reason` (e.g. `已分配 GPU [4, 5, 6, 7]`)
-      3. All observed GPUs when count <= `world_size` (already filtered by ResourceMonitor)
-      4. Score fallback excluding foreign-user (`foreign_pids > 0`) and idle GPUs.
+      3. All observed GPUs when count <= `world_size` AND at least one GPU shows task activity
+      4. Heuristic excluding foreign-user (`foreign_pids > 0`) and idle GPUs (never pads with idle/foreign).
     """
     m_rows = metrics_rows or ()
     r_samples = resource_samples or ()
@@ -245,6 +273,7 @@ def select_task_gpu_ids(
             {
                 "max_foreign_pids": 0.0,
                 "max_mem_used_mb": 0.0,
+                "max_util": 0.0,
                 "res_mem": [],
                 "res_util": [],
                 "met_mem": [],
@@ -269,7 +298,9 @@ def select_task_gpu_ids(
                 st["max_mem_used_mb"] = max(st["max_mem_used_mb"], mv)
                 st["res_mem"].append(mv)
             if _is_finite(g.get("util")):
-                st["res_util"].append(float(g["util"]))
+                uv = float(g["util"])
+                st["max_util"] = max(st["max_util"], uv)
+                st["res_util"].append(uv)
 
     for r in m_rows:
         if not isinstance(r, dict):
@@ -291,6 +322,9 @@ def select_task_gpu_ids(
                     st["max_mem_used_mb"] = max(st["max_mem_used_mb"], float(g[mk]))
             if _is_finite(g.get("mem_used_mb_mean")):
                 st["met_mem"].append(float(g["mem_used_mb_mean"]))
+            for uk in ("util_max", "util_mean"):
+                if _is_finite(g.get(uk)):
+                    st["max_util"] = max(st["max_util"], float(g[uk]))
             if _is_finite(g.get("util_mean")):
                 st["met_util"].append(float(g["util_mean"]))
 
@@ -298,72 +332,61 @@ def select_task_gpu_ids(
     if not observed:
         return []
 
-    # Priority 1: explicit_gpu_ids
+    # Priority 1: explicit confirmed allocation
     if explicit_gpu_ids is not None:
         matched = sorted({gid for x in explicit_gpu_ids if (gid := _as_gpu_id(x)) is not None and gid in observed})
         if matched:
             return matched
 
     # Priority 2: GPU list embedded in status_reason (e.g. lab_guard)
-    if status_reason:
-        m = _STATUS_GPU_RE.search(status_reason)
-        if m:
-            parsed = [
-                gid
-                for tok in m.group(1).split(",")
-                if tok.strip().isdigit() and (gid := int(tok.strip())) in observed
-            ]
-            if parsed:
-                return sorted(set(parsed))
+    parsed_reason = [gid for gid in _parse_status_reason_gpu_ids(status_reason) if gid in observed]
+    if parsed_reason:
+        return parsed_reason
 
     eff_ws: int | None = None
-    if world_size is not None and not isinstance(world_size, bool):
-        try:
-            ws_val = int(world_size)
-            if ws_val > 0:
-                eff_ws = ws_val
-        except (TypeError, ValueError):
-            pass
+    if _is_finite(world_size):
+        ws_val = _safe_int(world_size, 0)
+        if ws_val > 0:
+            eff_ws = ws_val
     if eff_ws is None:
         for r in reversed(m_rows):
             if isinstance(r, dict) and _is_finite(r.get("world_size")):
-                ws_val = int(float(r["world_size"]))
+                ws_val = _safe_int(r["world_size"], 0)
                 if ws_val > 0:
                     eff_ws = ws_val
                     break
 
-    # Priority 3: telemetry already filtered to <= world_size GPUs
-    if eff_ws is not None and len(observed) <= eff_ws:
-        return sorted(observed)
+    def _is_active(gid: int) -> bool:
+        st = stats[gid]
+        return st["max_mem_used_mb"] >= 1024.0 or st["max_util"] > 1.0
 
-    # Priority 4: score fallback excluding idle & foreign-user GPUs
-    def _gpu_score(gid: int) -> tuple[bool, bool, float, int]:
+    # Priority 3: telemetry already filtered to <= world_size GPUs (require activity so all-idle CPU hosts return [])
+    if eff_ws is not None and len(observed) <= eff_ws:
+        if any(_is_active(g) for g in observed):
+            return sorted(observed)
+        return []
+
+    # Priority 4: score fallback strictly excluding foreign-user and idle GPUs (never pads)
+    eligible = [g for g in observed if stats[g]["max_foreign_pids"] == 0.0 and _is_active(g)]
+    if not eligible:
+        return []
+
+    def _gpu_score(gid: int) -> tuple[bool, float, int]:
         st = stats[gid]
         mem_vals = st["res_mem"] or st["met_mem"]
         util_vals = st["res_util"] or st["met_util"]
         mean_mem = (sum(mem_vals) / len(mem_vals)) if mem_vals else 0.0
         mean_util = (sum(util_vals) / len(util_vals)) if util_vals else 0.0
         return (
-            st["max_foreign_pids"] == 0.0,
             st["max_mem_used_mb"] >= 1024.0,
             mean_mem + 20.0 * mean_util,
             -gid,
         )
 
-    ranked = sorted(observed, key=_gpu_score, reverse=True)
+    ranked = sorted(eligible, key=_gpu_score, reverse=True)
     if eff_ws is not None:
         return sorted(ranked[:eff_ws])
-
-    active = [g for g in ranked if stats[g]["max_foreign_pids"] == 0.0 and stats[g]["max_mem_used_mb"] >= 1024.0]
-    if active:
-        return sorted(active)
-    busy = [
-        g
-        for g in ranked
-        if stats[g]["max_foreign_pids"] == 0.0
-        and ((stats[g]["res_util"] or stats[g]["met_util"]) and sum(stats[g]["res_util"] or stats[g]["met_util"]) > 0.0)
-    ]
-    return sorted(busy) if busy else sorted(ranked[:1])
+    return sorted(ranked)
 
 
 def _compute_gpu_summary(
@@ -469,10 +492,11 @@ def _svg_line_chart(
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
 
-    all_ys = [float(v) for _, ys, _ in series for v in ys if _is_finite(v)]
+    finite_xs = [float(x) for x in xs if _is_finite(x)]
+    all_ys = [float(v) for _, ys, _ in series for x, v in zip(xs, ys) if _is_finite(x) and _is_finite(v)]
     if target_y is not None and all_ys:
         all_ys.append(target_y)
-    if not xs or not all_ys:
+    if not finite_xs or not all_ys:
         return (
             f'<div class="card"><h3>{html.escape(title)}</h3>'
             f'<div class="empty">{html.escape(empty_text)}</div></div>'
@@ -488,7 +512,7 @@ def _svg_line_chart(
     if y_max is None:
         hi += margin
 
-    x_lo, x_hi = min(xs), max(xs)
+    x_lo, x_hi = min(finite_xs), max(finite_xs)
     if x_hi <= x_lo:
         x_hi = x_lo + 1.0
 
@@ -533,7 +557,7 @@ def _svg_line_chart(
     paths_svg: list[str] = []
     legend_parts: list[str] = []
     for name, ys, color in series:
-        valid_pairs = [(x, float(y)) for x, y in zip(xs, ys) if _is_finite(y)]
+        valid_pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if _is_finite(x) and _is_finite(y)]
         pts = [f"{px(x):.1f},{py(y):.1f}" for x, y in valid_pairs]
         if len(pts) == 1:
             cx, cy = pts[0].split(",")
@@ -875,7 +899,7 @@ def _render_gpu_monitor_section(
         gs = [g for g in (res.get("gpus") or ()) if isinstance(g, dict) and _as_gpu_id(g.get("id")) in wanted]
         if not gs:
             continue
-        iter_xs.append(float(r.get("iteration", idx + 1)))
+        iter_xs.append(float(r["iteration"]) if _is_finite(r.get("iteration")) else float(idx + 1))
         um = [float(g["util_mean"]) for g in gs if _is_finite(g.get("util_mean"))]
         ux = [float(g["util_max"]) for g in gs if _is_finite(g.get("util_max"))]
         mm = [float(g["mem_used_mb_mean"]) / 1024.0 for g in gs if _is_finite(g.get("mem_used_mb_mean"))]
@@ -930,8 +954,9 @@ def _render_gpu_monitor_section(
 
     gpu_list_label = ", ".join(f"#{gid}" for gid in task_gpu_ids)
     quoted_run = urllib.parse.quote(run_name, safe="")
+    gpu_path = f"/runs/{quoted_run}/gpu.html" if run_name.endswith(".gpu") else f"/runs/{quoted_run}.gpu.html"
     standalone_btn = (
-        f'<a class="gpu-open-link" href="/runs/{html.escape(quoted_run)}.gpu.html" '
+        f'<a class="gpu-open-link" href="{html.escape(gpu_path)}" '
         f'onclick="location.href=this.getAttribute(\'href\')+location.search;return false;">独立 GPU 实时页 &rarr;</a>'
         if show_standalone_link
         else ""
@@ -974,6 +999,7 @@ def build_summary(
 
     if not rows:
         ts = status_ts if status_ts > 0.0 else now
+        confirmed_ids = _parse_status_reason_gpu_ids(status_reason)
         task_gpu_ids = select_task_gpu_ids([], samples, world_size=None, status_reason=status_reason)
         gpu_summary = _compute_gpu_summary(task_gpu_ids, [], samples)
         return {
@@ -997,6 +1023,7 @@ def build_summary(
             "tb_decision_acc": None,
             "eval_avg_placement": None,
             "action_fracs": None,
+            "allocated_gpu_ids": confirmed_ids or None,
             **gpu_summary,
             "updated_at": ts,
             "updated_at_cn": _format_ts_cn(ts),
@@ -1027,8 +1054,11 @@ def build_summary(
     tb_acc = _latest_finite(rows, "tb_decision_acc")
     eval_pl = _latest_finite(rows, "eval_avg_placement")
     latest_fracs = next((r["action_fracs"] for r in reversed(rows) if isinstance(r.get("action_fracs"), dict)), None)
-    ws = int(last.get("world_size", 1))
-    task_gpu_ids = select_task_gpu_ids(rows, samples, world_size=ws, status_reason=status_reason)
+    ws_selector = _safe_int(last.get("world_size"), 0) if _is_finite(last.get("world_size")) else None
+    ws_selector = ws_selector if (ws_selector is not None and ws_selector > 0) else None
+    ws_display = ws_selector if ws_selector is not None else 1
+    confirmed_ids = _parse_status_reason_gpu_ids(status_reason)
+    task_gpu_ids = select_task_gpu_ids(rows, samples, world_size=ws_selector, status_reason=status_reason)
     gpu_summary = _compute_gpu_summary(task_gpu_ids, rows, samples)
 
     return {
@@ -1037,8 +1067,8 @@ def build_summary(
         "status_reason": status_reason,
         "health": health,
         "alerts": alerts,
-        "iteration": int(last.get("iteration", len(rows))),
-        "total_decisions": int(last.get("total_decisions", 0)),
+        "iteration": _safe_int(last.get("iteration"), len(rows)),
+        "total_decisions": _safe_int(last.get("total_decisions"), 0),
         "elapsed_s": round(elapsed_s, 1),
         "avg_placement": round(float(last["avg_placement"]), 3) if _is_finite(last.get("avg_placement")) else None,
         "best_placement": round(min(placements), 3) if placements else None,
@@ -1053,7 +1083,8 @@ def build_summary(
         "eval_avg_placement": round(eval_pl, 3) if eval_pl is not None else None,
         "action_fracs": latest_fracs,
         "precision": str(last.get("precision", "fp32")),
-        "world_size": ws,
+        "world_size": ws_display,
+        "allocated_gpu_ids": confirmed_ids or None,
         **gpu_summary,
         "updated_at": ts,
         "updated_at_cn": _format_ts_cn(ts),
@@ -1122,7 +1153,7 @@ def render_dashboard_html(
     summary = build_summary(run_dir, rows, resource_samples=resource_samples)
     page_title = title or f"AutoTavern RL - {run_dir.name}"
 
-    xs = [float(r.get("iteration", idx + 1)) for idx, r in enumerate(rows)]
+    xs = [float(r["iteration"]) if _is_finite(r.get("iteration")) else float(idx + 1) for idx, r in enumerate(rows)]
     places: list[float | None] = [float(r["avg_placement"]) if _is_finite(r.get("avg_placement")) else None for r in rows]
     eval_places: list[float | None] = [
         float(r["eval_avg_placement"]) if _is_finite(r.get("eval_avg_placement")) else None for r in rows
@@ -1305,8 +1336,9 @@ def render_dashboard_html(
         resource_samples,
     )
     quoted_run = urllib.parse.quote(run_dir.name, safe="")
+    gpu_hdr_path = f"/runs/{quoted_run}/gpu.html" if run_dir.name.endswith(".gpu") else f"/runs/{quoted_run}.gpu.html"
     gpu_header_link = (
-        f' | <a href="/runs/{html.escape(quoted_run)}.gpu.html" '
+        f' | <a href="{html.escape(gpu_hdr_path)}" '
         f'onclick="location.href=this.getAttribute(\'href\')+location.search;return false;">GPU Monitor</a>'
     )
     log_tail = html.escape(read_log_tail(run_dir / "train.log", max_lines=log_tail_lines))

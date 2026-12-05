@@ -227,14 +227,33 @@ def _is_finite(val: Any) -> bool:
         return False
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if not _is_finite(val):
+        return default
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _as_gpu_id(val: Any) -> int | None:
-    if isinstance(val, bool) or val is None:
+    if not _is_finite(val):
         return None
     try:
-        gid = int(val)
+        fv = float(val)
+        if not fv.is_integer():
+            return None
+        gid = int(fv)
         return gid if gid >= 0 else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _gpu_page_href(run_name: str, view_qs: str = "") -> str:
+    quoted = urllib.parse.quote(run_name, safe="")
+    if run_name.endswith(".gpu"):
+        return f"/runs/{quoted}/gpu.html{view_qs}"
+    return f"/runs/{quoted}.gpu.html{view_qs}"
 
 
 def _format_ts_cn(epoch_s: float | None) -> str:
@@ -261,20 +280,24 @@ def _load_jsonl_tail(
     max_lines: int = 360,
     max_read_bytes: int = 4 * 1024 * 1024,
 ) -> list[dict[str, Any]]:
-    """Safely tail-read a JSONL file with a byte cap so huge files never stall the VPS."""
+    """Safely tail-read a JSONL file using bounded FD reads and reverse parsing."""
     if not path.is_file():
         return []
     try:
-        size = path.stat().st_size
         with open(path, "rb") as f:
-            if size > max_read_bytes:
+            size = os.fstat(f.fileno()).st_size
+            seeked = size > max_read_bytes
+            if seeked:
                 f.seek(size - max_read_bytes)
-                f.readline()  # discard partial leading line
-            raw = f.read().decode("utf-8", errors="replace")
+            raw_bytes = f.read(max_read_bytes)
     except OSError:
         return []
+    if seeked:
+        nl = raw_bytes.find(b"\n")
+        raw_bytes = raw_bytes[nl + 1 :] if nl != -1 else b""
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
     out: list[dict[str, Any]] = []
-    for line in raw.splitlines():
+    for line in reversed(lines):
         line = line.strip()
         if not line:
             continue
@@ -282,9 +305,12 @@ def _load_jsonl_tail(
             obj = json.loads(line)
             if isinstance(obj, dict):
                 out.append(obj)
+                if max_lines > 0 and len(out) >= max_lines:
+                    break
         except ValueError:
             continue
-    return out[-max_lines:] if max_lines > 0 else out
+    out.reverse()
+    return out
 
 
 def _load_run_metrics(
@@ -322,11 +348,18 @@ def _load_run_resources(
         data_dir / "files" / run_name / "resources" / "resources.jsonl",
         data_dir / f"{run_name}.resources.jsonl",
     ]
+    existing: list[tuple[float, Path]] = []
     for p in candidates:
-        if p.is_file():
-            rows = _load_jsonl_tail(p, max_lines=max_samples, max_read_bytes=max_read_bytes)
-            if rows:
-                return rows
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                existing.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    existing.sort(key=lambda item: item[0], reverse=True)
+    for _, p in existing:
+        rows = _load_jsonl_tail(p, max_lines=max_samples, max_read_bytes=max_read_bytes)
+        if rows:
+            return rows
     return []
 
 
@@ -337,6 +370,7 @@ def _run_exists(data_dir: Path, run_name: str) -> bool:
             data_dir / f"{run_name}.json",
             data_dir / f"{run_name}.html",
             data_dir / f"{run_name}.metrics.jsonl",
+            data_dir / f"{run_name}.resources.jsonl",
             data_dir / "files" / run_name / "metrics" / "metrics.jsonl",
             data_dir / "files" / run_name / "resources" / "resources.jsonl",
         )
@@ -362,6 +396,7 @@ def select_task_gpu_ids(
             {
                 "max_foreign_pids": 0.0,
                 "max_mem_used_mb": 0.0,
+                "max_util": 0.0,
                 "res_mem": [],
                 "res_util": [],
                 "met_mem": [],
@@ -386,7 +421,9 @@ def select_task_gpu_ids(
                 st["max_mem_used_mb"] = max(st["max_mem_used_mb"], mv)
                 st["res_mem"].append(mv)
             if _is_finite(g.get("util")):
-                st["res_util"].append(float(g["util"]))
+                uv = float(g["util"])
+                st["max_util"] = max(st["max_util"], uv)
+                st["res_util"].append(uv)
 
     for r in m_rows:
         if not isinstance(r, dict):
@@ -408,6 +445,9 @@ def select_task_gpu_ids(
                     st["max_mem_used_mb"] = max(st["max_mem_used_mb"], float(g[mk]))
             if _is_finite(g.get("mem_used_mb_mean")):
                 st["met_mem"].append(float(g["mem_used_mb_mean"]))
+            for uk in ("util_max", "util_mean"):
+                if _is_finite(g.get(uk)):
+                    st["max_util"] = max(st["max_util"], float(g[uk]))
             if _is_finite(g.get("util_mean")):
                 st["met_util"].append(float(g["util_mean"]))
 
@@ -432,51 +472,47 @@ def select_task_gpu_ids(
                 return sorted(set(parsed))
 
     eff_ws: int | None = None
-    if world_size is not None and not isinstance(world_size, bool):
-        try:
-            ws_val = int(world_size)
-            if ws_val > 0:
-                eff_ws = ws_val
-        except (TypeError, ValueError):
-            pass
+    if _is_finite(world_size):
+        ws_val = _safe_int(world_size, 0)
+        if ws_val > 0:
+            eff_ws = ws_val
     if eff_ws is None:
         for r in reversed(m_rows):
             if isinstance(r, dict) and _is_finite(r.get("world_size")):
-                ws_val = int(float(r["world_size"]))
+                ws_val = _safe_int(r["world_size"], 0)
                 if ws_val > 0:
                     eff_ws = ws_val
                     break
 
-    if eff_ws is not None and len(observed) <= eff_ws:
-        return sorted(observed)
+    def _is_active(gid: int) -> bool:
+        st = stats[gid]
+        return st["max_mem_used_mb"] >= 1024.0 or st["max_util"] > 1.0
 
-    def _gpu_score(gid: int) -> tuple[bool, bool, float, int]:
+    if eff_ws is not None and len(observed) <= eff_ws:
+        if any(_is_active(g) for g in observed):
+            return sorted(observed)
+        return []
+
+    eligible = [g for g in observed if stats[g]["max_foreign_pids"] == 0.0 and _is_active(g)]
+    if not eligible:
+        return []
+
+    def _gpu_score(gid: int) -> tuple[bool, float, int]:
         st = stats[gid]
         mem_vals = st["res_mem"] or st["met_mem"]
         util_vals = st["res_util"] or st["met_util"]
         mean_mem = (sum(mem_vals) / len(mem_vals)) if mem_vals else 0.0
         mean_util = (sum(util_vals) / len(util_vals)) if util_vals else 0.0
         return (
-            st["max_foreign_pids"] == 0.0,
             st["max_mem_used_mb"] >= 1024.0,
             mean_mem + 20.0 * mean_util,
             -gid,
         )
 
-    ranked = sorted(observed, key=_gpu_score, reverse=True)
+    ranked = sorted(eligible, key=_gpu_score, reverse=True)
     if eff_ws is not None:
         return sorted(ranked[:eff_ws])
-
-    active = [g for g in ranked if stats[g]["max_foreign_pids"] == 0.0 and stats[g]["max_mem_used_mb"] >= 1024.0]
-    if active:
-        return sorted(active)
-    busy = [
-        g
-        for g in ranked
-        if stats[g]["max_foreign_pids"] == 0.0
-        and ((stats[g]["res_util"] or stats[g]["met_util"]) and sum(stats[g]["res_util"] or stats[g]["met_util"]) > 0.0)
-    ]
-    return sorted(busy) if busy else sorted(ranked[:1])
+    return sorted(ranked)
 
 
 def _compute_gpu_summary(
@@ -568,8 +604,9 @@ def _svg_line_chart(
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
 
-    all_ys = [float(v) for _, ys, _ in series for v in ys if _is_finite(v)]
-    if not xs or not all_ys:
+    finite_xs = [float(x) for x in xs if _is_finite(x)]
+    all_ys = [float(v) for _, ys, _ in series for x, v in zip(xs, ys) if _is_finite(x) and _is_finite(v)]
+    if not finite_xs or not all_ys:
         return (
             f'<div class="card"><h3>{html.escape(title)}</h3>'
             f'<div class="empty">{html.escape(empty_text)}</div></div>'
@@ -583,7 +620,7 @@ def _svg_line_chart(
         lo -= margin
     if y_max is None:
         hi += margin
-    x_lo, x_hi = min(xs), max(xs)
+    x_lo, x_hi = min(finite_xs), max(finite_xs)
     if x_hi <= x_lo:
         x_hi = x_lo + 1.0
 
@@ -615,7 +652,7 @@ def _svg_line_chart(
     paths_svg: list[str] = []
     legend_parts: list[str] = []
     for name, ys, color in series:
-        valid_pairs = [(x, float(y)) for x, y in zip(xs, ys) if _is_finite(y)]
+        valid_pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if _is_finite(x) and _is_finite(y)]
         pts = [f"{px(x):.1f},{py(y):.1f}" for x, y in valid_pairs]
         if len(pts) == 1:
             cx, cy = pts[0].split(",")
@@ -949,7 +986,7 @@ def _render_gpu_monitor_section(
         gs = [g for g in (res.get("gpus") or ()) if isinstance(g, dict) and _as_gpu_id(g.get("id")) in wanted]
         if not gs:
             continue
-        iter_xs.append(float(r.get("iteration", idx + 1)))
+        iter_xs.append(float(r["iteration"]) if _is_finite(r.get("iteration")) else float(idx + 1))
         um = [float(g["util_mean"]) for g in gs if _is_finite(g.get("util_mean"))]
         ux = [float(g["util_max"]) for g in gs if _is_finite(g.get("util_max"))]
         mm = [float(g["mem_used_mb_mean"]) / 1024.0 for g in gs if _is_finite(g.get("mem_used_mb_mean"))]
@@ -1003,8 +1040,7 @@ def _render_gpu_monitor_section(
     iter_grid_html = f'<div class="gpu-iter-grid">{"".join(iter_charts)}</div>' if iter_charts else ""
 
     gpu_list_label = ", ".join(f"#{gid}" for gid in task_gpu_ids)
-    quoted_run = urllib.parse.quote(run_name, safe="")
-    gpu_href = f"/runs/{quoted_run}.gpu.html{view_qs}"
+    gpu_href = _gpu_page_href(run_name, view_qs)
     standalone_btn = (
         f'<a class="gpu-open-link" href="{html.escape(gpu_href)}">独立 GPU 实时页 &rarr;</a>'
         if show_standalone_link
@@ -1033,28 +1069,33 @@ def _inject_gpu_into_legacy_html(
     """Dynamically inject occupied-GPU visualization into legacy `<run>.html` without duplicating."""
     if 'id="gpu-monitor-section"' in html_text:
         return html_text
-    meta = _read_json(data_dir / f"{run_name}.json") or {}
-    metrics_rows = _load_run_metrics(data_dir, run_name)
-    resource_samples = _load_run_resources(data_dir, run_name)
-    explicit_ids = meta.get("gpu_ids") if isinstance(meta.get("gpu_ids"), list) else None
-    task_gpu_ids = select_task_gpu_ids(
-        metrics_rows,
-        resource_samples,
-        world_size=meta.get("world_size"),
-        status_reason=str(meta.get("status_reason") or ""),
-        explicit_gpu_ids=explicit_ids,
-    )
-    if not task_gpu_ids:
+    try:
+        meta = _read_json(data_dir / f"{run_name}.json") or {}
+        metrics_rows = _load_run_metrics(data_dir, run_name)
+        resource_samples = _load_run_resources(data_dir, run_name)
+        allocated_ids = meta.get("allocated_gpu_ids") if isinstance(meta.get("allocated_gpu_ids"), list) else None
+        task_gpu_ids = select_task_gpu_ids(
+            metrics_rows,
+            resource_samples,
+            world_size=meta.get("world_size"),
+            status_reason=str(meta.get("status_reason") or ""),
+            explicit_gpu_ids=allocated_ids,
+        )
+        if not task_gpu_ids:
+            return html_text
+
+        section_html = _render_gpu_monitor_section(
+            run_name,
+            task_gpu_ids,
+            metrics_rows,
+            resource_samples,
+            view_qs=view_qs,
+            show_standalone_link=True,
+        )
+    except Exception as exc:
+        print(f"[dashboard_receiver] GPU injection skipped for {run_name} (non-fatal): {exc}", flush=True)
         return html_text
 
-    section_html = _render_gpu_monitor_section(
-        run_name,
-        task_gpu_ids,
-        metrics_rows,
-        resource_samples,
-        view_qs=view_qs,
-        show_standalone_link=True,
-    )
     style_tag = f'<style id="gpu-monitor-style">{_GPU_MONITOR_CSS}</style>'
     out = html_text
     if "</head>" in out:
@@ -1062,9 +1103,13 @@ def _inject_gpu_into_legacy_html(
     else:
         section_html = style_tag + section_html
 
+    gpu_href = _gpu_page_href(run_name, view_qs)
     quoted_run = urllib.parse.quote(run_name, safe="")
-    gpu_href = f"/runs/{quoted_run}.gpu.html{view_qs}"
-    if f"{quoted_run}.gpu.html" not in out and f"{run_name}.gpu.html" not in out:
+    if (
+        f"{quoted_run}.gpu.html" not in out
+        and f"{run_name}.gpu.html" not in out
+        and f"{quoted_run}/gpu.html" not in out
+    ):
         meta_idx = out.find('<div class="meta">')
         if meta_idx != -1:
             end_div = out.find("</div>", meta_idx)
@@ -1086,13 +1131,13 @@ def render_gpu_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> by
     meta = _read_json(data_dir / f"{run_name}.json") or {}
     metrics_rows = _load_run_metrics(data_dir, run_name)
     resource_samples = _load_run_resources(data_dir, run_name)
-    explicit_ids = meta.get("gpu_ids") if isinstance(meta.get("gpu_ids"), list) else None
+    allocated_ids = meta.get("allocated_gpu_ids") if isinstance(meta.get("allocated_gpu_ids"), list) else None
     task_gpu_ids = select_task_gpu_ids(
         metrics_rows,
         resource_samples,
         world_size=meta.get("world_size"),
         status_reason=str(meta.get("status_reason") or ""),
-        explicit_gpu_ids=explicit_ids,
+        explicit_gpu_ids=allocated_ids,
     )
 
     latest_ts: float | None = None
@@ -1103,7 +1148,7 @@ def render_gpu_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> by
     updated_cn = _format_ts_cn(latest_ts) if latest_ts else str(meta.get("updated_at_cn") or "-")
     status = str(meta.get("status") or ("running" if (metrics_rows or resource_samples) else "unknown")).upper()
     reason = str(meta.get("status_reason") or "")
-    iteration = int(meta.get("iteration", len(metrics_rows)))
+    iteration = _safe_int(meta.get("iteration"), len(metrics_rows))
 
     quoted_run = urllib.parse.quote(run_name, safe="")
     dash_href = f"/runs/{quoted_run}.html{view_qs}"
@@ -1400,7 +1445,7 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
     cards = []
     for r in rows:
         name = str(r.get("run_name", "unknown"))
-        if not _RUN_NAME_RE.match(name):
+        if not _RUN_NAME_RE.match(name) or name.startswith("."):
             continue
         href = f"/runs/{name}.html{view_qs}"
         status = str(r.get("status", "running")).upper()
@@ -1426,14 +1471,14 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
         if (data_dir / "evals" / f"{name}.eval.json").exists():
             badges += '<span class="pill p-data">eval.json</span>'
 
-        place = f"{r['avg_placement']:.2f}" if r.get("avg_placement") is not None else "-"
-        best = f"{r['best_placement']:.2f}" if r.get("best_placement") is not None else "-"
-        top4 = f"{r['top4_rate'] * 100:.1f}%" if r.get("top4_rate") is not None else "-"
-        dpg = f"{r['decisions_per_game']:.0f}" if r.get("decisions_per_game") is not None else "-"
-        fps = f"{r['decisions_per_sec']:.0f}" if r.get("decisions_per_sec") is not None else "-"
-        nent = f" | n_ent <b>{r['norm_entropy']:.2f}</b>" if r.get("norm_entropy") is not None else ""
-        tb = f" | TB <b>{r['tb_decision_acc'] * 100:.1f}%</b>" if r.get("tb_decision_acc") is not None else ""
-        elapsed = _format_duration(float(r.get("elapsed_s", 0.0)))
+        place = f"{float(r['avg_placement']):.2f}" if _is_finite(r.get("avg_placement")) else "-"
+        best = f"{float(r['best_placement']):.2f}" if _is_finite(r.get("best_placement")) else "-"
+        top4 = f"{float(r['top4_rate']) * 100:.1f}%" if _is_finite(r.get("top4_rate")) else "-"
+        dpg = f"{float(r['decisions_per_game']):.0f}" if _is_finite(r.get("decisions_per_game")) else "-"
+        fps = f"{float(r['decisions_per_sec']):.0f}" if _is_finite(r.get("decisions_per_sec")) else "-"
+        nent = f" | n_ent <b>{float(r['norm_entropy']):.2f}</b>" if _is_finite(r.get("norm_entropy")) else ""
+        tb = f" | TB <b>{float(r['tb_decision_acc']) * 100:.1f}%</b>" if _is_finite(r.get("tb_decision_acc")) else ""
+        elapsed = _format_duration(float(r["elapsed_s"]) if _is_finite(r.get("elapsed_s")) else 0.0)
         updated = html.escape(str(r.get("updated_at_cn", "-")))
         reason = str(r.get("status_reason") or "")
         reason_html = f'<div class="reason">{html.escape(reason)}</div>' if reason else ""
@@ -1449,11 +1494,13 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
                 else _load_run_metrics(data_dir, name, max_lines=4, max_read_bytes=256 * 1024)
             )
             if probe_res or probe_met:
+                allocated_ids = r.get("allocated_gpu_ids") if isinstance(r.get("allocated_gpu_ids"), list) else None
                 probe_ids = select_task_gpu_ids(
                     probe_met,
                     probe_res,
                     world_size=r.get("world_size"),
                     status_reason=reason,
+                    explicit_gpu_ids=allocated_ids,
                 )
                 if probe_ids:
                     gpu_ids_val = probe_ids
@@ -1465,8 +1512,7 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
             n_gpus = len(gpu_ids_val)
             util_part = f" ({gpu_util_val:.1f}%)" if gpu_util_val is not None else ""
             gpu_stat_html = f" | GPU <b>{n_gpus}x{util_part}</b>"
-            quoted_name = urllib.parse.quote(name, safe="")
-            gpu_href = f"/runs/{quoted_name}.gpu.html{view_qs}"
+            gpu_href = _gpu_page_href(name, view_qs)
             gpu_link_html = f'<a class="act-btn act-gpu" href="{html.escape(gpu_href)}">GPU 监控</a>'
 
         cards.append(
@@ -1475,7 +1521,7 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
             f'<a class="name" href="{html.escape(href)}">{html.escape(name)}</a>'
             f'<span class="pills">{badges}</span>'
             f'</div>'
-            f'<div class="stats">iter <b>{int(r.get("iteration", 0))}</b> | '
+            f'<div class="stats">iter <b>{_safe_int(r.get("iteration"), 0)}</b> | '
             f'place <b>{place}</b> (best {best}) | top4 <b>{top4}</b> | '
             f'dec/g <b>{dpg}</b>{nent}{tb}{gpu_stat_html} | fps {fps} | elapsed {elapsed}</div>'
             f'{reason_html}'
@@ -1824,8 +1870,8 @@ def make_handler(
                     "application/json; charset=utf-8",
                 )
                 return
-            if parsed.path.startswith("/runs/") and parsed.path.endswith(".gpu.html"):
-                name = parsed.path[len("/runs/") : -len(".gpu.html")]
+            if parsed.path.startswith("/runs/") and parsed.path.endswith("/gpu.html"):
+                name = parsed.path[len("/runs/") : -len("/gpu.html")]
                 if not _RUN_NAME_RE.match(name) or name.startswith("."):
                     self._send(HTTPStatus.BAD_REQUEST, b"Invalid run name\n")
                     return
@@ -1833,6 +1879,27 @@ def make_handler(
                     self._send(HTTPStatus.NOT_FOUND, b"Run not found\n")
                     return
                 self._send(HTTPStatus.OK, render_gpu_page_html(data_dir, name, view_qs), "text/html; charset=utf-8")
+                return
+            if parsed.path.startswith("/runs/") and parsed.path.endswith(".gpu.html"):
+                full_name = parsed.path[len("/runs/") : -len(".html")]
+                base_name = parsed.path[len("/runs/") : -len(".gpu.html")]
+                # Never shadow a legitimate run literally named `<base>.gpu` if its dashboard HTML exists.
+                if (
+                    _RUN_NAME_RE.match(full_name)
+                    and not full_name.startswith(".")
+                    and (data_dir / f"{full_name}.html").is_file()
+                ):
+                    raw_html = (data_dir / f"{full_name}.html").read_text(encoding="utf-8", errors="replace")
+                    injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, full_name, view_qs)
+                    self._send(HTTPStatus.OK, injected_html.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                if not _RUN_NAME_RE.match(base_name) or base_name.startswith("."):
+                    self._send(HTTPStatus.BAD_REQUEST, b"Invalid run name\n")
+                    return
+                if not _run_exists(data_dir, base_name):
+                    self._send(HTTPStatus.NOT_FOUND, b"Run not found\n")
+                    return
+                self._send(HTTPStatus.OK, render_gpu_page_html(data_dir, base_name, view_qs), "text/html; charset=utf-8")
                 return
             if parsed.path.startswith("/runs/") and parsed.path.endswith(".html"):
                 name = parsed.path[len("/runs/") : -len(".html")]

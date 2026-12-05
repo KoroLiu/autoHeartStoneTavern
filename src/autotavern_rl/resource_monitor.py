@@ -35,31 +35,86 @@ def _num(x: str) -> float | None:
         return None  # "[N/A]", "[Not Supported]", ...
 
 
+UNKNOWN_GPU_ID = "unknown"
+_UNSET = object()
+
+
 def parse_visible_gpu_ids(raw: str | None = None) -> list[int] | None:
     """Parse integer GPU IDs from `CUDA_VISIBLE_DEVICES` (e.g. '4,5,6,7' -> [4, 5, 6, 7]).
 
-    Returns None when unset, blank, or containing non-integer / negative tokens (such as UUIDs,
-    MIG IDs, or '-1'), so callers fall back to unfiltered GPU enumeration.
+    Distinguishes three cases:
+      - Unset (`None`): returns `None` (no CUDA remapping; caller may use unfiltered/device index).
+      - Explicitly empty (`""`, `"   "`, `"-1"`, `"NoDevFiles"`): returns `[]` (no GPUs visible).
+      - Non-integer / UUID / MIG tokens: returns `None` (physical index mapping unknown).
     """
     text = os.environ.get("CUDA_VISIBLE_DEVICES") if raw is None else raw
     if text is None:
         return None
     text = text.strip()
-    if not text:
-        return None
+    if not text or text == "-1" or text.lower() == "nodevfiles":
+        return []
     ids: list[int] = []
     seen: set[int] = set()
     for part in text.split(","):
         tok = part.strip()
         if not tok:
             continue
+        if tok == "-1":
+            return []
         if not tok.isdigit():
             return None
         gid = int(tok)
         if gid not in seen:
             seen.add(gid)
             ids.append(gid)
-    return ids or None
+    return ids
+
+
+def resolve_rank_gpu_id(
+    device_type: str,
+    device_index: int | None,
+    env_val: Any = _UNSET,
+) -> int | str | None:
+    """Resolve one rank's actual physical GPU index for monitoring.
+
+    Returns:
+      - `None` when this rank runs on CPU (no GPU occupied).
+      - `int` physical GPU ID when determinable from `device_index` + `CUDA_VISIBLE_DEVICES`.
+      - `UNKNOWN_GPU_ID` when CUDA is used but physical index mapping is unknown (e.g. UUID/MIG).
+    """
+    if device_type != "cuda":
+        return None
+    idx = 0 if device_index is None else int(device_index)
+    if idx < 0:
+        return UNKNOWN_GPU_ID
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES") if env_val is _UNSET else env_val
+    if raw is None:
+        return idx
+    visible = parse_visible_gpu_ids(str(raw))
+    if visible is None:
+        return UNKNOWN_GPU_ID
+    if 0 <= idx < len(visible):
+        return visible[idx]
+    return UNKNOWN_GPU_ID
+
+
+def aggregate_rank_gpu_ids(rank_gpu_ids: Iterable[int | str | None]) -> list[int] | None:
+    """Aggregate per-rank GPU IDs collected across DDP ranks for rank-0 `ResourceMonitor`.
+
+    Returns `[]` for pure-CPU jobs, sorted unique `list[int]` when every CUDA rank resolved its
+    physical GPU ID, or `None` (unfiltered fallback) if any CUDA rank's mapping was unknown.
+    """
+    resolved: set[int] = set()
+    for item in rank_gpu_ids:
+        if item is None:
+            continue
+        if item == UNKNOWN_GPU_ID:
+            return None
+        if isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+            resolved.add(item)
+        else:
+            return None
+    return sorted(resolved)
 
 
 def parse_nvidia_smi_resources(
@@ -210,9 +265,11 @@ class DefaultSampler:
         return 100.0 * (now[1] - prev[1]) / (now[0] - prev[0])
 
     def __call__(self) -> dict[str, Any]:
-        gpus = _query_gpus_nvml(self.gpu_ids, self.own_pids)
-        if gpus is None:
-            gpus = _query_gpus_smi(self.gpu_ids, self.own_pids)
+        if self.gpu_ids == []:
+            gpus: list[dict[str, Any]] = []
+        else:
+            nvml_gpus = _query_gpus_nvml(self.gpu_ids, self.own_pids)
+            gpus = _query_gpus_smi(self.gpu_ids, self.own_pids) if nvml_gpus is None else nvml_gpus
         try:
             disk_free = shutil.disk_usage(self.disk_path).free / _GIB
         except OSError:
