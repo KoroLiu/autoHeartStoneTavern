@@ -40,6 +40,12 @@
 - 模拟器固定 37.0.2：所有产物写 `sim_version = taverngym.game_version()`（应为 `37.0.2.256589`）和 `sim_source_hash = taverngym.source_hash()`。
 - 隐私：仓库里零个人用户名、本机绝对路径、服务器 IP、令牌。本机数据根目录一律写 `<LOCAL_DATA_ROOT>`，代码从环境变量 `AUTOTAVERN_LOCAL_DATA_ROOT` 读；Firestone 原始数据与回放永不进 Git。
 - node01：复用现有 conda 环境，不新建；新增依赖只有 `openskill`、`pynvml`（`pip install` 到现有环境）；`runs/` ≤ 15 GB。
+- node01 命令模板（以后所有 PR 里的 node01 命令都照这个写）：
+  - 开头先执行 `export AUTOTAVERN_ROOT="$HOME/autoHeartStoneTavern"` 和 `source "$AUTOTAVERN_ROOT/env_node01.sh"`；
+  - 仓库在 `$AUTOTAVERN_ROOT/repos/autoHeartStoneTavern`，拉代码用 `git pull https://ghfast.top/https://github.com/KoroLiu/autoHeartStoneTavern main`（node01 直连 GitHub 会超时）；
+  - Python 用 `$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python`；
+  - checkpoint 文件名格式为 `runs/<run>/checkpoints/ckpt_step_XXXXXXXX.pt`；
+  - 评估命令一律带 `--push-run`，让结果自动传到 VPS。
 - 评估统计口径：对比两模型一律用配对种子；同桌多 learner 按桌聚类；每个结果写样本量、95% 置信区间、种子集编号、出牌方式（主口径随机采样，同时报 joint greedy）。
 - 种子集（固定，写进 `stats.py` 常量）：`SEEDSET_SELECT = 20_000`（选模用）、`SEEDSET_ACCEPT = 30_000`（验收用）、`SEEDSET_SMOKE = 40_000`（测试与试跑用）；同一种子集内第 k 局的环境种子 = 基数 + k。
 - 本计划不实现：对手混合器逻辑、KL Anchor、`--init-from`、bf16、流水线（这些属于 2B，spec §5.0 "计划粒度"）。只在 `TrainConfig` 预留字段 `opponent_mix: dict | None = None`、`kl_anchor: dict | None = None`、`init_from: str | None = None`，非 None 时抛 `NotImplementedError("Stage 2B")`。
