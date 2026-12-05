@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
 import html
 import json
 import math
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -696,37 +699,85 @@ def write_dashboard(run_dir: Path, title: str | None = None) -> tuple[Path, str,
     return target, doc, summary
 
 
-def push_dashboard_if_configured(
-    run_dir: Path,
-    html_content: str,
-    summary: dict[str, Any],
-    timeout_s: float = 5.0,
-) -> bool:
-    """Best-effort HTTP POST push to a private dashboard receiver; never raises."""
-    url = os.environ.get("AUTOTAVERN_DASHBOARD_PUSH_URL", "").strip()
-    if not url:
-        return False
-    token = os.environ.get("AUTOTAVERN_DASHBOARD_TOKEN", "").strip()
-    payload = json.dumps(
-        {"run_name": run_dir.name, "html": html_content, "summary": summary},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    headers = {"Content-Type": "application/json; charset=utf-8"}
-    if token:
-        headers["X-Auth-Token"] = token
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    # Default to direct connection (bypass local/campus proxies for private VPS or localhost)
+def _build_dashboard_opener() -> urllib.request.OpenerDirector:
     no_proxy = os.environ.get("AUTOTAVERN_DASHBOARD_NO_PROXY", "1").strip().lower() not in ("0", "false", "no")
-    opener = (
+    return (
         urllib.request.build_opener(urllib.request.ProxyHandler({}))
         if no_proxy
         else urllib.request.build_opener()
     )
+
+
+def _derive_eval_upload_url(push_url: str) -> str:
+    parsed = urllib.parse.urlparse(push_url)
+    path = parsed.path or "/upload"
+    if path.endswith("/upload"):
+        new_path = path[: -len("/upload")] + "/upload_eval"
+    else:
+        new_path = path.rstrip("/") + "/upload_eval"
+    return urllib.parse.urlunparse(parsed._replace(path=new_path))
+
+
+def push_dashboard_if_configured(
+    run_dir: Path,
+    html_content: str,
+    summary: dict[str, Any],
+    timeout_s: float = 8.0,
+) -> bool:
+    """Best-effort HTTP POST push to a private dashboard receiver (with gzipped metrics.jsonl); never raises."""
+    url = os.environ.get("AUTOTAVERN_DASHBOARD_PUSH_URL", "").strip()
+    if not url:
+        return False
+    token = os.environ.get("AUTOTAVERN_DASHBOARD_TOKEN", "").strip()
+    body_obj: dict[str, Any] = {"run_name": run_dir.name, "html": html_content, "summary": summary}
+
+    metrics_path = run_dir / "metrics.jsonl"
+    if metrics_path.exists():
+        try:
+            raw_metrics = metrics_path.read_bytes()
+            if raw_metrics:
+                gz = gzip.compress(raw_metrics, compresslevel=6)
+                if len(gz) <= 3 * 1024 * 1024:
+                    body_obj["metrics_jsonl_gz_b64"] = base64.b64encode(gz).decode("ascii")
+        except OSError:
+            pass
+
+    payload = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if token:
+        headers["X-Auth-Token"] = token
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    opener = _build_dashboard_opener()
     try:
         with opener.open(req, timeout=timeout_s) as resp:
             return 200 <= int(resp.status) < 300
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         print(f"[dashboard] Push failed (non-fatal): {exc}", flush=True)
+        return False
+
+
+def push_eval_json_if_configured(
+    run_name: str,
+    eval_data: dict[str, Any],
+    timeout_s: float = 8.0,
+) -> bool:
+    """Best-effort HTTP POST push of standalone eval_bench JSON to the private VPS receiver; never raises."""
+    push_url = os.environ.get("AUTOTAVERN_DASHBOARD_PUSH_URL", "").strip()
+    if not push_url:
+        return False
+    url = _derive_eval_upload_url(push_url)
+    token = os.environ.get("AUTOTAVERN_DASHBOARD_TOKEN", "").strip()
+    payload = json.dumps({"run_name": run_name, "eval": eval_data}, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if token:
+        headers["X-Auth-Token"] = token
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    opener = _build_dashboard_opener()
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            return 200 <= int(resp.status) < 300
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"[dashboard] Eval JSON push failed (non-fatal): {exc}", flush=True)
         return False
 
 

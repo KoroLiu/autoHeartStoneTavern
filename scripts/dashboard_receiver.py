@@ -15,6 +15,8 @@ Usage (on your VPS, e.g. 2C2G cloud server):
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
 import hmac
 import html
 import json
@@ -31,7 +33,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 _RUN_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MiB
+_MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
+_MAX_METRICS_UNCOMPRESSED_BYTES = 32 * 1024 * 1024  # 32 MiB safety cap against zip bombs
 
 
 def _format_duration(seconds: float) -> str:
@@ -290,6 +293,10 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
         )
         if deadman:
             badges += '<span class="pill p-halt">HEARTBEAT TIMEOUT</span>'
+        if (data_dir / f"{name}.metrics.jsonl").exists():
+            badges += '<span class="pill p-data">metrics.jsonl</span>'
+        if (data_dir / "evals" / f"{name}.eval.json").exists():
+            badges += '<span class="pill p-data">eval.json</span>'
 
         place = f"{r['avg_placement']:.2f}" if r.get("avg_placement") is not None else "-"
         best = f"{r['best_placement']:.2f}" if r.get("best_placement") is not None else "-"
@@ -333,6 +340,7 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
   .p-ok {{ background:#16a34a; color:#fff; }}
   .p-warn {{ background:#d97706; color:#111827; }}
   .p-halt {{ background:#dc2626; color:#fff; }}
+  .p-data {{ background:#334155; color:#e2e8f0; }}
   .stats {{ font-size:13px; color:#cbd5e1; line-height:1.5; }}
   .reason {{ font-size:12px; color:#93c5fd; margin-top:4px; }}
   .ts {{ font-size:11px; color:#94a3b8; margin-top:6px; }}
@@ -381,6 +389,38 @@ def make_handler(
             if parsed.path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, _render_index(data_dir, view_qs), "text/html; charset=utf-8")
                 return
+            if parsed.path == "/api/runs":
+                runs_out = []
+                for meta_path in sorted(data_dir.glob("*.json")):
+                    if meta_path.name.startswith("."):
+                        continue
+                    try:
+                        m = json.loads(meta_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    name = str(m.get("run_name", ""))
+                    if not _RUN_NAME_RE.match(name):
+                        continue
+                    runs_out.append(
+                        {
+                            "run_name": name,
+                            "status": m.get("status"),
+                            "health": m.get("health"),
+                            "iteration": m.get("iteration"),
+                            "avg_placement": m.get("avg_placement"),
+                            "updated_at_cn": m.get("updated_at_cn"),
+                            "received_at": m.get("received_at"),
+                            "has_metrics_jsonl": (data_dir / f"{name}.metrics.jsonl").exists(),
+                            "has_eval_json": (data_dir / "evals" / f"{name}.eval.json").exists(),
+                        }
+                    )
+                runs_out.sort(key=lambda r: float(r.get("received_at") or 0.0), reverse=True)
+                self._send(
+                    HTTPStatus.OK,
+                    json.dumps({"runs": runs_out}, ensure_ascii=False, indent=2).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                )
+                return
             if parsed.path.startswith("/runs/") and parsed.path.endswith(".html"):
                 name = parsed.path[len("/runs/") : -len(".html")]
                 if not _RUN_NAME_RE.match(name):
@@ -392,11 +432,33 @@ def make_handler(
                     return
                 self._send(HTTPStatus.OK, target.read_bytes(), "text/html; charset=utf-8")
                 return
+            if parsed.path.startswith("/runs/") and parsed.path.endswith(".metrics.jsonl"):
+                name = parsed.path[len("/runs/") : -len(".metrics.jsonl")]
+                if not _RUN_NAME_RE.match(name):
+                    self._send(HTTPStatus.BAD_REQUEST, b"Invalid run name\n")
+                    return
+                target = data_dir / f"{name}.metrics.jsonl"
+                if not target.exists():
+                    self._send(HTTPStatus.NOT_FOUND, b"metrics.jsonl not found\n")
+                    return
+                self._send(HTTPStatus.OK, target.read_bytes(), "application/x-ndjson; charset=utf-8")
+                return
+            if parsed.path.startswith("/runs/") and parsed.path.endswith(".eval.json"):
+                name = parsed.path[len("/runs/") : -len(".eval.json")]
+                if not _RUN_NAME_RE.match(name):
+                    self._send(HTTPStatus.BAD_REQUEST, b"Invalid run name\n")
+                    return
+                target = data_dir / "evals" / f"{name}.eval.json"
+                if not target.exists():
+                    self._send(HTTPStatus.NOT_FOUND, b"eval.json not found\n")
+                    return
+                self._send(HTTPStatus.OK, target.read_bytes(), "application/json; charset=utf-8")
+                return
             self._send(HTTPStatus.NOT_FOUND, b"Not found\n")
 
         def do_POST(self) -> None:
             parsed = urlparse_compat(self.path)
-            if parsed.path != "/upload":
+            if parsed.path not in ("/upload", "/upload_eval"):
                 self._send(HTTPStatus.NOT_FOUND, b"Not found\n")
                 return
             given_tok = self.headers.get("X-Auth-Token", "")
@@ -415,6 +477,34 @@ def make_handler(
             try:
                 body = json.loads(raw.decode("utf-8"))
                 run_name = str(body["run_name"])
+            except Exception:
+                self._send(HTTPStatus.BAD_REQUEST, b"Invalid JSON payload\n")
+                return
+            if not _RUN_NAME_RE.match(run_name):
+                self._send(HTTPStatus.BAD_REQUEST, b"Invalid run_name\n")
+                return
+
+            if parsed.path == "/upload_eval":
+                eval_obj = body.get("eval")
+                if not isinstance(eval_obj, dict):
+                    self._send(HTTPStatus.BAD_REQUEST, b"eval must be a JSON object\n")
+                    return
+                eval_dir = data_dir / "evals"
+                eval_dir.mkdir(parents=True, exist_ok=True)
+                with lock:
+                    _atomic_write_json(eval_dir / f"{run_name}.eval.json", eval_obj)
+                    meta_path = data_dir / f"{run_name}.json"
+                    if meta_path.exists():
+                        try:
+                            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                            meta["has_eval_json"] = True
+                            _atomic_write_json(meta_path, meta)
+                        except Exception:
+                            pass
+                self._send(HTTPStatus.OK, b'{"ok":true}\n', "application/json")
+                return
+
+            try:
                 html_str = str(body["html"])
                 summary = body.get("summary") or {}
                 if not isinstance(summary, dict):
@@ -422,9 +512,19 @@ def make_handler(
             except Exception:
                 self._send(HTTPStatus.BAD_REQUEST, b"Invalid JSON payload\n")
                 return
-            if not _RUN_NAME_RE.match(run_name):
-                self._send(HTTPStatus.BAD_REQUEST, b"Invalid run_name\n")
-                return
+
+            metrics_bytes: bytes | None = None
+            gz_b64 = body.get("metrics_jsonl_gz_b64")
+            if isinstance(gz_b64, str) and gz_b64:
+                try:
+                    raw_gz = base64.b64decode(gz_b64.encode("ascii"))
+                    dec = gzip.decompress(raw_gz)
+                    if len(dec) > _MAX_METRICS_UNCOMPRESSED_BYTES:
+                        raise ValueError("metrics.jsonl exceeds uncompressed size limit")
+                    metrics_bytes = dec
+                except Exception:
+                    self._send(HTTPStatus.BAD_REQUEST, b"Invalid metrics_jsonl_gz_b64\n")
+                    return
 
             meta_path = data_dir / f"{run_name}.json"
             was_alerted = False
@@ -440,6 +540,14 @@ def make_handler(
                 meta["run_name"] = run_name
                 meta["received_at"] = time.time()
                 meta["deadman_alerted"] = False
+                if metrics_bytes is not None:
+                    tmp_m = data_dir / f".{run_name}.{os.getpid()}.{threading.get_ident()}.tmp.jsonl"
+                    tmp_m.write_bytes(metrics_bytes)
+                    os.replace(tmp_m, data_dir / f"{run_name}.metrics.jsonl")
+                    meta["has_metrics_jsonl"] = True
+                else:
+                    meta["has_metrics_jsonl"] = (data_dir / f"{run_name}.metrics.jsonl").exists()
+                meta["has_eval_json"] = (data_dir / "evals" / f"{run_name}.eval.json").exists()
 
                 tmp_html = data_dir / f".{run_name}.{os.getpid()}.{threading.get_ident()}.tmp.html"
                 tmp_html.write_text(html_str, encoding="utf-8")
