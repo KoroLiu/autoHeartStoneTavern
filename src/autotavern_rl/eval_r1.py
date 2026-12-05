@@ -19,8 +19,8 @@ import numpy as np
 import taverngym
 import torch
 
-from autotavern_rl.action_filter import F_TURN, ActionFilter
-from autotavern_rl.diagnose import TurnStatsAccumulator, turn_snapshot
+from autotavern_rl.action_filter import A_MOVE_START, F_TURN, ActionFilter
+from autotavern_rl.diagnose import TurnStatsAccumulator, move_undo_count, turn_snapshot
 from autotavern_rl.env_runner import build_env_config
 from autotavern_rl.eval_bench import EvalInterrupted  # noqa: F401  (re-exported for callers)
 from autotavern_rl.model import EntityTransformerPolicy
@@ -32,6 +32,8 @@ from autotavern_rl.stats import binom_ci, mean_ci, paired_diff_ci, seed_for
 TIERS = ("T0", "T1", "T2", "T3", "T4")
 DECODINGS = ("sample", "greedy")
 N_SEATS = 8
+A_SELL_START = 16
+A_SELL_END = 23
 LIBRARY_SIGMA = 0.25
 GREEDY_MAX_ACTIONS_PER_TURN = 60  # same per-turn cap `evaluate_vs_bots` applies to greedy play
 _FUSE_KEYS = ("zero_mask", "rejected", "max_wave_steps", "library_stall", "sim_guard", "forced_end_turns")
@@ -145,6 +147,10 @@ class _GameLoop:
         action_filter = ActionFilter.from_model(n_slots, model)
         consec_rej = np.zeros(n_slots, dtype=np.int64)
         turn_actions = np.zeros(n_slots, dtype=np.int64)
+        turn_moves: list[list[tuple[int, int]]] = [[] for _ in range(n_slots)]
+        turn_sell_opp = np.zeros(n_slots, dtype=bool)
+        turn_sold = np.zeros(n_slots, dtype=bool)
+        pending_end: list[tuple[dict[str, Any], int] | None] = [None] * n_slots
         last_turn_f = np.full(n_slots, -1.0, dtype=np.float32)
         last_inj_f = np.full(len(self.learner_slot), -1.0, dtype=np.float32)
         slot_to_game = {int(s): g for g, s in enumerate(self.learner_slot)}
@@ -194,25 +200,31 @@ class _GameLoop:
                 )
                 a_np = a_t.cpu().numpy().astype(np.int64)
                 for j, s in enumerate(active):
-                    if feats[j, F_TURN] != last_turn_f[s]:
-                        last_turn_f[s] = feats[j, F_TURN]
-                        turn_actions[s] = 0
+                    si = int(s)
+                    if feats[j, F_TURN] != last_turn_f[si]:
+                        last_turn_f[si] = feats[j, F_TURN]
+                        turn_actions[si] = 0
+                        turn_moves[si].clear()
+                        turn_sell_opp[si] = False
+                        turn_sold[si] = False
+                        pending_end[si] = None
+                    if bool(m_act[j, A_SELL_START:A_SELL_END].any()):
+                        turn_sell_opp[si] = True
                     a = int(a_np[j])
                     if (
                         self.deterministic
                         and a != 0
-                        and turn_actions[s] + 1 >= GREEDY_MAX_ACTIONS_PER_TURN
+                        and turn_actions[si] + 1 >= GREEDY_MAX_ACTIONS_PER_TURN
                         and m_act[j, 0]
                     ):
                         a = 0
                         self.fuse["forced_end_turns"] += 1
                     if a == 0:
-                        g = slot_to_game[int(s)]
+                        g = slot_to_game[si]
                         snap = turn_snapshot(env.save(g), int(self.learner_seat[g]))
-                        self.diag.add(snap, unspent_gold_at_end=snap["gold"], actions_this_turn=int(turn_actions[s]))
-                        turn_actions[s] = 0
+                        pending_end[si] = (snap, int(turn_actions[si]))
                     else:
-                        turn_actions[s] += 1
+                        pending_end[si] = None
                     a_np[j] = a
                 acts[active] = a_np
 
@@ -224,6 +236,32 @@ class _GameLoop:
                 ok = active[~rejected[active]]
                 if ok.size:
                     action_filter.record(ok, acts[ok])
+                    for s in ok:
+                        si = int(s)
+                        a = int(acts[si])
+                        if a == 0:
+                            staged = pending_end[si]
+                            if staged is not None:
+                                snap, n_acts = staged
+                                self.diag.add(
+                                    snap,
+                                    unspent_gold_at_end=snap["gold"],
+                                    actions_this_turn=n_acts,
+                                    move_undo=move_undo_count(turn_moves[si]),
+                                    sell_opportunity=bool(turn_sell_opp[si]),
+                                    sold=bool(turn_sold[si]),
+                                )
+                            turn_actions[si] = 0
+                            turn_moves[si].clear()
+                            turn_sell_opp[si] = False
+                            turn_sold[si] = False
+                            pending_end[si] = None
+                        else:
+                            turn_actions[si] += 1
+                            if a >= A_MOVE_START:
+                                turn_moves[si].append(divmod(a - A_MOVE_START, 7))
+                            if A_SELL_START <= a < A_SELL_END:
+                                turn_sold[si] = True
             for g in np.flatnonzero(~self.done):
                 s = int(self.learner_slot[g])
                 if dones[s]:

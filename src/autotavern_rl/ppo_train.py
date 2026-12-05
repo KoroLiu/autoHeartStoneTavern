@@ -71,7 +71,9 @@ class TrainConfig:
     learner_seats: list[int] | None = None
     n_games_per_rank: int = 64
     threads_per_rank: int = 8
-    target_decisions_per_iter: int = 16384
+    target_decisions_per_iter: int = 16384  # global across all DDP ranks
+    # Optional GLOBAL per-iter aligned-sample cap across all DDP ranks (split evenly as cap // world_size per rank).
+    max_aligned_decisions_per_iter: int | None = None
     total_iterations: int = 100
     turn_action_caps: list[int] | None = field(default_factory=lambda: list(DEFAULT_TURN_ACTION_CAPS))
     dashboard_every_iters: int = 5
@@ -351,6 +353,17 @@ def ppo_update_step(
         t_ddp_sync += time.perf_counter() - t0
     else:
         min_len = local_len
+
+    if cfg.max_aligned_decisions_per_iter is not None:
+        cap_global = int(cfg.max_aligned_decisions_per_iter)
+        if cap_global <= 0:
+            raise ValueError(f"max_aligned_decisions_per_iter must be > 0, got {cap_global}")
+        per_rank_cap = cap_global // max(1, world_size)
+        if per_rank_cap < 1:
+            raise ValueError(
+                f"max_aligned_decisions_per_iter ({cap_global}) must be >= world_size ({world_size})"
+            )
+        min_len = min(min_len, per_rank_cap)
 
     aligned_len = (min_len // step_chunk) * step_chunk
     if aligned_len == 0:

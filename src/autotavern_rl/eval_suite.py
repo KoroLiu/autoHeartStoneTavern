@@ -33,9 +33,9 @@ from autotavern_rl.arena import HELD_OUT, load_policy, play_tables, rate
 from autotavern_rl.eval_bench import EvalInterrupted, evaluate_tavernbench
 from autotavern_rl.eval_r1 import TIERS, _write_jsonl_atomic, evaluate_r1, merge_r1
 from autotavern_rl.provenance import build_manifest, write_manifest
-from autotavern_rl.stats import SEEDSET_ACCEPT, SEEDSET_SELECT, SEEDSET_SMOKE
+from autotavern_rl.stats import SEEDSET_ACCEPT, SEEDSET_FINAL, SEEDSET_SELECT, SEEDSET_SMOKE
 
-SEEDSETS = {"accept": SEEDSET_ACCEPT, "select": SEEDSET_SELECT, "smoke": SEEDSET_SMOKE}
+SEEDSETS = {"accept": SEEDSET_ACCEPT, "final": SEEDSET_FINAL, "select": SEEDSET_SELECT, "smoke": SEEDSET_SMOKE}
 EXIT_INTERRUPTED = 75  # EX_TEMPFAIL: stopped on request, safe to rerun the same command
 _SLIM_RE = re.compile(r"^slim_step_(\d{8})\.pt$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
