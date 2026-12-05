@@ -413,3 +413,109 @@ def test_run_training_writes_stage2a_metrics_and_manifest(tmp_path, tiny_model_c
     assert set(rec["per_rank"]) == {"0"}
     assert "t_env_step" in rec["per_rank"]["0"]
     assert "t_backward" in rec["per_rank"]["0"]
+
+
+def _ddp_run_training_worker(rank: int, world_size: int, port: int, run_dir: str, model_cfg) -> None:
+    os.environ.update(
+        {
+            "MASTER_ADDR": "127.0.0.1",
+            "MASTER_PORT": str(port),
+            "WORLD_SIZE": str(world_size),
+            "RANK": str(rank),
+            "LOCAL_RANK": str(rank),
+        }
+    )
+    cfg = TrainConfig(
+        seed=SEEDSET_SMOKE,
+        n_games_per_rank=2,
+        threads_per_rank=1,
+        target_decisions_per_iter=256,
+        total_iterations=1,
+        minibatch_size=128,
+        micro_batch_size=32,
+        epochs=1,
+        checkpoint_every_iters=1,
+        eval_every_iters=0,
+        diag_sample_frac=1.0,
+        slim_every_iters=0,
+        max_runs_gb=2.0,
+        min_partition_free_gb=0.001,
+        watchdog_enabled=False,
+    )
+    run_training(model_cfg, cfg, Path(run_dir), device_override="cpu")
+
+
+def test_ddp_run_training_gathers_rollout_telemetry_per_rank(tmp_path, tiny_model_cfg):
+    run_dir = tmp_path / "runs" / "ddp_s2a"
+    mp.spawn(
+        _ddp_run_training_worker,
+        args=(2, _free_port(), str(run_dir), tiny_model_cfg),
+        nprocs=2,
+        join=True,
+    )
+    rows = [json.loads(l) for l in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(rows) == 1
+    rec = rows[0]
+    assert set(rec["per_rank"]) == {"0", "1"}
+    for r in ("0", "1"):
+        assert {"t_env_step", "t_obs_encode", "t_inference", "t_rollout_other", "t_backward", "value_loss"} <= set(
+            rec["per_rank"][r]
+        )
+    assert rec["t_env_step"] == pytest.approx(rec["per_rank"]["0"]["t_env_step"])
+    # diag gathered from both ranks: turn-1 sample count covers both ranks' sampled slots (2 per rank)
+    assert rec["diag_turns"]["1"]["n"] >= 4
+    assert 0.0 <= rec["rejected_rate"] <= 1.0
+
+
+def test_value_calib_aggregated_every_10_iters():
+    from autotavern_rl.ppo_train import _aggregate_rollout_telemetry
+
+    raw = np.zeros((5, 4))
+    raw[0] = [2, 1.0, -1.0, -2.0]
+    batch = RolloutBatch(
+        *(np.zeros((1, 1)) for _ in range(10)),
+        stats={"timing": {}, "value_calib_raw": raw.reshape(-1).tolist(), "diag_state": {}},
+    )
+    roll_vec = torch.zeros(12, dtype=torch.float64)
+    cfg = TrainConfig(diag_sample_frac=0.0)
+    upd: dict = {"per_rank": {"0": {}}}
+    out10 = _aggregate_rollout_telemetry(batch, upd, roll_vec, 10, cfg, torch.device("cpu"), 1)
+    assert out10["value_calib"]["0-24"] == {"v_mean": 0.5, "lambda_ret_mean": -0.5, "mc_ret_mean": -1.0, "n": 2}
+    assert out10["value_calib"]["200+"]["n"] == 0
+    assert out10["truncated_bootstrap_source"] == "none"
+    assert "value_calib" not in _aggregate_rollout_telemetry(batch, upd, roll_vec, 7, cfg, torch.device("cpu"), 1)
+    assert "diag_turns" not in out10
+
+
+def test_first_minibatch_kl_abort_is_logged_not_treated_as_stop(tmp_path, tiny_model_cfg, monkeypatch):
+    import autotavern_rl.ppo_train as pt
+
+    real = pt.ppo_update_step
+
+    def _aborting_update(*args, **kwargs):
+        out = real(*args, **kwargs)
+        out.update(opt_steps=0.0, kl_aborted=1.0, stopped_early=0.0)
+        return out
+
+    monkeypatch.setattr(pt, "ppo_update_step", _aborting_update)
+    cfg = TrainConfig(
+        seed=SEEDSET_SMOKE,
+        n_games_per_rank=2,
+        threads_per_rank=1,
+        target_decisions_per_iter=64,
+        total_iterations=2,
+        minibatch_size=64,
+        micro_batch_size=32,
+        epochs=1,
+        checkpoint_every_iters=1,
+        eval_every_iters=0,
+        diag_sample_frac=0.0,
+        slim_every_iters=0,
+        max_runs_gb=2.0,
+        min_partition_free_gb=0.001,
+        watchdog_enabled=False,
+    )
+    metrics_path = run_training(tiny_model_cfg, cfg, tmp_path / "runs" / "klabort", device_override="cpu")
+    rows = [json.loads(l) for l in metrics_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert [r["iteration"] for r in rows] == [1, 2]
+    assert all(r["kl_aborted"] == 1.0 for r in rows)

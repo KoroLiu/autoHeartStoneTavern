@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import torch
 
-from autotavern_rl.action_filter import ActionFilter
+from autotavern_rl.action_filter import A_MOVE_START, F_TURN, ActionFilter
+from autotavern_rl.diagnose import TurnStatsAccumulator, move_undo_count, turn_snapshot
 from autotavern_rl.env_runner import EnvRunner
 from autotavern_rl.obs_adapter import ObsAdapter
 
@@ -26,7 +28,7 @@ class RolloutBatch:
     advantages: np.ndarray  # float32 [N]
     placements: np.ndarray  # int64 [N] in 0..7 (valid only where has_placement is True)
     has_placement: np.ndarray  # bool [N]
-    stats: dict[str, float]
+    stats: dict[str, Any]
 
 
 def compute_episode_gae(
@@ -93,6 +95,138 @@ def _amp_context(device: torch.device, amp_dtype: torch.dtype | None):
     return nullcontext()
 
 
+# --- Stage 2A telemetry helpers -------------------------------------------------------------
+
+# "Steps to episode end" buckets for the credit-assignment calibration probe (spec §5.2).
+CALIB_BUCKETS: tuple[str, ...] = ("0-24", "25-49", "50-99", "100-199", "200+")
+_CALIB_EDGES = np.array([25, 50, 100, 200], dtype=np.int64)
+
+
+def _calib_bucket_index(steps_to_end: np.ndarray) -> np.ndarray:
+    return np.searchsorted(_CALIB_EDGES, np.asarray(steps_to_end, dtype=np.int64), side="right")
+
+
+def discounted_returns(rewards: np.ndarray, gamma: float = 1.0) -> np.ndarray:
+    """Actual Monte-Carlo return-to-go G_t = sum_k gamma^k r_{t+k} for one complete episode."""
+    r = np.asarray(rewards, dtype=np.float64)
+    out = np.zeros(len(r), dtype=np.float64)
+    acc = 0.0
+    for t in range(len(r) - 1, -1, -1):
+        acc = float(r[t]) + gamma * acc
+        out[t] = acc
+    return out
+
+
+def summarize_value_calib(raw: np.ndarray) -> dict[str, dict[str, Any]]:
+    """Turn a `[5, 4]` array of (n, sum V, sum lambda-return, sum MC return) into per-bucket means."""
+    arr = np.asarray(raw, dtype=np.float64).reshape(len(CALIB_BUCKETS), 4)
+    out: dict[str, dict[str, Any]] = {}
+    for i, name in enumerate(CALIB_BUCKETS):
+        n = float(arr[i, 0])
+        if n > 0:
+            out[name] = {
+                "v_mean": float(arr[i, 1] / n),
+                "lambda_ret_mean": float(arr[i, 2] / n),
+                "mc_ret_mean": float(arr[i, 3] / n),
+                "n": int(n),
+            }
+        else:
+            out[name] = {"v_mean": None, "lambda_ret_mean": None, "mc_ret_mean": None, "n": 0}
+    return out
+
+
+def truncated_bootstrap_label(n_successor: float, n_zero: float, n_last_value: float) -> str:
+    """Human-readable provenance of truncated-episode bootstrap values for one iteration."""
+    used = [
+        name
+        for name, n in (("successor", n_successor), ("zero", n_zero), ("last_value", n_last_value))
+        if n > 0
+    ]
+    if not used:
+        return "none"
+    return used[0] if len(used) == 1 else "mixed"
+
+
+class _DiagTracker:
+    """Per-turn economy/board snapshots for a sampled subset of training slots (spec §5.2 "对局").
+
+    A snapshot is taken via `env.save(game)` whenever a sampled slot starts acting in a new turn
+    (`features[F_TURN]` changes). When the turn ends (next turn observed, or episode end) the
+    snapshot is added to the accumulator together with accepted actions this turn, Move undo count,
+    and unspent gold read just before an accepted EndTurn.
+    """
+
+    def __init__(self, env: Any, slots: np.ndarray, acc: TurnStatsAccumulator) -> None:
+        self.env = env
+        self.acc = acc
+        self.state: dict[int, dict[str, Any]] = {int(s): self._fresh() for s in slots}
+
+    @staticmethod
+    def _fresh() -> dict[str, Any]:
+        return {"turn": None, "snap": None, "actions": 0, "moves": [], "unspent": None, "pending_gold": None}
+
+    def _snapshot(self, slot: int) -> dict[str, Any]:
+        game_i, seat = self.env.slot(slot)
+        return turn_snapshot(self.env.save(int(game_i)), int(seat))
+
+    def _flush(self, slot: int) -> None:
+        st = self.state[slot]
+        if st["snap"] is not None:
+            self.acc.add(
+                st["snap"],
+                unspent_gold_at_end=st["unspent"],
+                actions_this_turn=int(st["actions"]),
+                move_undo=move_undo_count(st["moves"]),
+            )
+
+    def before_act(self, slot: int, features_row: np.ndarray) -> None:
+        st = self.state.get(slot)
+        if st is None:
+            return
+        turn = float(features_row[F_TURN])
+        if st["turn"] is None or turn != st["turn"]:
+            self._flush(slot)
+            fresh = self._fresh()
+            fresh["turn"] = turn
+            fresh["snap"] = self._snapshot(slot)
+            self.state[slot] = fresh
+
+    def before_step(self, slot: int, action: int) -> None:
+        st = self.state.get(slot)
+        if st is None:
+            return
+        st["pending_gold"] = self._snapshot(slot)["gold"] if int(action) == 0 else None
+
+    def after_step(self, slot: int, action: int, accepted: bool) -> None:
+        st = self.state.get(slot)
+        if st is None or not accepted:
+            return
+        a = int(action)
+        st["actions"] += 1
+        if a >= A_MOVE_START:
+            frm, to = divmod(a - A_MOVE_START, 7)
+            st["moves"].append((frm, to))
+        if a == 0 and st["pending_gold"] is not None:
+            st["unspent"] = int(st["pending_gold"])
+
+    def finish(self, slot: int) -> None:
+        if slot in self.state:
+            self._flush(slot)
+            del self.state[slot]
+
+    def finish_all(self) -> None:
+        for slot in list(self.state):
+            self.finish(slot)
+
+
+def _diag_slots(n_slots: int, frac: float, seed: int) -> np.ndarray:
+    if frac <= 0.0 or n_slots <= 0:
+        return np.zeros(0, dtype=np.int64)
+    k = min(n_slots, max(1, int(round(frac * n_slots))))
+    rng = np.random.default_rng(int(seed))
+    return np.sort(rng.choice(n_slots, size=k, replace=False)).astype(np.int64)
+
+
 @torch.no_grad()
 def collect_complete_episodes(
     runner: EnvRunner,
@@ -106,6 +240,9 @@ def collect_complete_episodes(
     should_stop: Callable[[], bool] | None = None,
     max_wave_steps: int = 4000,
     max_consecutive_rejected: int = 10,
+    diag_sample_frac: float = 0.0,
+    diag_rng_seed: int = 0,
+    calib: bool = False,
 ) -> RolloutBatch | None:
     """Collect wave-complete, strictly on-policy episodes until `target_decisions` is reached.
 
@@ -115,6 +252,13 @@ def collect_complete_episodes(
     Safety fuses prevent a single pathological simulator state (e.g., an all-zero legal mask,
     repeatedly rejected actions, or an ultra-long stalled wave) from hanging multi-GPU DDP ranks:
     affected slots are force-finalized as truncated episodes (`placement=0`) with a warning log.
+    Fuse-truncated episodes bootstrap from V(successor state) — the observation *after* the slot's
+    last action — or 0.0 when no legal successor observation exists (all-zero mask).
+
+    Telemetry (`RolloutBatch.stats`): `rejected_actions`/`rejected_rate`, `filter_cap_hits`,
+    `timing` (seconds: `env_step` = step+observe, `obs_encode`, `inference`, `rollout_other`),
+    `diag` (per-turn summary of `diag_sample_frac` sampled slots, seeded by
+    `diag_rng_seed + wave_idx`), and with `calib=True` the `value_calib` probe.
     """
     raw_model = model.module if hasattr(model, "module") else model
     was_training = raw_model.training
@@ -140,8 +284,16 @@ def collect_complete_episodes(
     top4_count = 0
     wave_fuse_triggered = 0
     total_rejected_actions = 0
+    total_cap_hits = 0
+    boot_counts = {"successor": 0, "zero": 0, "last_value": 0}
+    calib_raw = np.zeros((len(CALIB_BUCKETS), 4), dtype=np.float64)
+    diag_acc = TurnStatsAccumulator()
+    t_env = 0.0
+    t_encode = 0.0
+    t_infer = 0.0
+    t_start = time.perf_counter()
 
-    def _finalize_slot(sb: dict[str, list], placement: int) -> None:
+    def _finalize_slot(sb: dict[str, list], placement: int, bootstrap_value: float | None = None) -> None:
         nonlocal collected_decisions, completed_games, truncated_games
         nonlocal placement_sum, valid_placement_games, top1_count, top4_count
         if len(sb["action"]) == 0:
@@ -151,11 +303,21 @@ def collect_complete_episodes(
             return
         r_arr = np.asarray(sb["reward"], dtype=np.float32)
         v_arr = np.asarray(sb["value"], dtype=np.float32)
+        if int(placement) == 0:
+            if bootstrap_value is None:
+                # Simulator-guard truncation (engine placement 0): no successor observation exists
+                # for a done slot, so keep the legacy last-value bootstrap (counted separately).
+                boot = float(v_arr[-1])
+                boot_counts["last_value"] += 1
+            else:
+                boot = float(bootstrap_value)
+        else:
+            boot = 0.0
         fin = finalize_episode(
             rewards=r_arr,
             values=v_arr,
             placement=placement,
-            bootstrap_value=float(v_arr[-1]),
+            bootstrap_value=boot,
             gamma=gamma,
             gae_lambda=gae_lambda,
         )
@@ -171,6 +333,15 @@ def collect_complete_episodes(
         all_placements.append(fin["placements"])
         all_has_placement.append(fin["has_placement"])
 
+        if calib and not fin["truncated"]:
+            t_len = len(r_arr)
+            b_idx = _calib_bucket_index(np.arange(t_len - 1, -1, -1))
+            mc = discounted_returns(r_arr, gamma=gamma)
+            np.add.at(calib_raw[:, 0], b_idx, 1.0)
+            np.add.at(calib_raw[:, 1], b_idx, v_arr.astype(np.float64))
+            np.add.at(calib_raw[:, 2], b_idx, np.asarray(fin["returns"], dtype=np.float64))
+            np.add.at(calib_raw[:, 3], b_idx, mc)
+
         collected_decisions += len(sb["action"])
         completed_games += 1
         if fin["truncated"]:
@@ -183,13 +354,45 @@ def collect_complete_episodes(
             if placement <= 4:
                 top4_count += 1
 
+    def _successor_values(cur_obs: dict[str, np.ndarray], slots: np.ndarray) -> dict[int, float | None]:
+        """V(s') on the current observation for `slots`; None where the successor mask is all-zero."""
+        nonlocal t_encode, t_infer
+        slots = np.asarray(slots, dtype=np.int64)
+        out: dict[int, float | None] = {int(s): None for s in slots}
+        if len(slots) == 0:
+            return out
+        m_rows = np.asarray(cur_obs["action_mask"][slots], dtype=bool)
+        legal = m_rows.any(axis=1)
+        ok = slots[legal]
+        if len(ok) == 0:
+            return out
+        t0 = time.perf_counter()
+        batch_t = adapter.encode_batch(cur_obs["features"][ok], cur_obs["cards"][ok], device=device)
+        mask_t = torch.from_numpy(m_rows[legal]).to(device, non_blocking=True)
+        t1 = time.perf_counter()
+        with _amp_context(device, amp_dtype):
+            _, v_t, _ = raw_model(batch_t, mask_t)
+        v_np = v_t.float().cpu().numpy()
+        t_encode += t1 - t0
+        t_infer += time.perf_counter() - t1
+        for s, v in zip(ok, v_np):
+            out[int(s)] = float(v)
+        return out
+
+    def _finalize_fuse(sb: dict[str, list], v_succ: float | None) -> None:
+        if len(sb["action"]) > 0:
+            boot_counts["successor" if v_succ is not None else "zero"] += 1
+        _finalize_slot(sb, placement=0, bootstrap_value=0.0 if v_succ is None else v_succ)
+
     try:
         while collected_decisions < target_decisions:
             if should_stop is not None and should_stop():
                 return None
 
             wave_idx = runner.state_dict().get("wave_counter", 0)
+            t0 = time.perf_counter()
             env = runner.make_wave_env()
+            t_env += time.perf_counter() - t0
             n_slots = env.n_slots
             action_filter = ActionFilter.from_model(n_slots, raw_model)
             slot_done = np.zeros(n_slots, dtype=bool)
@@ -207,142 +410,197 @@ def collect_complete_episodes(
                 }
                 for _ in range(n_slots)
             ]
+            diag: _DiagTracker | None = None
+            if diag_sample_frac > 0.0 and hasattr(env, "slot") and hasattr(env, "save"):
+                d_slots = _diag_slots(n_slots, float(diag_sample_frac), int(diag_rng_seed) + int(wave_idx))
+                if len(d_slots) > 0:
+                    diag = _DiagTracker(env, d_slots, diag_acc)
 
+            t0 = time.perf_counter()
             obs = env.observe()
-            while not slot_done.all():
-                if should_stop is not None and should_stop():
-                    return None
+            t_env += time.perf_counter() - t0
+            try:
+                while not slot_done.all():
+                    if should_stop is not None and should_stop():
+                        return None
 
-                wave_steps += 1
-                if max_wave_steps > 0 and wave_steps > max_wave_steps:
-                    stuck_slots = np.flatnonzero(~slot_done)
-                    print(
-                        f"[episode_buffer] WARNING: Wave {wave_idx} exceeded max_wave_steps={max_wave_steps}; "
-                        f"force-truncating {len(stuck_slots)} stuck slot(s): {stuck_slots.tolist()}",
-                        flush=True,
-                    )
-                    wave_fuse_triggered += len(stuck_slots)
-                    for s_i in stuck_slots:
-                        slot_done[s_i] = True
-                        _finalize_slot(slot_buf[int(s_i)], placement=0)
-                    break
-
-                ready = obs["ready"]
-                active_idx = np.flatnonzero(ready & ~slot_done)
-                actions_arr = np.zeros(n_slots, dtype=np.int64)
-
-                # Dummy legal action for already-completed slots waiting for wave tail
-                tail_idx = np.flatnonzero(ready & slot_done)
-                if len(tail_idx) > 0:
-                    actions_arr[tail_idx] = obs["action_mask"][tail_idx].argmax(axis=1)
-
-                # Guard 1: detect impossible all-zero legal mask on any active slot before sampling
-                if len(active_idx) > 0:
-                    m_raw = obs["action_mask"][active_idx]
-                    has_legal = m_raw.any(axis=1)
-                    if not bool(has_legal.all()):
-                        bad_slots = active_idx[~has_legal]
+                    wave_steps += 1
+                    if max_wave_steps > 0 and wave_steps > max_wave_steps:
+                        stuck_slots = np.flatnonzero(~slot_done)
                         print(
-                            f"[episode_buffer] WARNING: Wave {wave_idx} step {wave_steps} hit all-zero action_mask "
-                            f"on slot(s) {bad_slots.tolist()}; force-truncating.",
+                            f"[episode_buffer] WARNING: Wave {wave_idx} exceeded max_wave_steps={max_wave_steps}; "
+                            f"force-truncating {len(stuck_slots)} stuck slot(s): {stuck_slots.tolist()}",
                             flush=True,
                         )
-                        wave_fuse_triggered += len(bad_slots)
-                        for s_i in bad_slots:
+                        wave_fuse_triggered += len(stuck_slots)
+                        # `obs` is the observation after each slot's last action -> successor state
+                        v_succ = _successor_values(obs, stuck_slots)
+                        for s_i in stuck_slots:
                             slot_done[s_i] = True
-                            _finalize_slot(slot_buf[int(s_i)], placement=0)
-                        active_idx = active_idx[has_legal]
-                        if slot_done.all():
-                            break
+                            if diag is not None:
+                                diag.finish(int(s_i))
+                            _finalize_fuse(slot_buf[int(s_i)], v_succ[int(s_i)])
+                        break
 
-                step_meta: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, int, float, float]] = {}
-                if len(active_idx) > 0:
-                    f_act = obs["features"][active_idx]
-                    c_act = obs["cards"][active_idx]
-                    m_act = action_filter.apply(f_act, obs["action_mask"][active_idx], active_idx)
-                    batch_t = adapter.encode_batch(f_act, c_act, device=device)
-                    mask_t = torch.from_numpy(m_act).to(device, non_blocking=True)
+                    ready = obs["ready"]
+                    active_idx = np.flatnonzero(ready & ~slot_done)
+                    actions_arr = np.zeros(n_slots, dtype=np.int64)
 
-                    with _amp_context(device, amp_dtype):
-                        act_t, lp_t, val_t = raw_model.act(batch_t, mask_t, deterministic=False)
+                    # Dummy legal action for already-completed slots waiting for wave tail
+                    tail_idx = np.flatnonzero(ready & slot_done)
+                    if len(tail_idx) > 0:
+                        actions_arr[tail_idx] = obs["action_mask"][tail_idx].argmax(axis=1)
 
-                    act_np = act_t.cpu().numpy()
-                    lp_np = lp_t.cpu().numpy()
-                    val_np = val_t.cpu().numpy()
-                    actions_arr[active_idx] = act_np
+                    # Guard 1: detect impossible all-zero legal mask on any active slot before sampling
+                    if len(active_idx) > 0:
+                        m_raw = obs["action_mask"][active_idx]
+                        has_legal = m_raw.any(axis=1)
+                        if not bool(has_legal.all()):
+                            bad_slots = active_idx[~has_legal]
+                            print(
+                                f"[episode_buffer] WARNING: Wave {wave_idx} step {wave_steps} hit all-zero "
+                                f"action_mask on slot(s) {bad_slots.tolist()}; force-truncating.",
+                                flush=True,
+                            )
+                            wave_fuse_triggered += len(bad_slots)
+                            for s_i in bad_slots:
+                                slot_done[s_i] = True
+                                if diag is not None:
+                                    diag.finish(int(s_i))
+                                # Successor observation has no legal action -> bootstrap 0.0
+                                _finalize_fuse(slot_buf[int(s_i)], None)
+                            active_idx = active_idx[has_legal]
+                            if slot_done.all():
+                                break
 
-                    for k, slot_i in enumerate(active_idx):
-                        step_meta[int(slot_i)] = (
-                            f_act[k],
-                            c_act[k],
-                            m_act[k],
-                            int(act_np[k]),
-                            float(lp_np[k]),
-                            float(val_np[k]),
-                        )
+                    step_meta: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, int, float, float]] = {}
+                    if len(active_idx) > 0:
+                        f_act = obs["features"][active_idx]
+                        c_act = obs["cards"][active_idx]
+                        if diag is not None:
+                            for k, slot_i in enumerate(active_idx):
+                                diag.before_act(int(slot_i), f_act[k])
+                        m_act = action_filter.apply(f_act, obs["action_mask"][active_idx], active_idx)
+                        t0 = time.perf_counter()
+                        batch_t = adapter.encode_batch(f_act, c_act, device=device)
+                        mask_t = torch.from_numpy(m_act).to(device, non_blocking=True)
+                        t1 = time.perf_counter()
 
-                rewards, dones, info = env.step(actions_arr)
-                placements = info["placement"]
-                rejected = info.get("rejected")
+                        with _amp_context(device, amp_dtype):
+                            act_t, lp_t, val_t = raw_model.act(batch_t, mask_t, deterministic=False)
 
-                # Record Move/Cancel quotas ONLY for actions accepted by the engine
-                if len(active_idx) > 0:
-                    if rejected is not None:
-                        accepted = ~np.asarray(rejected[active_idx], dtype=bool)
+                        act_np = act_t.cpu().numpy()
+                        lp_np = lp_t.cpu().numpy()
+                        val_np = val_t.cpu().numpy()
+                        t_encode += t1 - t0
+                        t_infer += time.perf_counter() - t1
+                        actions_arr[active_idx] = act_np
+
+                        for k, slot_i in enumerate(active_idx):
+                            step_meta[int(slot_i)] = (
+                                f_act[k],
+                                c_act[k],
+                                m_act[k],
+                                int(act_np[k]),
+                                float(lp_np[k]),
+                                float(val_np[k]),
+                            )
+                            if diag is not None:
+                                diag.before_step(int(slot_i), int(act_np[k]))
+
+                    t0 = time.perf_counter()
+                    rewards, dones, info = env.step(actions_arr)
+                    t_env += time.perf_counter() - t0
+                    placements = info["placement"]
+                    rejected = info.get("rejected")
+                    rejected_np = (
+                        np.asarray(rejected, dtype=bool) if rejected is not None else np.zeros(n_slots, dtype=bool)
+                    )
+
+                    # Record Move/Cancel quotas ONLY for actions accepted by the engine
+                    if len(active_idx) > 0:
+                        accepted = ~rejected_np[active_idx]
                         if bool(accepted.any()):
                             action_filter.record(active_idx[accepted], actions_arr[active_idx[accepted]])
-                    else:
-                        action_filter.record(active_idx, actions_arr[active_idx])
+                        total_rejected_actions += int((~accepted).sum())
+                        if diag is not None:
+                            for slot_i, acc_i in zip(active_idx, accepted):
+                                diag.after_step(int(slot_i), int(actions_arr[slot_i]), bool(acc_i))
 
-                for slot_i, (fi, ci, mi, ai, lpi, vi) in step_meta.items():
-                    sb = slot_buf[slot_i]
-                    sb["features"].append(fi)
-                    sb["cards"].append(ci)
-                    sb["mask"].append(mi)
-                    sb["action"].append(ai)
-                    sb["log_prob"].append(lpi)
-                    sb["value"].append(vi)
-                    sb["reward"].append(float(rewards[slot_i]))
+                    for slot_i, (fi, ci, mi, ai, lpi, vi) in step_meta.items():
+                        sb = slot_buf[slot_i]
+                        sb["features"].append(fi)
+                        sb["cards"].append(ci)
+                        sb["mask"].append(mi)
+                        sb["action"].append(ai)
+                        sb["log_prob"].append(lpi)
+                        sb["value"].append(vi)
+                        sb["reward"].append(float(rewards[slot_i]))
 
-                # Handle episodes that finished on this step (even if eliminated during combat without acting on last tick)
-                newly_done = np.flatnonzero(dones & ~slot_done)
-                for slot_i in newly_done:
-                    slot_done[slot_i] = True
-                    sb = slot_buf[int(slot_i)]
-                    if len(sb["action"]) == 0:
-                        continue
-                    # If terminal reward arrived on a combat tick where this slot did not act, attach it to its last action
-                    if int(slot_i) not in step_meta and float(rewards[slot_i]) != 0.0:
-                        sb["reward"][-1] += float(rewards[slot_i])
-                    _finalize_slot(sb, int(placements[slot_i]))
-
-                # Guard 2: detect consecutive rejected actions on active, still-unfinished slots
-                if rejected is not None and max_consecutive_rejected > 0:
-                    for slot_i in step_meta:
-                        if slot_done[slot_i]:
+                    # Handle episodes that finished on this step (even if eliminated during combat
+                    # without acting on last tick)
+                    newly_done = np.flatnonzero(dones & ~slot_done)
+                    for slot_i in newly_done:
+                        slot_done[slot_i] = True
+                        if diag is not None:
+                            diag.finish(int(slot_i))
+                        sb = slot_buf[int(slot_i)]
+                        if len(sb["action"]) == 0:
                             continue
-                        if bool(rejected[slot_i]):
-                            consec_rejected[slot_i] += 1
-                            total_rejected_actions += 1
-                            if consec_rejected[slot_i] >= max_consecutive_rejected:
-                                print(
-                                    f"[episode_buffer] WARNING: Wave {wave_idx} slot {slot_i} had "
-                                    f"{consec_rejected[slot_i]} consecutive rejected actions; force-truncating.",
-                                    flush=True,
-                                )
-                                wave_fuse_triggered += 1
-                                slot_done[slot_i] = True
-                                _finalize_slot(slot_buf[slot_i], placement=0)
-                        else:
-                            consec_rejected[slot_i] = 0
+                        # If terminal reward arrived on a combat tick where this slot did not act,
+                        # attach it to its last action
+                        if int(slot_i) not in step_meta and float(rewards[slot_i]) != 0.0:
+                            sb["reward"][-1] += float(rewards[slot_i])
+                        _finalize_slot(sb, int(placements[slot_i]))
 
-                if not slot_done.all():
-                    obs = env.observe()
+                    # Guard 2: detect consecutive rejected actions on active, still-unfinished slots.
+                    # Truncation is deferred until the successor observation below is available.
+                    rejected_fuse: list[int] = []
+                    if rejected is not None and max_consecutive_rejected > 0:
+                        for slot_i in step_meta:
+                            if slot_done[slot_i]:
+                                continue
+                            if bool(rejected_np[slot_i]):
+                                consec_rejected[slot_i] += 1
+                                if consec_rejected[slot_i] >= max_consecutive_rejected:
+                                    print(
+                                        f"[episode_buffer] WARNING: Wave {wave_idx} slot {slot_i} had "
+                                        f"{consec_rejected[slot_i]} consecutive rejected actions; force-truncating.",
+                                        flush=True,
+                                    )
+                                    wave_fuse_triggered += 1
+                                    slot_done[slot_i] = True
+                                    rejected_fuse.append(int(slot_i))
+                            else:
+                                consec_rejected[slot_i] = 0
+
+                    if (not slot_done.all()) or rejected_fuse:
+                        t0 = time.perf_counter()
+                        obs = env.observe()
+                        t_env += time.perf_counter() - t0
+                    if rejected_fuse:
+                        v_succ = _successor_values(obs, np.asarray(rejected_fuse, dtype=np.int64))
+                        for s_i in rejected_fuse:
+                            if diag is not None:
+                                diag.finish(s_i)
+                            _finalize_fuse(slot_buf[s_i], v_succ[s_i])
+            finally:
+                total_cap_hits += int(getattr(action_filter, "cap_hits", 0))
+                if diag is not None:
+                    diag.finish_all()
     finally:
         if was_training:
             raw_model.train()
 
-    stats = {
+    t_total = time.perf_counter() - t_start
+    timing = {
+        "env_step": float(t_env),
+        "obs_encode": float(t_encode),
+        "inference": float(t_infer),
+        "rollout_other": float(max(0.0, t_total - t_env - t_encode - t_infer)),
+    }
+
+    stats: dict[str, Any] = {
         "completed_games": float(completed_games),
         "valid_placement_games": float(valid_placement_games),
         "truncated_games": float(truncated_games),
@@ -356,7 +614,21 @@ def collect_complete_episodes(
         "collected_decisions": float(collected_decisions),
         "wave_fuse_triggered": float(wave_fuse_triggered),
         "rejected_actions": float(total_rejected_actions),
+        "rejected_rate": float(total_rejected_actions) / max(1, collected_decisions),
+        "filter_cap_hits": float(total_cap_hits),
+        "truncated_bootstrap_successor": float(boot_counts["successor"]),
+        "truncated_bootstrap_zero": float(boot_counts["zero"]),
+        "truncated_bootstrap_last_value": float(boot_counts["last_value"]),
+        "truncated_bootstrap_source": truncated_bootstrap_label(
+            boot_counts["successor"], boot_counts["zero"], boot_counts["last_value"]
+        ),
+        "timing": timing,
+        "diag": diag_acc.summary(),
+        "diag_state": diag_acc.state_dict(),
     }
+    if calib:
+        stats["value_calib"] = summarize_value_calib(calib_raw)
+        stats["value_calib_raw"] = calib_raw.reshape(-1).tolist()
 
     return RolloutBatch(
         features=np.concatenate(all_features, axis=0),
