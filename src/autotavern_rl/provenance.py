@@ -1,13 +1,11 @@
-"""Run and evaluation provenance manifest with effective card text-embedding audit."""
+"""Run and evaluation provenance manifest with allowlisted metadata and active text-emb audit."""
 
 from __future__ import annotations
 
 import dataclasses
 import hashlib
-import ipaddress
 import json
 import os
-import re
 import socket
 import subprocess
 import tempfile
@@ -15,160 +13,122 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import numpy as np
 import taverngym
 
 from autotavern_rl.model import EntityTransformerPolicy
 
-_SAFE_KEYS = frozenset({"hostname_hash", "sim_source_hash", "sim_catalog_sha256", "sha256"})
-_SENSITIVE_KEY_RE = re.compile(
-    r"(?:token|secret|password|passwd|api_?key|authorization|auth|credential|cookie|private_?key|bearer|hostname|signature|(?:^|[_-])sig(?:$|[_-]))",
-    re.IGNORECASE,
+# Strict field allowlists: manifests record only model/training hyperparameters and
+# structured eval descriptors — never file paths, URLs, credentials, or environment variables.
+MODEL_CFG_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "d_model",
+        "n_layers",
+        "n_heads",
+        "d_ff",
+        "dropout",
+        "text_emb_dim",
+        "use_text_emb",
+        "factored",
+        "move_cap",
+        "no_refreeze",
+        "cancel_cap",
+    }
 )
-_SECRET_VALUE_RE = re.compile(
-    r"(?:\b(?:Bearer|Basic)\s+\S+|\bgh[pousr]_[A-Za-z0-9_]+|\bgithub_pat_[A-Za-z0-9_]+|\bsk-[A-Za-z0-9_-]{8,}|://[^/\s@]+@)",
-    re.IGNORECASE,
+
+TRAIN_CFG_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "seed",
+        "mode",
+        "learner_seats",
+        "n_games_per_rank",
+        "threads_per_rank",
+        "target_decisions_per_iter",
+        "total_iterations",
+        "turn_action_caps",
+        "dashboard_every_iters",
+        "gamma",
+        "gae_lambda",
+        "clip_eps",
+        "target_kl",
+        "kl_abort_mult",
+        "entropy_coef",
+        "entropy_mode",
+        "value_coef",
+        "aux_coef",
+        "lr",
+        "grad_norm_clip",
+        "minibatch_size",
+        "micro_batch_size",
+        "epochs",
+        "precision",
+        "allow_tf32",
+        "compile",
+        "checkpoint_every_iters",
+        "eval_every_iters",
+        "eval_bot_games",
+        "eval_bench_max_per_scenario",
+        "eval_combat_rollouts",
+        "watchdog_enabled",
+        "watchdog_cooldown_s",
+        "rollout_max_wave_steps",
+        "rollout_max_consecutive_rejected",
+        "rollout_hang_dump_s",
+        "max_runs_gb",
+        "min_partition_free_gb",
+        "keep_full_checkpoints",
+        "diag_sample_frac",
+        "slim_every_iters",
+        "keep_slim",
+        "timing_breakdown",
+    }
 )
-_LOCAL_PATH_RE = re.compile(
-    r"(?:\bfile:/+[^\s\"']*|"
-    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*|"
-    r"\\\\[^\\\s]+\\[^\s\"']*|"
-    r"(?:^|[\s=:\"'(\[])~/[^\s\"']*|"
-    r"(?:^|[\s=:\"'(\[])/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]*)*)",
-    re.IGNORECASE,
+
+EXTRA_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "label",
+        "split",
+        "mode",
+        "tb_mode",
+        "value_readout",
+        "lookahead_sims",
+        "combat_rollouts",
+        "max_per_scenario",
+        "bot_games",
+        "tier",
+        "decoding",
+        "n_games",
+        "n_tables",
+        "curve_source",
+        "seedset_name",
+        "iteration",
+        "step",
+    }
 )
-_URL_QUERY_PARAM_RE = re.compile(r"([?&#])([^=&#\s]+)=([^&#\s]*)")
-_IPV4_CANDIDATE_RE = re.compile(r"(?<![0-9.])\d{1,3}(?:\.\d{1,3}){3}(?![0-9.])")
-_IPV6_CANDIDATE_RE = re.compile(r"\[([0-9A-Fa-f:]+)\]|(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")
 
 
-def _is_sensitive_key(key: str) -> bool:
-    decoded = unquote(key)
-    return decoded not in _SAFE_KEYS and bool(_SENSITIVE_KEY_RE.search(decoded))
-
-
-def _redact_ips(val: str) -> str:
-    def _repl_v4(match: re.Match[str]) -> str:
-        tok = match.group(0)
-        try:
-            ipaddress.IPv4Address(tok)
-            return "<REDACTED_IP>"
-        except ValueError:
-            return tok
-
-    def _repl_v6(match: re.Match[str]) -> str:
-        raw = match.group(1) if match.group(1) is not None else match.group(0)
-        if ":" not in raw:
-            return match.group(0)
-        try:
-            ipaddress.IPv6Address(raw)
-            return "[<REDACTED_IP>]" if match.group(1) is not None else "<REDACTED_IP>"
-        except ValueError:
-            return match.group(0)
-
-    val = _IPV4_CANDIDATE_RE.sub(_repl_v4, val)
-    return _IPV6_CANDIDATE_RE.sub(_repl_v6, val)
-
-
-def _redact_hostname(val: str, raw_hostname: str) -> str:
-    if not raw_hostname:
-        return val
-    escaped = re.escape(raw_hostname)
-    if len(raw_hostname) >= 3:
-        return re.sub(escaped, "<REDACTED_HOST>", val, flags=re.IGNORECASE)
-    return re.sub(rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])", "<REDACTED_HOST>", val, flags=re.IGNORECASE)
-
-
-def _sanitize_param_blob(blob: str) -> tuple[str, bool]:
-    """Sanitize a URL query or fragment string, decoding percent-encoded keys before matching."""
-    if "=" not in blob:
-        return blob, False
-    pairs = parse_qsl(blob, keep_blank_values=True)
-    if not pairs:
-        return blob, False
-    changed = False
-    clean_pairs: list[tuple[str, str]] = []
-    for k, v in pairs:
-        if _is_sensitive_key(k):
-            clean_pairs.append((k, "REDACTED"))
-            changed = True
-        else:
-            clean_pairs.append((k, v))
-    return (urlencode(clean_pairs) if changed else blob), changed
-
-
-def _sanitize_url_query(val: str) -> str:
-    def _repl(match: re.Match[str]) -> str:
-        sep, k = match.group(1), match.group(2)
-        if _is_sensitive_key(k):
-            return f"{sep}{unquote(k)}=REDACTED"
-        return match.group(0)
-
-    if "://" in val:
-        try:
-            parts = urlsplit(val)
-            if parts.scheme.lower() == "file":
-                return "<REDACTED_PATH>"
-            if parts.username is not None or parts.password is not None:
-                return "[REDACTED]"
-            new_q, q_changed = _sanitize_param_blob(parts.query)
-            new_f, f_changed = _sanitize_param_blob(parts.fragment)
-            if q_changed or f_changed:
-                val = urlunsplit((parts.scheme, parts.netloc, parts.path, new_q, new_f))
-        except ValueError:
-            pass
-    return _URL_QUERY_PARAM_RE.sub(_repl, val)
-
-
-def _sanitize_string(val: str, *, raw_hostname: str = "") -> str:
-    if _SECRET_VALUE_RE.search(val):
-        return "[REDACTED]"
-    if val.startswith("/") or _LOCAL_PATH_RE.search(val):
-        return "<REDACTED_PATH>"
-    cleaned = _sanitize_url_query(val)
-    cleaned = _redact_ips(cleaned)
-    return _redact_hostname(cleaned, raw_hostname)
-
-
-def _sanitize_key(key: Any, *, raw_hostname: str = "") -> str:
-    if isinstance(key, Path):
-        return "<REDACTED_PATH>" if key.is_absolute() else _sanitize_string(str(key), raw_hostname=raw_hostname)
-    return _sanitize_string(str(key), raw_hostname=raw_hostname)
-
-
-def _sanitize_value(obj: Any, *, key: str | None = None, raw_hostname: str = "") -> Any:
-    """Recursively redact secret values, raw hostnames, and absolute local paths before writing a manifest.
-
-    Sensitive keys retain their key name with value replaced by `"[REDACTED]"`; colliding
-    sanitized mapping keys are disambiguated (`<key>#2`, ...) so entries are never overwritten.
-    """
-    if key is not None and _is_sensitive_key(key):
-        return "[REDACTED]"
-    if obj is None or isinstance(obj, (bool, int, float)):
-        return obj
-    if isinstance(obj, Path):
-        return "<REDACTED_PATH>" if obj.is_absolute() else _sanitize_string(str(obj), raw_hostname=raw_hostname)
-    if isinstance(obj, str):
-        return _sanitize_string(obj, raw_hostname=raw_hostname)
+def _filter_allowlist(obj: Any, allowlist: frozenset[str]) -> dict[str, Any] | None:
+    """Keep only allowlisted keys with plain JSON-safe scalar or flat-list values."""
+    if obj is None:
+        return None
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        obj = dataclasses.asdict(obj)
-    if isinstance(obj, Mapping):
-        out: dict[str, Any] = {}
-        for raw_k, v in obj.items():
-            raw_k_str = str(raw_k)
-            base_k = _sanitize_key(raw_k, raw_hostname=raw_hostname)
-            clean_k = base_k
-            suffix = 2
-            while clean_k in out:
-                clean_k = f"{base_k}#{suffix}"
-                suffix += 1
-            out[clean_k] = _sanitize_value(v, key=raw_k_str, raw_hostname=raw_hostname)
-        return out
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_value(v, raw_hostname=raw_hostname) for v in obj]
-    return _sanitize_string(str(obj), raw_hostname=raw_hostname)
+        raw: Mapping[str, Any] = dataclasses.asdict(obj)
+    elif isinstance(obj, Mapping):
+        raw = obj
+    else:
+        raise TypeError(f"Expected mapping, dataclass, or None; got {type(obj).__name__}")
+
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        ks = str(k)
+        if ks not in allowlist:
+            continue
+        if v is None or isinstance(v, (bool, int, float, str)):
+            out[ks] = v
+        elif isinstance(v, (list, tuple)) and all(isinstance(x, (bool, int, float, str)) for x in v):
+            out[ks] = list(v)
+    return out
 
 
 def text_emb_report(model: EntityTransformerPolicy) -> dict[str, Any]:
@@ -259,16 +219,6 @@ def _sim_catalog_sha256() -> str | None:
     return None
 
 
-def _to_plain_dict(obj: Any) -> dict[str, Any] | None:
-    if obj is None:
-        return None
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return dataclasses.asdict(obj)
-    if isinstance(obj, Mapping):
-        return dict(obj)
-    raise TypeError(f"Expected mapping, dataclass, or None; got {type(obj).__name__}")
-
-
 def build_manifest(
     *,
     kind: str,
@@ -279,9 +229,9 @@ def build_manifest(
     n_gpus: int | None,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a JSON-serializable provenance manifest without leaking raw hostnames, secrets, or local paths."""
+    """Build a JSON-serializable provenance manifest containing only allowlisted fields."""
     git_commit, git_dirty = _git_info()
-    raw_hostname = socket.gethostname()
+    hostname_hash = hashlib.sha256(socket.gethostname().encode("utf-8")).hexdigest()[:12]
     manifest: dict[str, Any] = {
         "kind": str(kind),
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -290,15 +240,15 @@ def build_manifest(
         "sim_version": _sim_version(),
         "sim_source_hash": _sim_source_hash(),
         "sim_catalog_sha256": _sim_catalog_sha256(),
-        "model_cfg": _sanitize_value(_to_plain_dict(model_cfg), raw_hostname=raw_hostname),
-        "train_cfg": _sanitize_value(_to_plain_dict(train_cfg), raw_hostname=raw_hostname),
+        "model_cfg": _filter_allowlist(model_cfg, MODEL_CFG_ALLOWLIST),
+        "train_cfg": _filter_allowlist(train_cfg, TRAIN_CFG_ALLOWLIST),
         "text_emb": text_emb_report(model) if model is not None else None,
         "seedset": int(seedset) if seedset is not None else None,
         "n_gpus": int(n_gpus) if n_gpus is not None else None,
-        "hostname_hash": hashlib.sha256(raw_hostname.encode("utf-8")).hexdigest()[:12],
+        "hostname_hash": hostname_hash,
     }
     if extra is not None:
-        manifest["extra"] = _sanitize_value(dict(extra), raw_hostname=raw_hostname)
+        manifest["extra"] = _filter_allowlist(extra, EXTRA_ALLOWLIST)
     return manifest
 
 

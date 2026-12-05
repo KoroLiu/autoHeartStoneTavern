@@ -355,6 +355,15 @@ def test_colliding_output_paths_rejected(tmp_path, tiny_model, tiny_adapter):
         evaluate_tavernbench(tiny_model, tiny_adapter, tmp_path, out_answers=f1, out_items=f2)
     assert f1.read_text(encoding="utf-8") == "keep"
 
+    # Output path colliding with benchmark input labels.jsonl must fail before modifying input
+    set_dir = tmp_path / "data" / "eval"
+    set_dir.mkdir(parents=True, exist_ok=True)
+    labels_file = set_dir / "labels.jsonl"
+    labels_file.write_text('{"id":"N1-000"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="collision"):
+        evaluate_tavernbench(tiny_model, tiny_adapter, tmp_path, split="eval", out_items=labels_file)
+    assert labels_file.read_text(encoding="utf-8") == '{"id":"N1-000"}\n'
+
 
 def test_seat_read_from_row_for_value_tasks(monkeypatch, tiny_model, tiny_adapter):
     called_seats: set[int] = set()

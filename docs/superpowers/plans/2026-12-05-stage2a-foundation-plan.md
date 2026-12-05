@@ -26,8 +26,8 @@
 - **每个任务**：TDD + 至少一次提交，不必等审阅就继续下一个任务。
 - **每个里程碑结束**：
   1. `pytest -v` 全绿 + 隐私扫描为零；
-  2. Antigravity 自行发起 Codex 只读审阅：`git diff main...HEAD | codex exec -s read-only --ephemeral -`（默认 high 强度），提示词要求逐条给出 `file:line`、`P0/P1/P2` 分级和最终 `GO / FIX-FIRST`，审阅原文存为 `docs/audits/<日期>_codex_stage2a_<里程碑>.md` 并提交；
-  3. `FIX-FIRST` 的项修完后再审一次，直到 `GO`；
+  2. 每个里程碑最多审 2 轮。第 1 轮审完整改动（`git diff main...HEAD | codex exec -s read-only --ephemeral -`，默认 high 强度，提示词要求逐条给出 `file:line`、`P0/P1/P2` 分级和最终 `GO / FIX-FIRST`）；第 2 轮只核对第 1 轮问题的修复，提示词里附上第 1 轮的结论和修复改动，明确要求"除 P0 外不再提出新问题"；审阅原文存为 `docs/audits/<日期>_codex_stage2a_<里程碑>.md` 并提交；
+  3. 只有 P0 和 P1 阻塞合并（P0 指破坏训练正确性、数据丢失或真实密钥泄露；P1 指在实际使用中会出错的真 bug）；P2 和"假设性加固"一律记进 `docs/backlog.md`，不阻塞。第 2 轮后若仍有 P1 存在争议，列出来交给 Koro 决定，不再开第 3 轮；
   4. 标有 "Claude" 的里程碑：停下来请 Koro 通知 Claude Code 审阅（看架构是否偏离设计、与 spec 是否一致），通过后再继续；
   5. 推送分支、开 PR 到 `main`，PR 正文附 Codex 审阅结论链接与"合并后在 node01 上做"的命令，**由 Koro 合并**；
   6. 合并后从新的 `main` 继续下一个里程碑（分支可沿用 `agy/stage2a`，先 rebase 到 `main`）。

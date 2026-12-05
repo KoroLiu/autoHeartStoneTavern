@@ -438,10 +438,18 @@ def evaluate_tavernbench(
         raise ValueError(f"Unsupported mode: {mode!r} (expected 'network' or 'lookahead')")
     if value_readout not in ("scalar", "placement"):
         raise ValueError(f"Unsupported value_readout: {value_readout!r} (expected 'scalar' or 'placement')")
-    _assert_distinct_output_paths([("out_answers", out_answers), ("out_items", out_items)])
+
+    set_dir = bench_root / "data" / split
+    _assert_distinct_output_paths(
+        [
+            ("labels.jsonl", set_dir / "labels.jsonl"),
+            ("states.jsonl.gz", set_dir / "states.jsonl.gz"),
+            ("out_answers", out_answers),
+            ("out_items", out_items),
+        ]
+    )
 
     tb_engine, tb_score = _load_tavernbench_modules(bench_root)
-    set_dir = bench_root / "data" / split
     labels = {
         json.loads(l)["id"]: json.loads(l)
         for l in open(set_dir / "labels.jsonl", encoding="utf-8")
@@ -907,8 +915,15 @@ def main(argv: list[str] | None = None) -> None:
             if args.out_items
             else (out_json_path.with_suffix(".items.jsonl") if out_json_path else None)
         )
+        set_dir = Path(args.bench_root) / "data" / args.split
         _assert_distinct_output_paths(
-            [("--out-json", out_json_path), ("out_answers", out_ans), ("--out-items", out_items)]
+            [
+                ("labels.jsonl", set_dir / "labels.jsonl"),
+                ("states.jsonl.gz", set_dir / "states.jsonl.gz"),
+                ("--out-json", out_json_path),
+                ("out_answers", out_ans),
+                ("--out-items", out_items),
+            ]
         )
         res["tavernbench"] = evaluate_tavernbench(
             model,

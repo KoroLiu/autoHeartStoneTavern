@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import socket
-from pathlib import Path
 
 from autotavern_rl import provenance
 from autotavern_rl.provenance import build_manifest, text_emb_report, write_manifest
@@ -59,123 +58,51 @@ def test_manifest_has_sim_version_and_no_raw_hostname(tiny_model_zero_text):
     assert "git_commit" in m and "git_dirty" in m and "created_at" in m
 
 
-def test_manifest_sanitizes_nested_secrets_paths_and_hostname(tiny_model_zero_text):
+def test_manifest_allowlist_drops_paths_urls_tokens_and_unknown_fields(tiny_model_zero_text):
     raw_host = socket.gethostname()
-    posix_home = "/" + "home" + "/example/private/runs"
-    posix_srv = "/srv/runs/private"
-    posix_other = "/var/log/other"
-    win_drive = "X:" + "\\example\\data"
-    pat_val = "github_" + "pat_11ABCDEF123456"
     m = build_manifest(
         kind="train",
-        model_cfg={"d_model": 32, "text_model": "BAAI/bge-small-en-v1.5"},
+        model_cfg={"d_model": 32, "n_layers": 1, "ckpt_path": "/srv/runs/private/ckpt.pt"},
         train_cfg={
             "lr": 1e-4,
+            "eval_bench_root": "/srv/tavernbench",
             "vps_token": "secret-token-xyz",
             "accessToken": "camel-token-999",
             "Authorization": "opaque-auth-hdr",
-            "nested": {
-                "api_key": "audit-key-123",
-                "local_dir": posix_home,
-                "srv_dir": posix_srv,
-                "embedded_single_seg": "cache=/private",
-                "rel_path_with_host": Path("runs") / raw_host / "out",
-                "host_note": f"running on {raw_host}",
-                "remote_url": "https://opaque-url-tok@example.org/repo.git",
-                "eval_endpoint": "https://example.org/eval?access_token=opaque-qtok&X-Amz-Signature=amzsig123&sig=s123&mode=fast#access_to%6Ben=fragtok",
-                "ip_v4_endpoint": "https://" + ".".join(("192", "0", "2", "10")) + "/eval",
-                "ip_v6_endpoint": "https://[2001:db8::1]/eval",
-                "file_uri_posix": "file:///srv/secret/run",
-                "file_uri_win": "file:///X:/secret/run",
-                "gh_pat": pat_val,
-                posix_srv: "first-val",
-                posix_other: "second-val",
-            },
+            "endpoint": "https://example.org/eval?access_token=opaque",
+            "hostname": raw_host,
         },
         model=tiny_model_zero_text,
         seedset=40_000,
         n_gpus=2,
-        extra={"api_token": "audit-marker", "win_path": win_drive, "https_ok": "https://example.org/docs"},
+        extra={
+            "label": "smoke",
+            "mode": "network",
+            "api_token": "audit-marker",
+            "local_dir": "/srv/runs/private",
+            "remote_url": "https://user:pass@example.org/repo",
+        },
     )
     dumped = json.dumps(m)
-    ipv4_str = ".".join(("192", "0", "2", "10"))
     for forbidden in (
         "secret-token-xyz",
         "camel-token-999",
         "opaque-auth-hdr",
-        "audit-key-123",
         "audit-marker",
-        "opaque-url-tok",
-        "opaque-qtok",
-        "amzsig123",
-        "s123",
-        "fragtok",
-        ipv4_str,
-        "2001:db8::1",
-        "file:///srv/secret/run",
-        "file:///X:/secret/run",
-        pat_val,
-        "example/private",
-        "/srv/runs/private",
-        "/var/log/other",
-        "/private",
-        "example\\\\data",
+        "/srv/",
+        "https://",
+        "eval_bench_root",
+        "vps_token",
+        "accessToken",
+        "Authorization",
+        "api_token",
         raw_host,
     ):
         assert forbidden not in dumped
-    assert m["sim_version"].startswith("37.0.2")
-    assert m["model_cfg"]["text_model"] == "BAAI/bge-small-en-v1.5"
-    assert m["extra"]["https_ok"] == "https://example.org/docs"
-    assert m["train_cfg"]["vps_token"] == "[REDACTED]"
-    assert m["train_cfg"]["accessToken"] == "[REDACTED]"
-    assert m["train_cfg"]["Authorization"] == "[REDACTED]"
-    assert m["train_cfg"]["nested"]["api_key"] == "[REDACTED]"
-    assert m["train_cfg"]["nested"]["local_dir"] == "<REDACTED_PATH>"
-    assert m["train_cfg"]["nested"]["srv_dir"] == "<REDACTED_PATH>"
-    assert m["train_cfg"]["nested"]["embedded_single_seg"] == "<REDACTED_PATH>"
-    assert "<REDACTED_HOST>" in m["train_cfg"]["nested"]["rel_path_with_host"]
-    assert m["train_cfg"]["nested"]["remote_url"] == "[REDACTED]"
-    assert "mode=fast" in m["train_cfg"]["nested"]["eval_endpoint"]
-    assert "REDACTED" in m["train_cfg"]["nested"]["eval_endpoint"]
-    assert m["train_cfg"]["nested"]["ip_v4_endpoint"] == "https://<REDACTED_IP>/eval"
-    assert m["train_cfg"]["nested"]["ip_v6_endpoint"] == "https://[<REDACTED_IP>]/eval"
-    assert m["train_cfg"]["nested"]["file_uri_posix"] == "<REDACTED_PATH>"
-    assert m["train_cfg"]["nested"]["file_uri_win"] == "<REDACTED_PATH>"
-    assert m["train_cfg"]["nested"]["gh_pat"] == "[REDACTED]"
-    # Both colliding path keys must survive with disambiguated keys
-    assert m["train_cfg"]["nested"]["<REDACTED_PATH>"] == "first-val"
-    assert m["train_cfg"]["nested"]["<REDACTED_PATH>#2"] == "second-val"
-    assert m["extra"]["api_token"] == "[REDACTED]"
-    assert m["extra"]["win_path"] == "<REDACTED_PATH>"
+    assert m["model_cfg"] == {"d_model": 32, "n_layers": 1}
+    assert m["train_cfg"] == {"lr": 1e-4}
+    assert m["extra"] == {"label": "smoke", "mode": "network"}
     assert len(m["hostname_hash"]) == 12
-
-
-def test_manifest_hostname_redaction_is_case_insensitive_and_handles_short_names(monkeypatch, tiny_model_zero_text):
-    monkeypatch.setattr(socket, "gethostname", lambda: "TrainNode")
-    m = build_manifest(
-        kind="eval",
-        model_cfg={},
-        train_cfg=None,
-        model=tiny_model_zero_text,
-        seedset=40_000,
-        n_gpus=0,
-        extra={"path": "runs/trainnode/out"},
-    )
-    assert "trainnode" not in json.dumps(m).lower()
-    assert m["extra"]["path"] == "runs/<REDACTED_HOST>/out"
-
-    monkeypatch.setattr(socket, "gethostname", lambda: "g1")
-    m_short = build_manifest(
-        kind="eval",
-        model_cfg={},
-        train_cfg=None,
-        model=tiny_model_zero_text,
-        seedset=40_000,
-        n_gpus=0,
-        extra={"path": "runs/G1/out", "keep": "stage1"},
-    )
-    assert m_short["extra"]["path"] == "runs/<REDACTED_HOST>/out"
-    assert m_short["extra"]["keep"] == "stage1"
 
 
 def test_git_info_returns_unknown_when_no_package_git_repo(monkeypatch, tiny_model_zero_text):
