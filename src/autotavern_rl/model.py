@@ -273,53 +273,57 @@ class EntityTransformerPolicy(nn.Module):
             x = blk(x)
         x = self.final_norm(x)
 
-        g_tok = x[:, 0]  # [B, d]
-        p = 1
-        board_tok = x[:, p : p + self.n_board]
-        p += self.n_board
-        hand_tok = x[:, p : p + self.n_hand]
-        p += self.n_hand
-        shop_tok = x[:, p : p + self.n_shop]
-        p += self.n_shop
-        choice_tok = x[:, p : p + self.n_choice]
+        # Keep all policy, value, and placement head matmuls and masked factorization strictly in FP32
+        # even under BF16 autocast (only the Transformer trunk runs in BF16).
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x = x.float()
+            g_tok = x[:, 0]  # [B, d]
+            p = 1
+            board_tok = x[:, p : p + self.n_board]
+            p += self.n_board
+            hand_tok = x[:, p : p + self.n_hand]
+            p += self.n_hand
+            shop_tok = x[:, p : p + self.n_shop]
+            p += self.n_shop
+            choice_tok = x[:, p : p + self.n_choice]
 
-        # Build 245 raw logits
-        l_global = self.global_action_head(g_tok)  # [B, 8]
-        l_buy = self.buy_head(shop_tok).squeeze(-1)  # [B, 8]
-        l_sell = self.sell_head(board_tok).squeeze(-1)  # [B, 7]
-        l_activate = self.activate_head(board_tok).squeeze(-1)  # [B, 7]
-        l_choose = self.choose_head(choice_tok).squeeze(-1)  # [B, 16]
+            # Build 245 raw logits
+            l_global = self.global_action_head(g_tok)  # [B, 8]
+            l_buy = self.buy_head(shop_tok).squeeze(-1)  # [B, 8]
+            l_sell = self.sell_head(board_tok).squeeze(-1)  # [B, 7]
+            l_activate = self.activate_head(board_tok).squeeze(-1)  # [B, 7]
+            l_choose = self.choose_head(choice_tok).squeeze(-1)  # [B, 16]
 
-        play_q = self.play_hand_q(hand_tok)  # [B, 10, d]
-        l_play = (
-            torch.einsum("bhd,pd->bhp", play_q, self.play_pos_keys) * self._inv_sqrt_d
-            + self.play_global_bias(g_tok).unsqueeze(1)
-        ).reshape(-1, self.n_hand * self.N_POS)  # [B, 80]
+            play_q = self.play_hand_q(hand_tok)  # [B, 10, d]
+            l_play = (
+                torch.einsum("bhd,pd->bhp", play_q, self.play_pos_keys) * self._inv_sqrt_d
+                + self.play_global_bias(g_tok).unsqueeze(1)
+            ).reshape(-1, self.n_hand * self.N_POS)  # [B, 80]
 
-        l_mag = (
-            torch.einsum("bhd,bmd->bhm", self.mag_hand_q(hand_tok), self.mag_board_k(board_tok))
-            * self._inv_sqrt_d
-        ).reshape(-1, self.n_hand * self.n_board)  # [B, 70]
+            l_mag = (
+                torch.einsum("bhd,bmd->bhm", self.mag_hand_q(hand_tok), self.mag_board_k(board_tok))
+                * self._inv_sqrt_d
+            ).reshape(-1, self.n_hand * self.n_board)  # [B, 70]
 
-        l_move = (
-            torch.einsum("bid,bjd->bij", self.move_from_q(board_tok), self.move_to_k(board_tok))
-            * self._inv_sqrt_d
-        ).reshape(-1, self.n_board * self.n_board)  # [B, 49]
+            l_move = (
+                torch.einsum("bid,bjd->bij", self.move_from_q(board_tok), self.move_to_k(board_tok))
+                * self._inv_sqrt_d
+            ).reshape(-1, self.n_board * self.n_board)  # [B, 49]
 
-        raw_logits = torch.cat(
-            [l_global, l_buy, l_sell, l_activate, l_choose, l_play, l_mag, l_move], dim=-1
-        ).float()
+            raw_logits = torch.cat(
+                [l_global, l_buy, l_sell, l_activate, l_choose, l_play, l_mag, l_move], dim=-1
+            ).float()
 
-        mask_bool = action_mask.bool()
-        if self.action_type_head is not None:
-            pooled = torch.cat([g_tok, x.mean(dim=1)], dim=-1)
-            type_logits = self.action_type_head(pooled).float()
-            masked_logits = self._factor_logits(raw_logits, type_logits, mask_bool)
-        else:
-            masked_logits = raw_logits.masked_fill(~mask_bool, self.MASK_FILL)
-        value = self.value_head(g_tok).squeeze(-1).float()
-        placement_logits = self.placement_head(g_tok).float()
-        return masked_logits, value, placement_logits
+            mask_bool = action_mask.bool()
+            if self.action_type_head is not None:
+                pooled = torch.cat([g_tok, x.mean(dim=1)], dim=-1)
+                type_logits = self.action_type_head(pooled).float()
+                masked_logits = self._factor_logits(raw_logits, type_logits, mask_bool)
+            else:
+                masked_logits = raw_logits.masked_fill(~mask_bool, self.MASK_FILL)
+            value = self.value_head(g_tok).squeeze(-1).float()
+            placement_logits = self.placement_head(g_tok).float()
+            return masked_logits, value, placement_logits
 
     @classmethod
     def _factor_logits(
