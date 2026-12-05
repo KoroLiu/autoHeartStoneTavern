@@ -47,6 +47,7 @@ from autotavern_rl.eval_bench import evaluate_tavernbench, evaluate_vs_bots
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
 from autotavern_rl.provenance import build_manifest, write_manifest
+from autotavern_rl.resource_monitor import ResourceMonitor
 from autotavern_rl.watchdog import (
     ACTION_GROUP_NAMES,
     ACTION_GROUPS,
@@ -1084,6 +1085,21 @@ def run_training(
     stopped_by_signal = False
     halted_by_watchdog = False
 
+    # Rank 0 samples GPU/CPU/RSS/disk into resources.jsonl; every rank's PID counts as "own" (not foreign).
+    if _is_distributed(world_size):
+        all_pids: list[Any] = [None] * world_size
+        dist.all_gather_object(all_pids, os.getpid())
+    else:
+        all_pids = [os.getpid()]
+    res_monitor: ResourceMonitor | None = None
+    if rank == 0:
+        try:
+            res_monitor = ResourceMonitor(run_dir / "resources.jsonl", own_pids=[int(p) for p in all_pids])
+            res_monitor.start()
+        except Exception as exc:
+            print(f"[ppo_train] resource monitor failed to start (non-fatal): {exc}", flush=True)
+            res_monitor = None
+
     try:
         for it in range(start_iter + 1, train_cfg.total_iterations + 1):
             t0 = time.perf_counter()
@@ -1228,6 +1244,8 @@ def run_training(
                     **upd,
                     **roll_tel,
                 }
+                if res_monitor is not None:
+                    rec["resources"] = res_monitor.window_summary()
                 if train_cfg.watchdog_enabled:
                     wd_report = watchdog.evaluate(rec)
                     halt_int = 1 if wd_report.should_halt else 0
@@ -1383,6 +1401,8 @@ def run_training(
             )
         raise
     finally:
+        if res_monitor is not None:
+            res_monitor.stop()
         if did_init_dist and dist.is_initialized():
             dist.destroy_process_group()
 
