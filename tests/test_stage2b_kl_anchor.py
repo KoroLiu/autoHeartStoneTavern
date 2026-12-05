@@ -329,3 +329,13 @@ def test_resume_rejects_mismatched_kl_ref_and_skips_after_end_iters(tmp_path: Pa
     rows = [json.loads(l) for l in metrics_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     assert [r["iteration"] for r in rows] == [1, 2]
     assert rows[1]["kl_anchor_beta"] == pytest.approx(0.0)
+
+    # 4. Legacy checkpoint lacking kl_anchor_ref_sha256 AND missing run_manifest.json must fail closed on active KL resume
+    legacy_ckpt_path = CheckpointManager(dst_dir).latest_path()
+    assert legacy_ckpt_path is not None
+    legacy_state = torch.load(legacy_ckpt_path, map_location="cpu", weights_only=False)
+    legacy_state.pop("kl_anchor_ref_sha256", None)
+    torch.save(legacy_state, legacy_ckpt_path)
+    (dst_dir / "run_manifest.json").unlink(missing_ok=True)
+    with pytest.raises(ValueError, match="Cannot verify KL anchor reference sha256"):
+        run_training(tiny_model_cfg, cfg_mismatch, dst_dir, resume=True, device_override="cpu")

@@ -1450,16 +1450,34 @@ def run_training(
             for it in range(start_iter + 1, train_cfg.total_iterations + 1)
         )
         if needs_kl_ref:
+            # On resume, if a legacy checkpoint lacks kl_anchor_ref_sha256, fall back to run_manifest.json;
+            # if still unverifiable, refuse to silently bind a new KL reference policy.
+            expected_resumed_sha = resumed_kl_ref_sha256
+            if resumed_from_ckpt and expected_resumed_sha is None:
+                orig_manifest = run_dir / "run_manifest.json"
+                if orig_manifest.is_file():
+                    try:
+                        m_doc = json.loads(orig_manifest.read_text(encoding="utf-8"))
+                        m_sha = (m_doc.get("extra") or {}).get("kl_anchor_ref_sha256")
+                        if isinstance(m_sha, str) and m_sha.strip():
+                            expected_resumed_sha = m_sha.strip().lower()
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                if expected_resumed_sha is None:
+                    raise ValueError(
+                        "Cannot verify KL anchor reference sha256 on --resume: neither checkpoint nor "
+                        "run_manifest.json records 'kl_anchor_ref_sha256'"
+                    )
             ref_ckpt_str = kl_anchor_cfg["ref_ckpt"] or train_cfg.init_from
             if not ref_ckpt_str:
                 raise ValueError("kl_anchor requires either kl_anchor['ref_ckpt'] or init_from")
             ref_model = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(device)
             ref_info = _load_init_from_weights(Path(ref_ckpt_str), ref_model, model_cfg, device)
             ref_sha = ref_info["init_from_sha256"].lower()
-            if resumed_from_ckpt and resumed_kl_ref_sha256 is not None and ref_sha != resumed_kl_ref_sha256:
+            if resumed_from_ckpt and expected_resumed_sha is not None and ref_sha != expected_resumed_sha:
                 raise ValueError(
                     f"Resumed KL anchor ref_ckpt sha256 mismatch: checkpoint recorded "
-                    f"{resumed_kl_ref_sha256[:12]}, got {ref_sha[:12]} ({ref_info['init_from_name']})"
+                    f"{expected_resumed_sha[:12]}, got {ref_sha[:12]} ({ref_info['init_from_name']})"
                 )
             kl_anchor_ref_sha256 = ref_sha
             ref_model.eval()
@@ -1652,8 +1670,8 @@ def run_training(
             _write_pool_refs_sidecar(saved, opponent_pool)
             _gc_unreferenced_pool_snapshots(pool_dir, opponent_pool, ckpt_mgr)
             print(f"[ppo_train] Saved checkpoint: {saved.name}", flush=True)
-        except DiskGuardError as exc:
-            print(f"[ppo_train] DiskGuardError on rank 0 while saving step {step_iter}: {exc}", flush=True)
+        except (DiskGuardError, OSError) as exc:
+            print(f"[ppo_train] Checkpoint save/GC error on rank 0 at step {step_iter}: {exc}", flush=True)
 
     def _save_slim_rank0(step_iter: int) -> None:
         if rank != 0:
@@ -2005,6 +2023,7 @@ def run_training(
                     # Register new PFSP pool snapshot BEFORE saving full checkpoint so --resume restores it losslessly.
                     # Evicted files are NEVER unlinked here; `_gc_unreferenced_pool_snapshots` removes them only after
                     # a full checkpoint save confirms no retained checkpoint still references them.
+                    periodic_pool_err: dict[str, str] | None = None
                     if (
                         opponent_pool is not None
                         and opponent_mix_cfg is not None
@@ -2037,6 +2056,8 @@ def run_training(
                                     f"[ppo_train] Non-fatal error saving PFSP pool snapshot at iter {it}: {exc}",
                                     flush=True,
                                 )
+                            except Exception as exc:
+                                periodic_pool_err = {"err_type": type(exc).__name__, "err_msg": str(exc)}
 
                     should_ckpt = (
                         it % max(1, train_cfg.checkpoint_every_iters) == 0
@@ -2066,13 +2087,27 @@ def run_training(
                 stopped_by_signal = True
                 break
 
-            # Broadcast updated PFSP pool state from rank 0 to all ranks and sync snapshot weight caches
+            # Broadcast updated PFSP pool state (or fatal registration error) from rank 0 to all ranks
             if opponent_pool is not None and opponent_mix_cfg is not None:
+                if rank == 0:
+                    sync_payload: dict[str, Any] = (
+                        {"ok": False, **periodic_pool_err}
+                        if periodic_pool_err is not None
+                        else {"ok": True, "state": opponent_pool.state_dict()}
+                    )
+                else:
+                    sync_payload = {"ok": True}
                 if _is_distributed(world_size):
-                    p_box = [opponent_pool.state_dict() if rank == 0 else None]
+                    p_box = [sync_payload if rank == 0 else None]
                     dist.broadcast_object_list(p_box, src=0)
-                    if rank != 0:
-                        opponent_pool.load_state_dict(p_box[0])
+                    sync_payload = p_box[0]
+                if not sync_payload.get("ok", False):
+                    raise _reconstruct_rank0_error(
+                        str(sync_payload.get("err_type", "RuntimeError")),
+                        str(sync_payload.get("err_msg", "Periodic pool registration failed")),
+                    )
+                if rank != 0:
+                    opponent_pool.load_state_dict(sync_payload["state"])
                 if opponent_mixer is not None:
                     opponent_mixer.sync_cache()
 
