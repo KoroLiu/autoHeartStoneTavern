@@ -1,0 +1,39 @@
+{
+  "created_at": "2026-12-05T08:40:04.087400+00:00",
+  "extra": {
+    "ckpt_name": "ckpt_step_00000200.pt",
+    "ckpt_sha256": "c3ea4c3b53c0d2a2fb51206f6631db9a93a9ce7642f8de85b788b9e4d1d6bf55",
+    "label": "S-200_accept",
+    "seedset_name": "accept"
+  },
+  "git_commit": "513cb9527c291f7206bfb882fe1f02606e71b0b5",
+  "git_dirty": false,
+  "hostname_hash": "055bc6e561ce",
+  "kind": "eval_suite",
+  "model_cfg": {
+    "cancel_cap": 2,
+    "d_ff": 768,
+    "d_model": 192,
+    "dropout": 0.0,
+    "factored": true,
+    "move_cap": 6,
+    "n_heads": 4,
+    "n_layers": 4,
+    "no_refreeze": true,
+    "text_emb_dim": 384,
+    "use_text_emb": false
+  },
+  "n_gpus": 1,
+  "seedset": 30000,
+  "sim_catalog_sha256": "6a8a857d87263ee05abc63b42aaf7dfad5045ec67f37c2018509b96877e68e9a",
+  "sim_source_hash": "aabaff19d45b25ea",
+  "sim_version": "37.0.2.256589",
+  "text_emb": {
+    "coverage": 0.0,
+    "effective": "zero",
+    "nonzero_rows": 0,
+    "rows": 3984,
+    "sha256": "9059d5ee092c539657e7995ed8f4f0ebddccf63124a5d445575060dd3211d870"
+  },
+  "train_cfg": null
+}

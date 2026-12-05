@@ -1,0 +1,972 @@
+{
+  "avg_placement": {
+    "ci_defined": true,
+    "hi": 3.978515625,
+    "lo": 3.501953125,
+    "mean": 3.740234375,
+    "n": 512,
+    "n_clusters": 512
+  },
+  "curve_source": "sim_bot_relative",
+  "decoding": "greedy",
+  "diag": {
+    "1": {
+      "actions_this_turn": {
+        "mean": 5.015625,
+        "median": 3.0,
+        "n": 512
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 512
+      },
+      "armor": {
+        "mean": 13.693359375,
+        "median": 14.0,
+        "n": 512
+      },
+      "board_atk": {
+        "mean": 2.080078125,
+        "median": 2.0,
+        "n": 512
+      },
+      "board_hp": {
+        "mean": 1.787109375,
+        "median": 2.0,
+        "n": 512
+      },
+      "board_stats": {
+        "mean": 3.8671875,
+        "median": 4.0,
+        "n": 512
+      },
+      "gold": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      },
+      "health": {
+        "mean": 30.52734375,
+        "median": 30.0,
+        "n": 512
+      },
+      "n": 512,
+      "n_board": {
+        "mean": 0.861328125,
+        "median": 1.0,
+        "n": 512
+      },
+      "tier": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 512
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      }
+    },
+    "10": {
+      "actions_this_turn": {
+        "mean": 26.361556064073227,
+        "median": 26.0,
+        "n": 437
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 437
+      },
+      "armor": {
+        "mean": 1.7093821510297482,
+        "median": 0.0,
+        "n": 437
+      },
+      "board_atk": {
+        "mean": 302.95194508009155,
+        "median": 272.0,
+        "n": 437
+      },
+      "board_hp": {
+        "mean": 247.64759725400458,
+        "median": 215.0,
+        "n": 437
+      },
+      "board_stats": {
+        "mean": 550.5995423340961,
+        "median": 483.0,
+        "n": 437
+      },
+      "gold": {
+        "mean": 0.02745995423340961,
+        "median": 0.0,
+        "n": 437
+      },
+      "health": {
+        "mean": 20.929061784897026,
+        "median": 22.0,
+        "n": 437
+      },
+      "n": 437,
+      "n_board": {
+        "mean": 6.805491990846682,
+        "median": 7.0,
+        "n": 437
+      },
+      "tier": {
+        "mean": 2.288329519450801,
+        "median": 2.0,
+        "n": 437
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.02745995423340961,
+        "median": 0.0,
+        "n": 437
+      }
+    },
+    "11": {
+      "actions_this_turn": {
+        "mean": 26.81933842239186,
+        "median": 26.0,
+        "n": 393
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 393
+      },
+      "armor": {
+        "mean": 1.6157760814249365,
+        "median": 0.0,
+        "n": 393
+      },
+      "board_atk": {
+        "mean": 418.15776081424934,
+        "median": 379.0,
+        "n": 393
+      },
+      "board_hp": {
+        "mean": 350.76590330788804,
+        "median": 295.0,
+        "n": 393
+      },
+      "board_stats": {
+        "mean": 768.9236641221374,
+        "median": 667.0,
+        "n": 393
+      },
+      "gold": {
+        "mean": 0.05597964376590331,
+        "median": 0.0,
+        "n": 393
+      },
+      "health": {
+        "mean": 20.440203562340965,
+        "median": 21.0,
+        "n": 393
+      },
+      "n": 393,
+      "n_board": {
+        "mean": 6.8320610687022905,
+        "median": 7.0,
+        "n": 393
+      },
+      "tier": {
+        "mean": 2.5368956743002546,
+        "median": 2.0,
+        "n": 393
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.05597964376590331,
+        "median": 0.0,
+        "n": 393
+      }
+    },
+    "12": {
+      "actions_this_turn": {
+        "mean": 26.54874651810585,
+        "median": 26.0,
+        "n": 359
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 359
+      },
+      "armor": {
+        "mean": 1.50974930362117,
+        "median": 0.0,
+        "n": 359
+      },
+      "board_atk": {
+        "mean": 560.3844011142062,
+        "median": 500.0,
+        "n": 359
+      },
+      "board_hp": {
+        "mean": 480.0974930362117,
+        "median": 411.0,
+        "n": 359
+      },
+      "board_stats": {
+        "mean": 1040.481894150418,
+        "median": 920.0,
+        "n": 359
+      },
+      "gold": {
+        "mean": 0.03064066852367688,
+        "median": 0.0,
+        "n": 359
+      },
+      "health": {
+        "mean": 20.20891364902507,
+        "median": 21.0,
+        "n": 359
+      },
+      "n": 359,
+      "n_board": {
+        "mean": 6.855153203342619,
+        "median": 7.0,
+        "n": 359
+      },
+      "tier": {
+        "mean": 2.8217270194986073,
+        "median": 3.0,
+        "n": 359
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.03064066852367688,
+        "median": 0.0,
+        "n": 359
+      }
+    },
+    "13": {
+      "actions_this_turn": {
+        "mean": 25.525679758308158,
+        "median": 25.0,
+        "n": 331
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 331
+      },
+      "armor": {
+        "mean": 1.353474320241692,
+        "median": 0.0,
+        "n": 331
+      },
+      "board_atk": {
+        "mean": 745.453172205438,
+        "median": 653.0,
+        "n": 331
+      },
+      "board_hp": {
+        "mean": 652.3021148036254,
+        "median": 548.0,
+        "n": 331
+      },
+      "board_stats": {
+        "mean": 1397.7552870090635,
+        "median": 1197.0,
+        "n": 331
+      },
+      "gold": {
+        "mean": 0.09365558912386707,
+        "median": 0.0,
+        "n": 331
+      },
+      "health": {
+        "mean": 19.241691842900302,
+        "median": 21.0,
+        "n": 331
+      },
+      "n": 331,
+      "n_board": {
+        "mean": 6.888217522658611,
+        "median": 7.0,
+        "n": 331
+      },
+      "tier": {
+        "mean": 3.009063444108761,
+        "median": 3.0,
+        "n": 331
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.09365558912386707,
+        "median": 0.0,
+        "n": 331
+      }
+    },
+    "14": {
+      "actions_this_turn": {
+        "mean": 25.2320819112628,
+        "median": 25.0,
+        "n": 293
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 293
+      },
+      "armor": {
+        "mean": 1.21160409556314,
+        "median": 0.0,
+        "n": 293
+      },
+      "board_atk": {
+        "mean": 1021.9726962457338,
+        "median": 804.0,
+        "n": 293
+      },
+      "board_hp": {
+        "mean": 911.1911262798635,
+        "median": 697.0,
+        "n": 293
+      },
+      "board_stats": {
+        "mean": 1933.1638225255972,
+        "median": 1444.0,
+        "n": 293
+      },
+      "gold": {
+        "mean": 0.15699658703071673,
+        "median": 0.0,
+        "n": 293
+      },
+      "health": {
+        "mean": 18.651877133105803,
+        "median": 19.0,
+        "n": 293
+      },
+      "n": 293,
+      "n_board": {
+        "mean": 6.901023890784983,
+        "median": 7.0,
+        "n": 293
+      },
+      "tier": {
+        "mean": 3.1194539249146755,
+        "median": 3.0,
+        "n": 293
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.15699658703071673,
+        "median": 0.0,
+        "n": 293
+      }
+    },
+    "15": {
+      "actions_this_turn": {
+        "mean": 25.03181818181818,
+        "median": 24.0,
+        "n": 220
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 220
+      },
+      "armor": {
+        "mean": 1.1136363636363635,
+        "median": 0.0,
+        "n": 220
+      },
+      "board_atk": {
+        "mean": 1466.331818181818,
+        "median": 996.0,
+        "n": 220
+      },
+      "board_hp": {
+        "mean": 1326.081818181818,
+        "median": 854.5,
+        "n": 220
+      },
+      "board_stats": {
+        "mean": 2792.413636363636,
+        "median": 1809.5,
+        "n": 220
+      },
+      "gold": {
+        "mean": 0.13636363636363635,
+        "median": 0.0,
+        "n": 220
+      },
+      "health": {
+        "mean": 18.65909090909091,
+        "median": 20.0,
+        "n": 220
+      },
+      "n": 220,
+      "n_board": {
+        "mean": 6.913636363636364,
+        "median": 7.0,
+        "n": 220
+      },
+      "tier": {
+        "mean": 3.1863636363636365,
+        "median": 3.0,
+        "n": 220
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.13636363636363635,
+        "median": 0.0,
+        "n": 220
+      }
+    },
+    "2": {
+      "actions_this_turn": {
+        "mean": 8.12890625,
+        "median": 8.0,
+        "n": 512
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 512
+      },
+      "armor": {
+        "mean": 11.83984375,
+        "median": 12.0,
+        "n": 512
+      },
+      "board_atk": {
+        "mean": 5.619140625,
+        "median": 5.0,
+        "n": 512
+      },
+      "board_hp": {
+        "mean": 5.357421875,
+        "median": 5.0,
+        "n": 512
+      },
+      "board_stats": {
+        "mean": 10.9765625,
+        "median": 11.0,
+        "n": 512
+      },
+      "gold": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      },
+      "health": {
+        "mean": 30.4921875,
+        "median": 30.0,
+        "n": 512
+      },
+      "n": 512,
+      "n_board": {
+        "mean": 1.76171875,
+        "median": 2.0,
+        "n": 512
+      },
+      "tier": {
+        "mean": 1.0390625,
+        "median": 1.0,
+        "n": 512
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      }
+    },
+    "3": {
+      "actions_this_turn": {
+        "mean": 10.951171875,
+        "median": 11.0,
+        "n": 512
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 512
+      },
+      "armor": {
+        "mean": 9.4609375,
+        "median": 10.0,
+        "n": 512
+      },
+      "board_atk": {
+        "mean": 12.1328125,
+        "median": 12.0,
+        "n": 512
+      },
+      "board_hp": {
+        "mean": 11.64453125,
+        "median": 11.0,
+        "n": 512
+      },
+      "board_stats": {
+        "mean": 23.77734375,
+        "median": 23.0,
+        "n": 512
+      },
+      "gold": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      },
+      "health": {
+        "mean": 30.451171875,
+        "median": 30.0,
+        "n": 512
+      },
+      "n": 512,
+      "n_board": {
+        "mean": 2.923828125,
+        "median": 3.0,
+        "n": 512
+      },
+      "tier": {
+        "mean": 1.052734375,
+        "median": 1.0,
+        "n": 512
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      }
+    },
+    "4": {
+      "actions_this_turn": {
+        "mean": 11.74609375,
+        "median": 12.0,
+        "n": 512
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 512
+      },
+      "armor": {
+        "mean": 7.5,
+        "median": 8.0,
+        "n": 512
+      },
+      "board_atk": {
+        "mean": 21.666015625,
+        "median": 22.0,
+        "n": 512
+      },
+      "board_hp": {
+        "mean": 19.421875,
+        "median": 19.0,
+        "n": 512
+      },
+      "board_stats": {
+        "mean": 41.087890625,
+        "median": 40.0,
+        "n": 512
+      },
+      "gold": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      },
+      "health": {
+        "mean": 30.3046875,
+        "median": 30.0,
+        "n": 512
+      },
+      "n": 512,
+      "n_board": {
+        "mean": 4.12890625,
+        "median": 4.0,
+        "n": 512
+      },
+      "tier": {
+        "mean": 1.46484375,
+        "median": 1.0,
+        "n": 512
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      }
+    },
+    "5": {
+      "actions_this_turn": {
+        "mean": 16.859375,
+        "median": 16.0,
+        "n": 512
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 512
+      },
+      "armor": {
+        "mean": 4.228515625,
+        "median": 3.0,
+        "n": 512
+      },
+      "board_atk": {
+        "mean": 40.802734375,
+        "median": 39.0,
+        "n": 512
+      },
+      "board_hp": {
+        "mean": 32.978515625,
+        "median": 32.0,
+        "n": 512
+      },
+      "board_stats": {
+        "mean": 73.78125,
+        "median": 73.0,
+        "n": 512
+      },
+      "gold": {
+        "mean": 0.001953125,
+        "median": 0.0,
+        "n": 512
+      },
+      "health": {
+        "mean": 29.203125,
+        "median": 30.0,
+        "n": 512
+      },
+      "n": 512,
+      "n_board": {
+        "mean": 5.48828125,
+        "median": 5.0,
+        "n": 512
+      },
+      "tier": {
+        "mean": 1.791015625,
+        "median": 2.0,
+        "n": 512
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.001953125,
+        "median": 0.0,
+        "n": 512
+      }
+    },
+    "6": {
+      "actions_this_turn": {
+        "mean": 21.060546875,
+        "median": 21.0,
+        "n": 512
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 512
+      },
+      "armor": {
+        "mean": 3.306640625,
+        "median": 0.0,
+        "n": 512
+      },
+      "board_atk": {
+        "mean": 65.919921875,
+        "median": 61.5,
+        "n": 512
+      },
+      "board_hp": {
+        "mean": 51.87109375,
+        "median": 50.0,
+        "n": 512
+      },
+      "board_stats": {
+        "mean": 117.791015625,
+        "median": 114.0,
+        "n": 512
+      },
+      "gold": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      },
+      "health": {
+        "mean": 27.56640625,
+        "median": 30.0,
+        "n": 512
+      },
+      "n": 512,
+      "n_board": {
+        "mean": 5.96875,
+        "median": 6.0,
+        "n": 512
+      },
+      "tier": {
+        "mean": 2.142578125,
+        "median": 2.0,
+        "n": 512
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      }
+    },
+    "7": {
+      "actions_this_turn": {
+        "mean": 23.181640625,
+        "median": 23.0,
+        "n": 512
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 512
+      },
+      "armor": {
+        "mean": 2.568359375,
+        "median": 0.0,
+        "n": 512
+      },
+      "board_atk": {
+        "mean": 100.20703125,
+        "median": 91.0,
+        "n": 512
+      },
+      "board_hp": {
+        "mean": 79.091796875,
+        "median": 74.0,
+        "n": 512
+      },
+      "board_stats": {
+        "mean": 179.298828125,
+        "median": 168.0,
+        "n": 512
+      },
+      "gold": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      },
+      "health": {
+        "mean": 25.3203125,
+        "median": 28.0,
+        "n": 512
+      },
+      "n": 512,
+      "n_board": {
+        "mean": 6.259765625,
+        "median": 7.0,
+        "n": 512
+      },
+      "tier": {
+        "mean": 2.203125,
+        "median": 2.0,
+        "n": 512
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.0,
+        "median": 0.0,
+        "n": 512
+      }
+    },
+    "8": {
+      "actions_this_turn": {
+        "mean": 25.78543307086614,
+        "median": 25.0,
+        "n": 508
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 508
+      },
+      "armor": {
+        "mean": 2.143700787401575,
+        "median": 0.0,
+        "n": 508
+      },
+      "board_atk": {
+        "mean": 141.76377952755905,
+        "median": 128.0,
+        "n": 508
+      },
+      "board_hp": {
+        "mean": 112.06692913385827,
+        "median": 104.5,
+        "n": 508
+      },
+      "board_stats": {
+        "mean": 253.83070866141733,
+        "median": 235.5,
+        "n": 508
+      },
+      "gold": {
+        "mean": 0.001968503937007874,
+        "median": 0.0,
+        "n": 508
+      },
+      "health": {
+        "mean": 23.47047244094488,
+        "median": 25.0,
+        "n": 508
+      },
+      "n": 508,
+      "n_board": {
+        "mean": 6.4763779527559056,
+        "median": 7.0,
+        "n": 508
+      },
+      "tier": {
+        "mean": 2.2244094488188977,
+        "median": 2.0,
+        "n": 508
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.001968503937007874,
+        "median": 0.0,
+        "n": 508
+      }
+    },
+    "9": {
+      "actions_this_turn": {
+        "mean": 25.01716738197425,
+        "median": 24.0,
+        "n": 466
+      },
+      "alive": {
+        "mean": 1.0,
+        "median": 1.0,
+        "n": 466
+      },
+      "armor": {
+        "mean": 1.9656652360515021,
+        "median": 0.0,
+        "n": 466
+      },
+      "board_atk": {
+        "mean": 210.58798283261802,
+        "median": 190.5,
+        "n": 466
+      },
+      "board_hp": {
+        "mean": 169.94849785407726,
+        "median": 152.0,
+        "n": 466
+      },
+      "board_stats": {
+        "mean": 380.53648068669526,
+        "median": 343.5,
+        "n": 466
+      },
+      "gold": {
+        "mean": 0.004291845493562232,
+        "median": 0.0,
+        "n": 466
+      },
+      "health": {
+        "mean": 22.2274678111588,
+        "median": 24.0,
+        "n": 466
+      },
+      "n": 466,
+      "n_board": {
+        "mean": 6.708154506437769,
+        "median": 7.0,
+        "n": 466
+      },
+      "tier": {
+        "mean": 2.2682403433476397,
+        "median": 2.0,
+        "n": 466
+      },
+      "unspent_gold_at_end": {
+        "mean": 0.004291845493562232,
+        "median": 0.0,
+        "n": 466
+      }
+    }
+  },
+  "fuse": {
+    "forced_end_turns": 0,
+    "library_stall": 0,
+    "max_wave_steps": 0,
+    "rejected": 0,
+    "sim_guard": 0,
+    "zero_mask": 0
+  },
+  "inject_fail": 0,
+  "library": {
+    "library": "R1-v0",
+    "n_entries": 39920,
+    "sim_version": "37.0.2.256589",
+    "source": "engine_bots",
+    "split": "exam"
+  },
+  "library_sigma": 0.25,
+  "manifest": {
+    "created_at": "2026-12-05T09:06:48.680262+00:00",
+    "extra": {
+      "curve_source": "sim_bot_relative",
+      "decoding": "greedy",
+      "n_games": 512,
+      "tier": "T3"
+    },
+    "git_commit": "513cb9527c291f7206bfb882fe1f02606e71b0b5",
+    "git_dirty": false,
+    "hostname_hash": "055bc6e561ce",
+    "kind": "eval_r1",
+    "model_cfg": {
+      "cancel_cap": 2,
+      "d_ff": 1536,
+      "d_model": 384,
+      "dropout": 0.0,
+      "factored": true,
+      "move_cap": 6,
+      "n_heads": 8,
+      "n_layers": 8,
+      "no_refreeze": true,
+      "text_emb_dim": 384,
+      "use_text_emb": true
+    },
+    "n_gpus": 1,
+    "seedset": 30000,
+    "sim_catalog_sha256": "6a8a857d87263ee05abc63b42aaf7dfad5045ec67f37c2018509b96877e68e9a",
+    "sim_source_hash": "aabaff19d45b25ea",
+    "sim_version": "37.0.2.256589",
+    "text_emb": {
+      "coverage": 0.0,
+      "effective": "zero",
+      "nonzero_rows": 0,
+      "rows": 3984,
+      "sha256": "9059d5ee092c539657e7995ed8f4f0ebddccf63124a5d445575060dd3211d870"
+    },
+    "train_cfg": null
+  },
+  "n": 512,
+  "scale": {
+    "frac_in_0.5_2": 0.9989239159676196,
+    "n": 40889
+  },
+  "seedset": 30000,
+  "tier": "T3",
+  "timing": {
+    "env_step_s": 6.761830909177661,
+    "inject_calls": 6885,
+    "inject_ms_mean": 13.512516524250428,
+    "inject_s": 93.0336762694642,
+    "scale_in": 40845,
+    "scale_n": 40889,
+    "sec_per_game": 0.34669083491371566,
+    "wall_s": 177.50570747582242
+  },
+  "top1": {
+    "hi": 0.42564036943444367,
+    "k": 196,
+    "lo": 0.34173001550060694,
+    "n": 512,
+    "rate": 0.3828125
+  },
+  "top4": {
+    "hi": 0.6525720253632787,
+    "k": 313,
+    "lo": 0.568426108948423,
+    "n": 512,
+    "rate": 0.611328125
+  },
+  "truncated": 0
+}

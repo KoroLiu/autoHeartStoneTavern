@@ -64,4 +64,6 @@ results/stage2a_baselines/
 
 ## 状态
 
-- 当前为目录骨架与协议说明；待 node01 按 `docs/runbooks/stage2a-node01.md` 步骤 ⑥ 到 ⑧ 完成正式复评与剖析并回传 VPS 后，拉取汇总 JSON 入库并同步更新 `docs/EXPERIMENT_LOG.md`。
+- **已入库（2026-12-05）**：共 59 份小汇总 JSON（合计约 855 KiB），大明细 `*.jsonl` 与 `trace.json` 保留在 VPS 与 `<LOCAL_DATA_ROOT>/runs/`。
+- **零偏差校验通过**：`S-200`（`0.373879032706`）与 `L-600`（`0.325330390360`）在 R2 `network` 口径下的 `decision_accuracy` 与 Stage 1 归档 `results/*/eval.json` 差值均为 `0.00e+00`，全部 20,480 局 R1 与 256 桌 R3 零截断、零注入失败、零回退作答。
+- 完整基线表（含样本量、95% 置信区间与 2 卡剖析数据）已写入 `docs/EXPERIMENT_LOG.md` Section 5。
