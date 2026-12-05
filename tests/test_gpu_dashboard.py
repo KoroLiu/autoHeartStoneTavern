@@ -355,6 +355,13 @@ def test_select_task_gpu_ids_all_priorities(impl_name):
     two_idle = [{**s, "gpus": s["gpus"][:2]} for s in all_idle]
     assert selector([], two_idle, world_size=4, status_reason="") == []
 
+    # Round 2 #3: observed <= world_size with 1 active + 1 idle -> returns ONLY the active card
+    mixed_two = [
+        {**s, "gpus": [g for g in s["gpus"] if g["id"] in (2, 4)]}
+        for s in _make_8gpu_resource_samples(active_ids=(4,), foreign_ids=())
+    ]
+    assert selector([], mixed_two, world_size=4, status_reason="") == [4]
+
 
 # ---------------------------------------------------------------------------
 # 3. dashboard.py summary & rendering
@@ -499,7 +506,10 @@ def test_codex_p1_regressions_receiver_and_dashboard(tmp_path):
         '{"iteration": NaN, "wall_time_s": 1700000020.0, "elapsed_s": 20.0, "world_size": 4, '
         '"resources": {"gpus": [{"id": 4, "util_mean": Infinity, "util_max": 90.0, "mem_used_mb_mean": 8000.0}]}}'
     )
-    (bad_dir / "metrics.jsonl").write_text(bad_metric_line + "\n" + bad_metric_line2 + "\n", encoding="utf-8")
+    bad_metric_line3 = '{"iteration": 3, "resources": {"gpus": 1}}'
+    (bad_dir / "metrics.jsonl").write_text(
+        bad_metric_line + "\n" + bad_metric_line2 + "\n" + bad_metric_line3 + "\n", encoding="utf-8"
+    )
     doc_bad, summary_bad = dashboard.render_dashboard_html(bad_dir)
     assert summary_bad["gpu_ids"] == [4]
     assert 'data-gpu-id="4"' in doc_bad
@@ -508,7 +518,9 @@ def test_codex_p1_regressions_receiver_and_dashboard(tmp_path):
         json.dumps({"run_name": run_bad, "iteration": None, "elapsed_s": None, "world_size": 4, "received_at": 1796472510.0}),
         encoding="utf-8",
     )
-    (data_dir / f"{run_bad}.metrics.jsonl").write_text(bad_metric_line + "\n" + bad_metric_line2 + "\n", encoding="utf-8")
+    (data_dir / f"{run_bad}.metrics.jsonl").write_text(
+        bad_metric_line + "\n" + bad_metric_line2 + "\n" + bad_metric_line3 + "\n", encoding="utf-8"
+    )
     (data_dir / f"{run_bad}.html").write_text(
         '<!doctype html><html><head></head><body><section class="grid"></section></body></html>',
         encoding="utf-8",
@@ -527,12 +539,14 @@ def test_codex_p1_regressions_receiver_and_dashboard(tmp_path):
     assert [int(x["t"] - 1700000000.0) for x in tail] == [195, 196, 197, 198, 199]
 
     # P1 #7: Run legitimately named `trial.gpu` is NOT shadowed at `/runs/trial.gpu.html`,
-    # and its GPU page works at `/runs/trial.gpu/gpu.html`
+    # its GPU page works at `/runs/trial.gpu/gpu.html`, and when `trial` coexists its GPU link uses `/runs/trial/gpu.html`
     (data_dir / "trial.gpu.html").write_text("<html><body>TRIAL_GPU_DASHBOARD</body></html>", encoding="utf-8")
     (data_dir / "trial.gpu.json").write_text(
         json.dumps({"run_name": "trial.gpu", "status": "running", "received_at": 1796472520.0}),
         encoding="utf-8",
     )
+    assert receiver._gpu_page_href("trial", "?key=vk", data_dir=data_dir) == "/runs/trial/gpu.html?key=vk"
+    assert receiver._gpu_page_href(run_move, "?key=vk", data_dir=data_dir) == f"/runs/{run_move}.gpu.html?key=vk"
     srv = receiver.create_server("127.0.0.1", 0, data_dir, upload_token="up", view_token="vk")
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)

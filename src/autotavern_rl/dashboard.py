@@ -237,6 +237,15 @@ def _as_gpu_id(val: Any) -> int | None:
         return None
 
 
+def _gpu_list(obj: Any) -> list[dict[str, Any]]:
+    if not isinstance(obj, dict):
+        return []
+    raw = obj.get("gpus")
+    if not isinstance(raw, list):
+        return []
+    return [g for g in raw if isinstance(g, dict)]
+
+
 def _parse_status_reason_gpu_ids(status_reason: str) -> list[int]:
     if not status_reason:
         return []
@@ -282,11 +291,7 @@ def select_task_gpu_ids(
         )
 
     for s in r_samples:
-        if not isinstance(s, dict):
-            continue
-        for g in s.get("gpus") or ():
-            if not isinstance(g, dict):
-                continue
+        for g in _gpu_list(s):
             gid = _as_gpu_id(g.get("id"))
             if gid is None:
                 continue
@@ -305,12 +310,7 @@ def select_task_gpu_ids(
     for r in m_rows:
         if not isinstance(r, dict):
             continue
-        res = r.get("resources")
-        if not isinstance(res, dict):
-            continue
-        for g in res.get("gpus") or ():
-            if not isinstance(g, dict):
-                continue
+        for g in _gpu_list(r.get("resources")):
             gid = _as_gpu_id(g.get("id"))
             if gid is None:
                 continue
@@ -360,16 +360,13 @@ def select_task_gpu_ids(
         st = stats[gid]
         return st["max_mem_used_mb"] >= 1024.0 or st["max_util"] > 1.0
 
-    # Priority 3: telemetry already filtered to <= world_size GPUs (require activity so all-idle CPU hosts return [])
-    if eff_ws is not None and len(observed) <= eff_ws:
-        if any(_is_active(g) for g in observed):
-            return sorted(observed)
-        return []
-
-    # Priority 4: score fallback strictly excluding foreign-user and idle GPUs (never pads)
+    # Priority 3 & 4: without explicit allocation/status_reason, apply uniform per-card
+    # active & non-foreign filter so idle or foreign cards are never mixed in.
     eligible = [g for g in observed if stats[g]["max_foreign_pids"] == 0.0 and _is_active(g)]
     if not eligible:
         return []
+    if eff_ws is not None and len(eligible) <= eff_ws:
+        return sorted(eligible)
 
     def _gpu_score(gid: int) -> tuple[bool, float, int]:
         st = stats[gid]
@@ -410,9 +407,7 @@ def _compute_gpu_summary(
     # Prefer recent 10s resource samples (last 6 samples ~ 60s to smooth rollout/update sawtooth)
     matched_samples: list[list[dict[str, Any]]] = []
     for s in resource_samples:
-        if not isinstance(s, dict):
-            continue
-        gs = [g for g in (s.get("gpus") or ()) if isinstance(g, dict) and _as_gpu_id(g.get("id")) in wanted]
+        gs = [g for g in _gpu_list(s) if _as_gpu_id(g.get("id")) in wanted]
         if gs:
             matched_samples.append(gs)
 
@@ -437,9 +432,7 @@ def _compute_gpu_summary(
     # Fallback to latest metrics row containing resources.gpus
     for r in reversed(metrics_rows):
         res = r.get("resources") if isinstance(r, dict) else None
-        if not isinstance(res, dict):
-            continue
-        gs = [g for g in (res.get("gpus") or ()) if isinstance(g, dict) and _as_gpu_id(g.get("id")) in wanted]
+        gs = [g for g in _gpu_list(res) if _as_gpu_id(g.get("id")) in wanted]
         if not gs:
             continue
         u_mean = [float(g["util_mean"]) for g in gs if _is_finite(g.get("util_mean"))]
@@ -602,9 +595,7 @@ def _svg_gpu_waveform(
         if not isinstance(s, dict) or not _is_finite(s.get("t")):
             continue
         gpu_map: dict[int, float] = {}
-        for g in s.get("gpus") or ():
-            if not isinstance(g, dict):
-                continue
+        for g in _gpu_list(s):
             gid = _as_gpu_id(g.get("id"))
             if gid in wanted and _is_finite(g.get("util")):
                 gpu_map[gid] = float(g["util"])
@@ -706,11 +697,7 @@ def _render_gpu_monitor_section(
     # Collect per-GPU recent 10s samples and latest metrics fallback
     per_gpu_res: dict[int, list[dict[str, Any]]] = {gid: [] for gid in task_gpu_ids}
     for s in resource_samples[-180:]:
-        if not isinstance(s, dict):
-            continue
-        for g in s.get("gpus") or ():
-            if not isinstance(g, dict):
-                continue
+        for g in _gpu_list(s):
             gid = _as_gpu_id(g.get("id"))
             if gid in per_gpu_res:
                 per_gpu_res[gid].append(g)
@@ -718,11 +705,7 @@ def _render_gpu_monitor_section(
     latest_met_gpu: dict[int, dict[str, Any]] = {}
     for r in reversed(metrics_rows):
         res = r.get("resources") if isinstance(r, dict) else None
-        if not isinstance(res, dict):
-            continue
-        for g in res.get("gpus") or ():
-            if not isinstance(g, dict):
-                continue
+        for g in _gpu_list(res):
             gid = _as_gpu_id(g.get("id"))
             if gid in wanted and gid not in latest_met_gpu:
                 latest_met_gpu[gid] = g
@@ -894,9 +877,7 @@ def _render_gpu_monitor_section(
     it_t_max: list[float | None] = []
     for idx, r in enumerate(metrics_rows):
         res = r.get("resources") if isinstance(r, dict) else None
-        if not isinstance(res, dict):
-            continue
-        gs = [g for g in (res.get("gpus") or ()) if isinstance(g, dict) and _as_gpu_id(g.get("id")) in wanted]
+        gs = [g for g in _gpu_list(res) if _as_gpu_id(g.get("id")) in wanted]
         if not gs:
             continue
         iter_xs.append(float(r["iteration"]) if _is_finite(r.get("iteration")) else float(idx + 1))
