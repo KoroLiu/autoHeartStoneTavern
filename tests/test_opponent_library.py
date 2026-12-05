@@ -234,3 +234,52 @@ def test_stall_fuse_works_with_float_turn_keys():  # Codex R1 #3: the loop passe
     ctl = LibrarySeatController({3: [_entry()]}, curve={3: 40.0}, sigma=0.0, seed=0)
     assert not any(ctl.tick(turn=0.25) for _ in range(200))
     assert ctl.tick(turn=0.25) is True
+
+
+# ---------------------------------------------------------------- relative ladder (architecture review 2026-12-05)
+from autotavern_rl.opponent_library import RELATIVE_CURVE_SOURCE, main as library_main, relative_ladder_curves  # noqa: E402
+
+
+def _stats_entry(turn: int, bs: int, seed: int = 1) -> dict:
+    e = _entry(board_stats=max(bs, 4), seed=seed, turn=turn)
+    e["board_stats"] = bs
+    return e
+
+
+def test_relative_ladder_base_is_per_turn_median_times_ratios():
+    ents = [_stats_entry(3, v) for v in (10, 20, 90)] + [_stats_entry(4, v) for v in (5, 7)]
+    lad = relative_ladder_curves(ents, max_turn=4)
+    assert lad["curve_source"] == RELATIVE_CURVE_SOURCE == "sim_bot_relative"
+    assert lad["ratios"] == [1.0, 1.5, 2.25, 3.375]
+    assert lad["base"][3] == 20.0 and lad["base"][4] == 6.0
+    assert lad["curves"]["T1"][3] == 20.0 and lad["curves"]["T4"][3] == pytest.approx(20.0 * 3.375)
+    assert lad["curves"]["T2"][4] == pytest.approx(9.0)
+    assert sorted(lad["curves"]["T3"]) == [1, 2, 3, 4]  # turns without entries are filled
+    assert lad["sim_version"].startswith("37.0.2")
+
+
+def test_relative_ladder_is_monotone_and_reproducible(real_entries):
+    a = relative_ladder_curves(real_entries)
+    b = relative_ladder_curves(list(reversed(real_entries)))
+    assert a == b
+    for t in range(1, 16):
+        vals = [a["curves"][tier][t] for tier in ("T1", "T2", "T3", "T4")]
+        assert all(x < y for x, y in zip(vals, vals[1:]))
+
+
+def test_relative_ladder_rejects_non_increasing_ratios():
+    with pytest.raises(ValueError):
+        relative_ladder_curves([_stats_entry(3, 10)], ratios=(1.0, 1.0, 2.0, 3.0))
+
+
+def test_cli_emits_relative_curves_with_library_hashes(tmp_path):
+    out = tmp_path / "curves_rel.json"
+    library_main(["--games", "2", "--threads", "1", "--out-dir", str(tmp_path / "lib"), "--emit-relative-curves", str(out)])
+    obj = json.loads(out.read_text(encoding="utf-8"))
+    assert obj["curve_source"] == "sim_bot_relative" and obj["ratios"] == [1.0, 1.5, 2.25, 3.375]
+    assert set(obj["library_sha256"]) == {"r1v0_train.jsonl.gz", "r1v0_exam.jsonl.gz"}
+    assert set(obj["curves"]) == {"T1", "T2", "T3", "T4"} and "1" in obj["base"]
+    # curves-only mode re-derives the same ladder from the saved library
+    out2 = tmp_path / "again.json"
+    library_main(["--out-dir", str(tmp_path / "lib"), "--curves-only", "--emit-relative-curves", str(out2)])
+    assert json.loads(out2.read_text(encoding="utf-8"))["curves"] == obj["curves"]

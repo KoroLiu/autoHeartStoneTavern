@@ -23,7 +23,6 @@ from autotavern_rl.action_filter import F_TURN, ActionFilter
 from autotavern_rl.diagnose import TurnStatsAccumulator, turn_snapshot
 from autotavern_rl.env_runner import build_env_config
 from autotavern_rl.eval_bench import EvalInterrupted  # noqa: F401  (re-exported for callers)
-from autotavern_rl.firestone_curves import CURVE_SOURCE
 from autotavern_rl.model import EntityTransformerPolicy
 from autotavern_rl.obs_adapter import ObsAdapter
 from autotavern_rl.opponent_library import LibrarySeatController, group_by_turn, load_library
@@ -261,7 +260,7 @@ def evaluate_r1(
     device: torch.device = torch.device("cpu"),
     threads: int = 8,
     out_games: Path | None = None,
-    curve_source: str = CURVE_SOURCE,
+    curve_source: str | None = None,
     max_wave_steps: int = 6000,
     max_consecutive_rejected: int = 10,
     k_offset: int = 0,
@@ -283,6 +282,8 @@ def evaluate_r1(
     if tier != "T0":
         if library_path is None or curves is None or tier not in curves:
             raise ValueError(f"tier {tier} needs an exam library and a curve for {tier}")
+        if not curve_source:
+            raise ValueError("library tiers need curve_source (where the target curve came from) for the report")
         entries, lib_meta = load_library(Path(library_path))
         if lib_meta.get("split") != "exam":
             raise ValueError(f"R1 must use the exam library split, got split={lib_meta.get('split')!r}")
@@ -299,6 +300,7 @@ def evaluate_r1(
     placement = np.zeros(int(n_games), dtype=np.int64)
     truncated = np.zeros(int(n_games), dtype=bool)
     inject_fail = 0
+    scale_n = scale_in = 0
     deterministic = decoding == "greedy"
     t_start = time.perf_counter()
 
@@ -332,6 +334,9 @@ def evaluate_r1(
                 truncated[ks] = loop.truncated
                 if ctls is not None:
                     inject_fail += sum(c.inject_fail for c in ctls)
+                    for c in ctls:
+                        scale_n += c.scale_n
+                        scale_in += c.scale_in_half_to_two
     finally:
         if was_training:
             raw_model.train()
@@ -355,6 +360,7 @@ def evaluate_r1(
     head = {
         "tier": tier,
         "decoding": decoding,
+        "curve_source": curve_source if tier != "T0" else None,
         "seedset": int(seedset),
         "library": library_info,
         "library_sigma": LIBRARY_SIGMA if tier != "T0" else None,
@@ -374,6 +380,8 @@ def evaluate_r1(
         ),
     }
     timing_out = {
+        "scale_n": scale_n,
+        "scale_in": scale_in,
         "wall_s": wall,
         "env_step_s": timing["env_step_s"],
         "inject_s": timing["inject_s"],
@@ -411,6 +419,10 @@ def _summarize(
         "fuse": dict(fuse),
         "diag": {str(t): v for t, v in diag.summary().items()},
         "diag_state": diag.state_dict(),
+        "scale": {
+            "n": int(timing.get("scale_n", 0)),
+            "frac_in_0.5_2": float(timing.get("scale_in", 0)) / max(1, int(timing.get("scale_n", 0))),
+        },
         "timing": {
             **dict(timing),
             "sec_per_game": float(timing["wall_s"]) / max(1, n),
@@ -426,14 +438,14 @@ def merge_r1(parts: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any
         raise ValueError("no parts to merge")
     diag = TurnStatsAccumulator()
     fuse = {k: 0 for k in _FUSE_KEYS}
-    timing = {"wall_s": 0.0, "env_step_s": 0.0, "inject_s": 0.0, "inject_calls": 0}
+    timing = {"scale_n": 0, "scale_in": 0, "wall_s": 0.0, "env_step_s": 0.0, "inject_s": 0.0, "inject_calls": 0}
     for p in parts:
         diag.merge_state(p["diag_state"])
         for k in fuse:
             fuse[k] += int(p["fuse"].get(k, 0))
         for k in timing:
             timing[k] += p["timing"][k]
-    head = {k: parts[0][k] for k in ("tier", "decoding", "seedset", "library", "library_sigma", "manifest")}
+    head = {k: parts[0][k] for k in ("tier", "decoding", "curve_source", "seedset", "library", "library_sigma", "manifest")}
     rows = sorted(rows, key=lambda r: int(r["k"]))
     ks = [int(r["k"]) for r in rows]
     if len(set(ks)) != len(ks):

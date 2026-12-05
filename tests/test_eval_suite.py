@@ -71,9 +71,9 @@ def suite_inputs(tmp_path_factory, tiny_model_cfg, tiny_adapter, static_meta_tab
     lib = d / "exam.jsonl.gz"
     save_library(lib, collect_entries(n_games=3, seed_base=7_300_000, threads=1), {"split": "exam"})
     curves = d / "curves.json"
-    curves.write_text(
-        json.dumps({"curve_source": "37.2", "curves": {"T1": {str(t): 12.0 * t for t in range(1, 16)}}}), encoding="utf-8"
-    )
+    from autotavern_rl.opponent_library import load_library, relative_ladder_curves, write_relative_curves
+
+    write_relative_curves(curves, relative_ladder_curves(load_library(lib)[0]), [lib])
     return {"cand": cand, "pool": pool, "lib": lib, "curves": curves}
 
 
@@ -114,6 +114,8 @@ def test_suite_smoke_writes_all_outputs(suite_inputs, tmp_path, bench_root):
     assert summ["status"] == "complete" and set(summ["completed"]) == {"r1_T0_sample", "r1_T1_sample", "r2_network", "r3"}
     r1 = json.loads((d / "r1_T1_sample.json").read_text(encoding="utf-8"))
     assert r1["n"] == 16 and r1["decoding"] == "sample" and "diag_state" not in r1
+    assert r1["curve_source"] == "sim_bot_relative" == r1["manifest"]["extra"]["curve_source"]
+    assert json.loads((d / "r1_T0_sample.json").read_text(encoding="utf-8"))["curve_source"] is None
     games = [json.loads(x) for x in (d / "r1_T1_sample_games.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [g["k"] for g in games] == list(range(16))
     r3 = json.loads((d / "r3.json").read_text(encoding="utf-8"))
@@ -364,3 +366,11 @@ def test_progress_keeps_records_after_a_bad_middle_line(tmp_path):  # R2 #5
     p.write_text('{"id": "a"}\ngarbage\n{"id": "b"}\n{"id": "c"', encoding="utf-8")
     assert [r["id"] for r in eval_suite._load_progress(p)] == ["a", "b"]
     assert p.read_text(encoding="utf-8") == '{"id": "a"}\ngarbage\n{"id": "b"}\n'
+
+
+def test_curves_file_without_curve_source_is_refused(suite_inputs, tmp_path, bench_root):
+    bad = tmp_path / "c.json"
+    bad.write_text(json.dumps({"curves": {"T1": {"1": 5.0}}}), encoding="utf-8")
+    argv = _argv({**suite_inputs, "curves": bad}, tmp_path / "out", bench_root)
+    with pytest.raises(SystemExit, match="curve_source"):
+        eval_suite.main(argv)

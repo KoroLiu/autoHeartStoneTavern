@@ -152,6 +152,8 @@ class _Suite:
             obj = json.loads(raw)
             self.curves = {t: {int(k): float(v) for k, v in c.items()} for t, c in obj["curves"].items()}
             self.curve_meta = {k: v for k, v in obj.items() if k != "curves"}
+            if not self.curve_meta.get("curve_source"):
+                raise SystemExit("eval_suite: the --curves file has no curve_source; reports must name it")
         self.library_sha = _sha256(Path(args.library)) if args.library else None
         self.bench_sha = self._bench_sha() if args.r2 else None
         self.pool = _pool_paths(args.r3_pool)
@@ -239,7 +241,7 @@ class _Suite:
                     device=self.device,
                     threads=a.threads,
                     out_games=pg,
-                    curve_source=self.curve_meta.get("curve_source") or "37.2",
+                    curve_source=self.curve_meta.get("curve_source"),
                     k_offset=k0,
                     should_stop=self.stop.is_set,
                     condition=f"lib:{(self.library_sha or '-')[:12]}/curves:{(self.curves_sha or '-')[:12]}"

@@ -27,6 +27,8 @@ import taverngym
 
 from autotavern_rl.action_filter import F_TURN
 from autotavern_rl.env_runner import build_env_config
+from autotavern_rl.firestone_curves import _fill_log_linear
+from autotavern_rl.provenance import write_manifest
 
 LibraryEntry = TypedDict(
     "LibraryEntry",
@@ -45,7 +47,10 @@ SCALED_FIELDS = ("atk", "hp", "max_hp", "peak_atk", "peak_hp")
 SCALE_MIN, SCALE_MAX = 1.0 / 50.0, 50.0
 DEFAULT_COLLECT_SEED_BASE = 7_000_000  # disjoint from the SELECT/ACCEPT/SMOKE seed sets
 MAX_STALL_STEPS = 200  # Review Focus 1: library actions without turn progress before truncation
-_SINK_HEALTH = 1_000_000  # collection-only: keeps the single controlled (non-sampled) seat alive
+_SINK_HEALTH = 1_000_000
+RELATIVE_CURVE_SOURCE = "sim_bot_relative"
+DEFAULT_LADDER_RATIOS = (1.0, 1.5, 2.25, 3.375)  # T1..T4 = bot median x ratio (architecture review 2026-12-05)
+_TIER_NAMES = ("T1", "T2", "T3", "T4")  # collection-only: keeps the single controlled (non-sampled) seat alive
 
 
 def _board_stats(board: Sequence[Mapping[str, Any]]) -> int:
@@ -192,9 +197,11 @@ class LibrarySeatController:
         self.max_stall_steps = int(max_stall_steps)
         self.inject_fail = 0
         self.inject_calls = 0
+        self.scale_n = 0  # injected boards, and how many of them needed a scale within [0.5, 2]
+        self.scale_in_half_to_two = 0
         self._stall_turn: float | None = None
         self._stall_steps = 0
-        self._pre_injection: dict[int, str] = {}
+        self._pre_injection: dict[int, tuple[str, int, int]] = {}
 
     @staticmethod
     def _nearest_key(keys: Sequence[int], turn: int) -> int:
@@ -265,16 +272,22 @@ class LibrarySeatController:
                     f"({exc2}); the game state is unknown"
                 ) from exc2
             return {**info, "injected": False}
-        self._pre_injection = {int(slot): raw}
+        n_in = sum(1 for x in info["scales"] if 0.5 <= x <= 2.0)
+        self._pre_injection = {int(slot): (raw, len(info["scales"]), n_in)}
+        self.scale_n += len(info["scales"])
+        self.scale_in_half_to_two += n_in
         info["injected"] = True
         return info
 
     def revert(self, env: Any, slot: int) -> None:
         """Undo the last injection of game `slot` (e.g. it left a ready seat with no legal action)."""
-        raw = self._pre_injection.pop(int(slot), None)
-        if raw is not None:
+        prev = self._pre_injection.pop(int(slot), None)
+        if prev is not None:
+            raw, n, n_in = prev
             env.load(int(slot), raw)
             self.inject_fail += 1
+            self.scale_n -= n
+            self.scale_in_half_to_two -= n_in
 
     def act(self, mask_row: np.ndarray) -> int:
         """End the turn when legal; otherwise resolve the pending choice with the first legal action."""
@@ -293,6 +306,46 @@ class LibrarySeatController:
             return False
         self._stall_steps += 1
         return self._stall_steps > self.max_stall_steps
+
+
+def relative_ladder_curves(
+    entries: Sequence[LibraryEntry], ratios: Sequence[float] = DEFAULT_LADDER_RATIOS, max_turn: int = 15
+) -> dict[str, Any]:
+    """R1-v0 tier curves relative to engine-bot strength.
+
+    base[t] = median `board_stats` of all bot entries at turn t (pass train AND exam entries: the base
+    only describes bot strength, it is not an exam question); T_i = base x ratios[i]. Turns without
+    entries are filled log-linearly. Replaces the Firestone 37.2 curves for tiering, which do not
+    separate the MMR brackets (new-season reset + survivorship).
+    """
+    r = [float(x) for x in ratios]
+    if len(r) != len(_TIER_NAMES) or r[0] <= 0 or any(b <= a for a, b in zip(r, r[1:])):
+        raise ValueError(f"ratios must be {len(_TIER_NAMES)} positive, strictly increasing numbers, got {ratios}")
+    by_turn: dict[int, list[int]] = defaultdict(list)
+    for e in entries:
+        if 1 <= int(e["turn"]) <= max_turn and int(e["board_stats"]) > 0:
+            by_turn[int(e["turn"])].append(int(e["board_stats"]))
+    base = _fill_log_linear({t: float(np.median(v)) for t, v in by_turn.items()}, max_turn)
+    return {
+        "curve_source": RELATIVE_CURVE_SOURCE,
+        "ratios": r,
+        "base": base,
+        "n_by_turn": {t: len(by_turn.get(t, [])) for t in range(1, max_turn + 1)},
+        "sim_version": taverngym.game_version(),
+        "curves": {tier: {t: base[t] * k for t in base} for tier, k in zip(_TIER_NAMES, r)},
+    }
+
+
+def write_relative_curves(out: Path, ladder: Mapping[str, Any], library_paths: Sequence[Path]) -> None:
+    """Same top-level shape as the Firestone curves file (`curves` + metadata), plus library digests."""
+    payload = {
+        **{k: v for k, v in ladder.items() if k not in ("base", "curves", "n_by_turn")},
+        "base": {str(t): float(v) for t, v in sorted(ladder["base"].items())},
+        "n_by_turn": {str(t): int(v) for t, v in sorted(ladder["n_by_turn"].items())},
+        "library_sha256": {Path(p).name: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in library_paths},
+        "curves": {tier: {str(t): float(v) for t, v in sorted(c.items())} for tier, c in ladder["curves"].items()},
+    }
+    write_manifest(out, payload)
 
 
 def save_library(path: Path, entries: Sequence[LibraryEntry], meta: Mapping[str, Any]) -> None:
@@ -335,11 +388,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-turn", type=int, default=15)
     ap.add_argument("--exam-frac", type=float, default=0.2)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--emit-relative-curves", default=None, help="Also write the R1-v0 bot-relative tier curves here")
+    ap.add_argument("--curves-only", action="store_true", help="Skip collection; derive curves from the library in --out-dir")
     args = ap.parse_args(argv)
+
+    out = Path(args.out_dir)
+    paths = [out / "r1v0_train.jsonl.gz", out / "r1v0_exam.jsonl.gz"]
+    if args.curves_only:
+        if not args.emit_relative_curves:
+            raise SystemExit("--curves-only needs --emit-relative-curves")
+        entries = [e for p in paths for e in load_library(p)[0]]
+        _emit_curves(Path(args.emit_relative_curves), entries, paths, args.max_turn)
+        return 0
 
     entries = collect_entries(args.games, args.seed_base, threads=args.threads, max_turn=args.max_turn)
     train, exam = split_train_exam(entries, args.exam_frac)
-    out = Path(args.out_dir)
     common = {
         "library": "R1-v0",
         "source": "engine_bots",
@@ -349,12 +412,21 @@ def main(argv: list[str] | None = None) -> int:
         "max_turn": args.max_turn,
         "exam_frac": args.exam_frac,
     }
-    save_library(out / "r1v0_train.jsonl.gz", train, {**common, "split": "train"})
-    save_library(out / "r1v0_exam.jsonl.gz", exam, {**common, "split": "exam"})
+    save_library(paths[0], train, {**common, "split": "train"})
+    save_library(paths[1], exam, {**common, "split": "exam"})
+    if args.emit_relative_curves:
+        _emit_curves(Path(args.emit_relative_curves), train + exam, paths, args.max_turn)
     for name, part in (("train", train), ("exam", exam)):
         by = group_by_turn(part)
         print(name, " ".join(f"{t}:{len(v)}/{int(np.median([e['board_stats'] for e in v]))}" for t, v in by.items()))
     return 0
+
+
+def _emit_curves(out: Path, entries: Sequence[LibraryEntry], paths: Sequence[Path], max_turn: int) -> None:
+    lad = relative_ladder_curves(entries, max_turn=max_turn)
+    write_relative_curves(out, lad, paths)
+    for t in sorted(lad["base"]):
+        print(f"turn {t:2d}: base {lad['base'][t]:8.1f}  " + "  ".join(f"{k} {lad['curves'][k][t]:8.1f}" for k in _TIER_NAMES))
 
 
 if __name__ == "__main__":

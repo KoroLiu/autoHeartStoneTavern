@@ -38,6 +38,7 @@ def _run(tiny_model, tiny_adapter, tier, out, lib=None, n=16, decoding="greedy",
         decoding=decoding,
         threads=2,
         out_games=out,
+        **({"curve_source": "sim_bot_relative"} if tier != "T0" else {}),
         **kw,
     )
 
@@ -60,7 +61,9 @@ def test_t1_library_runs_and_is_reproducible_greedy(tiny_model, tiny_adapter, tm
     assert [g["placement"] for g in ga] == [g["placement"] for g in gb]
     assert {g["seat"] for g in ga} == set(range(8))
     assert a["inject_fail"] == 0 and a["timing"]["inject_calls"] > 0
-    assert a["manifest"]["extra"]["curve_source"] == "37.2" and a["library"]["split"] == "exam"
+    assert a["manifest"]["extra"]["curve_source"] == "sim_bot_relative" == a["curve_source"]
+    assert a["library"]["split"] == "exam"
+    assert a["scale"]["n"] > 0 and 0.0 <= a["scale"]["frac_in_0.5_2"] <= 1.0
     assert a["diag"], "per-turn diagnostics missing"
     cmp = compare_r1(tmp_path / "a.jsonl", tmp_path / "b.jsonl")
     assert cmp["mean_diff"] == 0 and cmp["n"] == 16 - a["truncated"]
@@ -167,3 +170,11 @@ def test_compare_r1_checks_opponent_condition_and_requires_metadata(tmp_path):  
 def test_condition_is_written_to_game_rows(tiny_model, tiny_adapter, tmp_path):
     _run(tiny_model, tiny_adapter, "T0", tmp_path / "g.jsonl", n=8, condition="bots")
     assert {r["condition"] for r in _games(tmp_path / "g.jsonl")} == {"bots"}
+
+
+def test_library_tier_requires_curve_source(tiny_model, tiny_adapter, exam_library):
+    with pytest.raises(ValueError, match="curve_source"):
+        evaluate_r1(
+            tiny_model, tiny_adapter, tier="T1", library_path=exam_library, curves=CURVES,
+            n_games=8, seedset=SEEDSET_SMOKE, decoding="greedy", threads=1,
+        )  # fmt: skip
