@@ -121,7 +121,7 @@ tail -n 30 "$AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/train.log"
 
 > 当 Run 1 占用全部 4 卡时，直接挂起下面 1 卡副任务也是安全的：`lab_guard` 会识别当前已占满 4 卡，在 Run 1 完成后自动接棒执行（或在 Run 1 使用 2 卡时立即并行跑）。Run 1 配置已将 `keep_slim: 16`（约 1.15 GB），确保 400 轮产出的全部 16 个精简权重在训练结束后仍留在本地目录，不会因清理漏评早期步数；若后续续跑到 800 到 1,600 轮需补评已被本地清理的更早步数，可先用 `scripts/pull_vps_data.py --run stage2b_run1_paper18m --what ckpt` 从 VPS 取回归档权重再以 `eval_suite --ckpt` 单点补评。评估均使用 `SEEDSET_SELECT`（`--seedset select`，用于 2B 选模与晋级判定，不碰 `accept`/`final`）。
 
-**监视 Run 1 全部精简 checkpoint（`--watch --every-slim`）**：
+**单卡顺序监视 Run 1 全部精简 checkpoint（`--watch --every-slim`）**：
 
 ```bash
 export AUTOTAVERN_ROOT="$HOME/autoHeartStoneTavern"
@@ -137,9 +137,30 @@ bash scripts/run_side_worker.sh eval_run1_watch 1 \
   "$PY -m autotavern_rl.eval_suite --watch $AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/checkpoints --every-slim --name run1 --out $AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/evals --seedset select --r1-tiers T0,T1,T2,T3,T4 --r1-games 512 --r2 network --decoding sample,greedy --library $LIB --curves $CURVES --r3-pool $R3_POOL --r3-tables 256 --threads 16 --push-run stage2b_run1_paper18m"
 ```
 
+**推荐（训练结束或 4 卡全空时）：4 卡并行分片评估（`--shard-total 4 --shard-index 0..3`）**
+
+`eval_suite` 在过滤并按步数升序排序后，按 `filtered_idx % shard_total == shard_index` 确定性切分各 worker 负责的步数，多 worker 间零竞争且与单卡 `summary.json` 配置完全兼容（可无缝断点续跑）。全量 16 个精简权重（每 25 轮）从单卡约 10.6 小时缩短到 **4 卡约 2.6 小时**；若只需每 50 轮采样（8 个权重），加 `--step-stride 50` 可进一步缩短至 **约 1.3 小时**：
+
+```bash
+export AUTOTAVERN_ROOT="$HOME/autoHeartStoneTavern"
+source "$AUTOTAVERN_ROOT/env_node01.sh"
+cd "$AUTOTAVERN_ROOT/repos/autoHeartStoneTavern"
+PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"; export PYTHONPATH="$PWD/src"
+
+LIB="$AUTOTAVERN_ROOT/data/r1v0/r1v0_exam.jsonl.gz"
+CURVES="$AUTOTAVERN_ROOT/data/r1v0/curves_sim_bot_relative.json"
+R3_POOL="$AUTOTAVERN_ROOT/data/r3_pool"
+
+# 全量每 25 轮（如需每 50 轮快速扫描，在末尾追加 --step-stride 50）
+for shard in 0 1 2 3; do
+  bash scripts/run_side_worker.sh "eval_run1_s${shard}" 1 \
+    "$PY -m autotavern_rl.eval_suite --watch $AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/checkpoints --every-slim --shard-total 4 --shard-index ${shard} --max-polls 1 --name run1 --out $AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/evals --seedset select --r1-tiers T0,T1,T2,T3,T4 --r1-games 512 --r2 network --decoding sample,greedy --library $LIB --curves $CURVES --r3-pool $R3_POOL --r3-tables 256 --threads 8 --push-run stage2b_run1_paper18m"
+done
+```
+
 成功标志：
 - `$AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/evals/run1_stepXXXXXXXX/summary.json` 显示 `status: complete`、`pending: []`；
-- 日志打印 `[eval_suite] upload ...: OK`。
+- 日志打印 `[eval_suite] upload ...: OK`；VPS 看板 `/runs/stage2b_run1_paper18m.html` 与 `/runs/stage2b_run1_paper18m/evals.html` 自动出现 R1/R2/R3 轨迹曲线。
 
 ---
 

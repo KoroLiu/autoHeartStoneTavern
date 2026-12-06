@@ -37,6 +37,51 @@ _GPU_COLORS: tuple[str, ...] = (
     "#f87171",
 )
 _STATUS_GPU_RE = re.compile(r"GPU\s*\[([0-9,\s]+)\]", re.IGNORECASE)
+_EVAL_STEP_RE = re.compile(r"step[_-]?(\d+)", re.IGNORECASE)
+_MAX_EVAL_JSON_BYTES = 2 * 1024 * 1024
+_L600_REF_T3 = 3.682
+_L600_REF_T4 = 6.395
+_L600_REF_R3 = 2.68
+
+_EVAL_PROGRESS_CSS = """
+  .eval-section { margin-bottom:16px; background:#121824; border:1px solid #243044; border-radius:12px; padding:14px; }
+  .eval-sec-hd { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
+  .eval-sec-title { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .eval-sec-title h2 { font-size:15px; margin:0; color:#f8fafc; }
+  .eval-badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:11px; font-weight:700; background:#143828; color:#4ade80; }
+  .eval-open-link { font-size:12px; font-weight:600; padding:4px 10px; border-radius:7px; background:#1b283d; border:1px solid #2e4363; color:#7dd3fc; text-decoration:none; }
+  .eval-open-link:hover { border-color:#38bdf8; color:#e0f2fe; }
+  .eval-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-bottom:12px; }
+  .eval-kpi { background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:10px 12px; }
+  .eval-kpi .lbl { font-size:11px; color:#94a3b8; font-weight:600; letter-spacing:0.2px; }
+  .eval-kpi .val { font-size:19px; font-weight:700; margin-top:3px; color:#f8fafc; }
+  .eval-kpi .sub { font-size:11px; color:#94a3b8; margin-top:2px; }
+  .eval-kpi .val.pos { color:#4ade80; }
+  .eval-kpi .val.neg { color:#f87171; }
+  .eval-charts-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(440px,1fr)); gap:12px; margin-bottom:12px; }
+  .eval-section .card { background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:12px; }
+  .eval-section .card-hd { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; }
+  .eval-section .card h3 { font-size:13px; margin:0; color:#cbd5e1; }
+  .eval-section .legend { display:flex; flex-wrap:wrap; gap:10px; font-size:11px; color:#cbd5e1; }
+  .eval-section .leg i { display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:4px; vertical-align:middle; }
+  .eval-section svg.chart { width:100%; height:auto; display:block; }
+  .eval-section .empty { padding:24px 12px; text-align:center; color:#64748b; font-size:13px; }
+  .eval-table-wrap { overflow-x:auto; background:#161d2b; border:1px solid #242c3c; border-radius:10px; }
+  .eval-table { width:100%; border-collapse:collapse; font-size:12px; color:#cbd5e1; white-space:nowrap; }
+  .eval-table th, .eval-table td { padding:7px 10px; text-align:right; border-bottom:1px solid #222a3a; }
+  .eval-table th:first-child, .eval-table td:first-child { text-align:left; font-weight:600; color:#f8fafc; }
+  .eval-table th:last-child, .eval-table td:last-child { text-align:center; }
+  .eval-table thead th { background:#121824; color:#94a3b8; font-size:11px; text-transform:uppercase; font-weight:700; }
+  .eval-table tbody tr:last-child td { border-bottom:none; }
+  .eval-table tbody tr.is-latest { background:#1a2538; }
+  .eval-table tbody tr:hover { background:#1c2638; }
+  .eval-pos { color:#4ade80; font-weight:600; }
+  .eval-neg { color:#f87171; font-weight:600; }
+  .eval-st { display:inline-block; padding:1px 7px; border-radius:999px; font-size:10px; font-weight:700; }
+  .eval-st-complete { background:#14532d; color:#bbf7d0; }
+  .eval-st-running { background:#1e3a5f; color:#7dd3fc; }
+  .eval-st-partial { background:#422006; color:#fcd34d; }
+"""
 
 _ACTION_CHART_SPECS: tuple[tuple[str, str, str], ...] = (
     ("play_mag", "Play/Mag", "#38bdf8"),
@@ -477,6 +522,9 @@ def _svg_line_chart(
     y_max: float | None = None,
     target_y: float | None = None,
     target_label: str = "",
+    ref_lines: Sequence[tuple[float, str, str]] = (),
+    x_prefix: str = "iter ",
+    val_fmt: str = ".3f",
     unit: str = "",
     empty_text: str = "Waiting for training iterations...",
 ) -> str:
@@ -485,10 +533,18 @@ def _svg_line_chart(
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
 
+    all_refs: list[tuple[float, str, str]] = []
+    if target_y is not None and _is_finite(target_y):
+        all_refs.append((float(target_y), target_label or f"target {target_y}", "#22c55e"))
+    for ry, rlbl, rcol in ref_lines:
+        if _is_finite(ry):
+            all_refs.append((float(ry), rlbl, rcol))
+
     finite_xs = [float(x) for x in xs if _is_finite(x)]
     all_ys = [float(v) for _, ys, _ in series for x, v in zip(xs, ys) if _is_finite(x) and _is_finite(v)]
-    if target_y is not None and all_ys:
-        all_ys.append(target_y)
+    if all_ys:
+        for ry, _, _ in all_refs:
+            all_ys.append(ry)
     if not finite_xs or not all_ys:
         return (
             f'<div class="card"><h3>{html.escape(title)}</h3>'
@@ -528,24 +584,46 @@ def _svg_line_chart(
             f'fill="#9aa4b2" font-size="10">{yv:.2f}{html.escape(unit)}</text>'
         )
 
-    x_ticks = [x_lo, (x_lo + x_hi) * 0.5, x_hi]
-    for xv in x_ticks:
+    x_ticks = [x_lo, (x_lo + x_hi) * 0.5, x_hi] if x_hi > x_lo else [x_lo]
+    for ti, xv in enumerate(x_ticks):
         gx = px(xv)
+        anchor = "middle" if len(x_ticks) == 1 else ("start" if ti == 0 else ("end" if ti == len(x_ticks) - 1 else "middle"))
         grid_svg.append(
-            f'<text x="{gx:.1f}" y="{height - 8}" text-anchor="middle" '
-            f'fill="#9aa4b2" font-size="10">iter {int(round(xv))}</text>'
+            f'<text x="{gx:.1f}" y="{height - 8}" text-anchor="{anchor}" '
+            f'fill="#9aa4b2" font-size="10">{html.escape(x_prefix)}{int(round(xv))}</text>'
         )
 
-    target_svg = ""
-    if target_y is not None and lo <= target_y <= hi:
-        ty = py(target_y)
-        lbl = html.escape(target_label or f"target {target_y}")
-        target_svg = (
-            f'<line x1="{pad_l}" y1="{ty:.1f}" x2="{width - pad_r}" y2="{ty:.1f}" '
-            f'stroke="#22c55e" stroke-width="1.2" stroke-dasharray="5,4"/>'
-            f'<text x="{width - pad_r - 4}" y="{ty - 4:.1f}" text-anchor="end" '
-            f'fill="#4ade80" font-size="10">{lbl}</text>'
-        )
+    target_parts: list[str] = []
+    placed_right_ys: list[float] = []
+    for ry, rlbl, rcol in all_refs:
+        if lo <= ry <= hi:
+            ty = py(ry)
+            lbl = html.escape(rlbl)
+            # Optional placement hint: leading "below:" places label cleanly beneath the dashed line
+            below = False
+            if rlbl.startswith("below:"):
+                below = True
+                lbl = html.escape(rlbl[len("below:") :])
+            text_y = ty + 11.0 if (below or ty < pad_t + 14.0) else ty - 4.0
+            tx = width - pad_r - 4
+            t_anchor = "end"
+            if any(abs(text_y - prev_y) < 12.0 for prev_y in placed_right_ys):
+                alt_y = ty + 11.0 if text_y < ty else ty - 4.0
+                if all(abs(alt_y - prev_y) >= 12.0 for prev_y in placed_right_ys) and (pad_t + 10.0 <= alt_y <= height - pad_b + 2.0):
+                    text_y = alt_y
+                    placed_right_ys.append(text_y)
+                else:
+                    tx = pad_l + 4
+                    t_anchor = "start"
+            else:
+                placed_right_ys.append(text_y)
+            target_parts.append(
+                f'<line x1="{pad_l}" y1="{ty:.1f}" x2="{width - pad_r}" y2="{ty:.1f}" '
+                f'stroke="{rcol}" stroke-width="1.2" stroke-dasharray="5,4"/>'
+                f'<text x="{tx}" y="{text_y:.1f}" text-anchor="{t_anchor}" '
+                f'fill="{rcol}" font-size="10">{lbl}</text>'
+            )
+    target_svg = "".join(target_parts)
 
     paths_svg: list[str] = []
     legend_parts: list[str] = []
@@ -560,14 +638,14 @@ def _svg_line_chart(
                 f'<polyline fill="none" stroke="{color}" stroke-width="2" '
                 f'stroke-linejoin="round" points="{" ".join(pts)}"/>'
             )
-            if len(pts) <= 20:
+            if len(pts) <= 24:
                 for pt in pts:
                     cx, cy = pt.split(",")
                     paths_svg.append(f'<circle cx="{cx}" cy="{cy}" r="2.8" fill="{color}"/>')
             else:
                 lx, ly = pts[-1].split(",")
                 paths_svg.append(f'<circle cx="{lx}" cy="{ly}" r="3" fill="{color}"/>')
-        last_val = f"{valid_pairs[-1][1]:.3f}{unit}" if valid_pairs else "-"
+        last_val = f"{valid_pairs[-1][1]:{val_fmt}}{unit}" if valid_pairs else "-"
         legend_parts.append(
             f'<span class="leg"><i style="background:{color}"></i>'
             f'{html.escape(name)}: <b>{html.escape(last_val)}</b></span>'
@@ -957,6 +1035,495 @@ def _render_gpu_monitor_section(
     )
 
 
+def _read_small_json(path: Path) -> dict[str, Any] | None:
+    try:
+        if not path.is_file() or path.stat().st_size > _MAX_EVAL_JSON_BYTES:
+            return None
+        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _extract_mean(val: Any) -> float | None:
+    if _is_finite(val):
+        return float(val)
+    if isinstance(val, dict) and _is_finite(val.get("mean")):
+        return float(val["mean"])
+    return None
+
+
+def _parse_eval_step(name: str) -> int | None:
+    m = _EVAL_STEP_RE.search(name or "")
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+def _is_pfsp_selfplay(rows: Sequence[dict[str, Any]]) -> bool:
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        wr = r.get("pfsp_win_rates")
+        if isinstance(wr, dict) and any(_is_finite(v) for v in wr.values()):
+            return True
+        exp = r.get("opponent_exposure")
+        if isinstance(exp, dict) and len(exp) > 0 and _is_finite(r.get("completed_tables")):
+            return True
+    return False
+
+
+def _extract_pfsp_series(
+    rows: Sequence[dict[str, Any]],
+) -> tuple[bool, list[float], list[float | None], list[float | None], list[float | None], float | None]:
+    xs: list[float] = []
+    init_pct: list[float | None] = []
+    pool_min_pct: list[float | None] = []
+    pool_mean_pct: list[float | None] = []
+    latest_init_wr: float | None = None
+    has_any = False
+
+    for idx, r in enumerate(rows):
+        if not isinstance(r, dict):
+            continue
+        wr = r.get("pfsp_win_rates")
+        if not isinstance(wr, dict):
+            continue
+        vals = [float(v) for v in wr.values() if _is_finite(v)]
+        if not vals:
+            continue
+        has_any = True
+        xs.append(float(r["iteration"]) if _is_finite(r.get("iteration")) else float(idx + 1))
+        iv = float(wr["init"]) if _is_finite(wr.get("init")) else None
+        if iv is not None:
+            latest_init_wr = iv
+        init_pct.append(iv * 100.0 if iv is not None else None)
+        pool_min_pct.append(min(vals) * 100.0)
+        pool_mean_pct.append((sum(vals) / len(vals)) * 100.0)
+
+    return has_any, xs, init_pct, pool_min_pct, pool_mean_pct, latest_init_wr
+
+
+def _merge_r1_result(rec: dict[str, Any], key: str, obj: dict[str, Any]) -> None:
+    mean_v = _extract_mean(obj.get("avg_placement"))
+    if mean_v is None:
+        return
+    mapping = {
+        "r1_T0_sample": "t0_s",
+        "r1_T0_greedy": "t0_g",
+        "r1_T1_sample": "t1_s",
+        "r1_T1_greedy": "t1_g",
+        "r1_T2_sample": "t2_s",
+        "r1_T2_greedy": "t2_g",
+        "r1_T3_sample": "t3_s",
+        "r1_T3_greedy": "t3_g",
+        "r1_T4_sample": "t4_s",
+        "r1_T4_greedy": "t4_g",
+    }
+    field = mapping.get(key)
+    if field and rec.get(field) is None:
+        rec[field] = mean_v
+
+
+def _merge_r2_result(rec: dict[str, Any], obj: dict[str, Any]) -> None:
+    if rec.get("r2_dec") is None and _is_finite(obj.get("decision_accuracy")):
+        rec["r2_dec"] = float(obj["decision_accuracy"])
+    groups = obj.get("groups")
+    if isinstance(groups, dict):
+        pm = groups.get("policy_map")
+        if isinstance(pm, dict):
+            if rec.get("r2_pm") is None and _is_finite(pm.get("acc")):
+                rec["r2_pm"] = float(pm["acc"])
+            if rec.get("r2_pm_hits") is None and _is_finite(pm.get("correct")):
+                rec["r2_pm_hits"] = _safe_int(pm["correct"])
+            if rec.get("r2_pm_n") is None and _is_finite(pm.get("n")):
+                rec["r2_pm_n"] = _safe_int(pm["n"])
+        elif rec.get("r2_pm") is None and _is_finite(pm):
+            rec["r2_pm"] = float(pm)
+        vr = groups.get("value_rank")
+        if isinstance(vr, dict):
+            if rec.get("r2_vr") is None and _is_finite(vr.get("acc")):
+                rec["r2_vr"] = float(vr["acc"])
+        elif rec.get("r2_vr") is None and _is_finite(vr):
+            rec["r2_vr"] = float(vr)
+
+
+def _merge_r3_result(rec: dict[str, Any], obj: dict[str, Any]) -> None:
+    held = obj.get("held_out")
+    if isinstance(held, dict):
+        l575 = held.get("L-575")
+        if isinstance(l575, dict):
+            if rec.get("r3_vs_l575") is None and _is_finite(l575.get("candidate_minus_ref")):
+                rec["r3_vs_l575"] = float(l575["candidate_minus_ref"])
+            if rec.get("r3_cand_cons") is None and _is_finite(l575.get("candidate_conservative")):
+                rec["r3_cand_cons"] = float(l575["candidate_conservative"])
+    cand = obj.get("candidate")
+    if isinstance(cand, dict) and rec.get("r3_cand_cons") is None and _is_finite(cand.get("conservative")):
+        rec["r3_cand_cons"] = float(cand["conservative"])
+    elif isinstance(cand, str) and isinstance(obj.get("ratings"), dict):
+        c_rat = obj["ratings"].get(cand)
+        if isinstance(c_rat, dict) and rec.get("r3_cand_cons") is None and _is_finite(c_rat.get("conservative")):
+            rec["r3_cand_cons"] = float(c_rat["conservative"])
+
+
+def load_eval_summaries(evals_dir: Path) -> list[dict[str, Any]]:
+    """Load R1/R2/R3 eval milestones from either local `<evals>/<name>/summary.json`
+    or flat VPS `<evals>/<name>__summary.json` (plus fallback `r1/r2/r3` JSONs)."""
+    if not evals_dir.is_dir():
+        return []
+
+    records: dict[str, dict[str, Any]] = {}
+
+    def _slot(name: str) -> dict[str, Any]:
+        return records.setdefault(
+            name,
+            {
+                "name": name,
+                "step": _parse_eval_step(name),
+                "status": "partial",
+                "completed_count": 0,
+                "total_subtasks": 0,
+                "t0_s": None,
+                "t0_g": None,
+                "t1_s": None,
+                "t1_g": None,
+                "t2_s": None,
+                "t2_g": None,
+                "t3_s": None,
+                "t3_g": None,
+                "t4_s": None,
+                "t4_g": None,
+                "r2_dec": None,
+                "r2_pm": None,
+                "r2_pm_hits": None,
+                "r2_pm_n": None,
+                "r2_vr": None,
+                "r3_vs_l575": None,
+                "r3_cand_cons": None,
+            },
+        )
+
+    def _apply_summary(name: str, data: dict[str, Any]) -> None:
+        rec = _slot(name)
+        st = str(data.get("status") or "").strip().lower()
+        if st:
+            rec["status"] = st
+        comp = data.get("completed") if isinstance(data.get("completed"), list) else []
+        pend = data.get("pending") if isinstance(data.get("pending"), list) else []
+        rec["completed_count"] = max(rec["completed_count"], len(comp))
+        rec["total_subtasks"] = max(rec["total_subtasks"], len(comp) + len(pend))
+        res = data.get("results")
+        if isinstance(res, dict):
+            for k, v in res.items():
+                if not isinstance(v, dict):
+                    continue
+                if k.startswith("r1_"):
+                    _merge_r1_result(rec, k, v)
+                elif k == "r2_network":
+                    _merge_r2_result(rec, v)
+                elif k == "r3":
+                    _merge_r3_result(rec, v)
+            if rec.get("r2_dec") is None and isinstance(res.get("r2_lookahead"), dict):
+                _merge_r2_result(rec, res["r2_lookahead"])
+
+    def _apply_individual(name: str, stem: str, data: dict[str, Any]) -> None:
+        rec = _slot(name)
+        if stem.startswith("r1_"):
+            _merge_r1_result(rec, stem, data)
+        elif stem == "r2_network":
+            _merge_r2_result(rec, data)
+        elif stem == "r2_lookahead" and rec.get("r2_dec") is None:
+            _merge_r2_result(rec, data)
+        elif stem == "r3":
+            _merge_r3_result(rec, data)
+
+    try:
+        entries = sorted(evals_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+
+    # Pass 1: summaries first (both subdir and flat)
+    fallback_files: list[tuple[str, str, Path]] = []
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        if entry.is_dir():
+            name = entry.name
+            summ = _read_small_json(entry / "summary.json")
+            if summ is not None:
+                _apply_summary(str(summ.get("name") or name), summ)
+            try:
+                for sub in sorted(entry.iterdir(), key=lambda p: p.name):
+                    if sub.name.startswith(".") or not sub.is_file() or sub.suffix != ".json":
+                        continue
+                    if sub.name in ("summary.json", "manifest.json"):
+                        continue
+                    fallback_files.append((name, sub.stem, sub))
+            except OSError:
+                continue
+        elif entry.is_file() and entry.suffix == ".json" and "__" in entry.name:
+            prefix, rest = entry.name.split("__", 1)
+            if not prefix or rest == "manifest.json":
+                continue
+            if rest == "summary.json":
+                summ = _read_small_json(entry)
+                if summ is not None:
+                    _apply_summary(str(summ.get("name") or prefix), summ)
+            else:
+                fallback_files.append((prefix, Path(rest).stem, entry))
+
+    # Pass 2: individual r1/r2/r3 fallback JSONs fill missing fields (including exact Policy-Map hits/n)
+    for name, stem, path in fallback_files:
+        if not (stem.startswith("r1_") or stem.startswith("r2_") or stem == "r3"):
+            continue
+        data = _read_small_json(path)
+        if data is not None:
+            _apply_individual(name, stem, data)
+
+    # Filter out empty shells that had no usable metrics at all
+    metric_keys = ("t0_s", "t0_g", "t2_s", "t3_s", "t3_g", "t4_s", "t4_g", "r2_dec", "r2_pm", "r2_vr", "r3_vs_l575", "r3_cand_cons")
+    valid = [rec for rec in records.values() if any(rec.get(k) is not None for k in metric_keys)]
+    valid.sort(key=lambda r: (r["step"] is None, r["step"] if r["step"] is not None else 0, r["name"]))
+    return valid
+
+
+def _render_eval_progress_section(
+    run_name: str,
+    eval_records: Sequence[dict[str, Any]],
+    metrics_rows: Sequence[dict[str, Any]] = (),
+    *,
+    include_pfsp_chart: bool = False,
+    show_standalone_link: bool = True,
+) -> str:
+    has_pfsp, pfsp_xs, pfsp_init, pfsp_min, pfsp_mean, latest_init_wr = _extract_pfsp_series(metrics_rows)
+    if not eval_records and not (include_pfsp_chart and has_pfsp):
+        return ""
+
+    charts_html: list[str] = []
+    if include_pfsp_chart and has_pfsp:
+        charts_html.append(
+            _svg_line_chart(
+                "PFSP Win Rate vs Opponent Pool (%)",
+                pfsp_xs,
+                [
+                    ("vs init (L-600)", pfsp_init, "#38bdf8"),
+                    ("pool_mean", pfsp_mean, "#4ade80"),
+                    ("pool_min", pfsp_min, "#f87171"),
+                ],
+                y_min=0.0,
+                y_max=100.0,
+                target_y=50.0,
+                target_label="Parity (50%)",
+                x_prefix="iter ",
+                val_fmt=".1f",
+                unit="%",
+            )
+        )
+
+    kpi_html = ""
+    table_html = ""
+    badge_text = "PFSP Self-Play"
+
+    if eval_records:
+        latest = eval_records[-1]
+        headline = next((r for r in reversed(eval_records) if r.get("status") == "complete"), latest)
+        n_done = sum(1 for r in eval_records if r.get("status") == "complete")
+        headline_step_lbl = f"step {headline['step']}" if headline.get("step") is not None else str(headline["name"])
+        latest_step_lbl = f"step {latest['step']}" if latest.get("step") is not None else str(latest["name"])
+        badge_text = f"{len(eval_records)} evals ({n_done} complete · latest {headline_step_lbl})"
+
+        def _fmt_f(v: float | None, fmt: str = ".2f", suffix: str = "") -> str:
+            return f"{v:{fmt}}{suffix}" if _is_finite(v) else "-"
+
+        t3_s_str = _fmt_f(headline.get("t3_s"))
+        t3_g_str = _fmt_f(headline.get("t3_g"))
+        t4_s_str = _fmt_f(headline.get("t4_s"))
+        t4_g_str = _fmt_f(headline.get("t4_g"))
+        r2_dec_str = f"{headline['r2_dec'] * 100:.1f}%" if _is_finite(headline.get("r2_dec")) else "-"
+        if _is_finite(headline.get("r2_pm")):
+            pm_n = headline.get("r2_pm_n") or 80
+            pm_hits = headline.get("r2_pm_hits") if headline.get("r2_pm_hits") is not None else int(round(headline["r2_pm"] * pm_n))
+            r2_pm_sub = f"Policy-Map {pm_hits}/{pm_n} ({headline['r2_pm'] * 100:.1f}%)"
+        else:
+            r2_pm_sub = "Policy-Map -"
+        r3_v = headline.get("r3_vs_l575")
+        r3_cls = "pos" if (_is_finite(r3_v) and float(r3_v) > 0) else ("neg" if (_is_finite(r3_v) and float(r3_v) < 0) else "")
+        r3_str = f"{float(r3_v):+.2f}" if _is_finite(r3_v) else "-"
+        r3_cand_str = _fmt_f(headline.get("r3_cand_cons"), ".1f")
+        latest_sub = (
+            f"{n_done}/{len(eval_records)} complete · {latest_step_lbl} {latest.get('status', 'running')}"
+            if latest is not headline
+            else (
+                f"{n_done}/{len(eval_records)} milestones complete"
+                if headline.get("status") == "complete"
+                else f"{n_done}/{len(eval_records)} complete · {headline.get('status', '-')}"
+            )
+        )
+
+        kpi_cards = [
+            f'<div class="eval-kpi"><div class="lbl">Latest Eval</div>'
+            f'<div class="val">{html.escape(headline_step_lbl)}</div>'
+            f'<div class="sub">{html.escape(latest_sub)}</div></div>',
+            f'<div class="eval-kpi"><div class="lbl">R1 T3 (Mid-High)</div>'
+            f'<div class="val">{t3_s_str}</div>'
+            f'<div class="sub">greedy {t3_g_str} · L-600 {_L600_REF_T3:.2f}</div></div>',
+            f'<div class="eval-kpi"><div class="lbl">R1 T4 (Hardest)</div>'
+            f'<div class="val">{t4_s_str}</div>'
+            f'<div class="sub">greedy {t4_g_str} · L-600 {_L600_REF_T4:.2f}</div></div>',
+            f'<div class="eval-kpi"><div class="lbl">R2 TavernBench</div>'
+            f'<div class="val">{r2_dec_str}</div>'
+            f'<div class="sub">{html.escape(r2_pm_sub)}</div></div>',
+            f'<div class="eval-kpi"><div class="lbl">R3 vs L-575 (μ−3σ)</div>'
+            f'<div class="val {r3_cls}">{r3_str}</div>'
+            f'<div class="sub">cand {r3_cand_str} · L-600 +{_L600_REF_R3:.2f}</div></div>',
+        ]
+        if latest_init_wr is not None:
+            wr_cls = "pos" if latest_init_wr >= 0.5 else "neg"
+            kpi_cards.append(
+                f'<div class="eval-kpi"><div class="lbl">PFSP vs init (L-600)</div>'
+                f'<div class="val {wr_cls}">{latest_init_wr * 100:.1f}%</div>'
+                f'<div class="sub">pool min {pfsp_min[-1]:.1f}% · mean {pfsp_mean[-1]:.1f}%</div></div>'
+            )
+        kpi_html = f'<div class="eval-kpis">{"".join(kpi_cards)}</div>'
+
+        step_recs = [r for r in eval_records if r.get("step") is not None]
+        if step_recs:
+            sxs = [float(r["step"]) for r in step_recs]
+            charts_html.append(
+                _svg_line_chart(
+                    "R1 Ladder Avg Placement (Lower is Better)",
+                    sxs,
+                    [
+                        ("T0_sample", [r.get("t0_s") for r in step_recs], "#38bdf8"),
+                        ("T2_sample", [r.get("t2_s") for r in step_recs], "#4ade80"),
+                        ("T3_sample", [r.get("t3_s") for r in step_recs], "#fbbf24"),
+                        ("T3_greedy", [r.get("t3_g") for r in step_recs], "#fb923c"),
+                        ("T4_sample", [r.get("t4_s") for r in step_recs], "#f472b6"),
+                    ],
+                    y_min=1.0,
+                    y_max=7.2,
+                    ref_lines=[
+                        (_L600_REF_T3, f"L-600 T3 ({_L600_REF_T3:.2f})", "#fbbf24"),
+                        (_L600_REF_T4, f"L-600 T4 ({_L600_REF_T4:.2f})", "#f472b6"),
+                    ],
+                    x_prefix="step ",
+                    val_fmt=".2f",
+                )
+            )
+            r2_dec_s = [r["r2_dec"] * 100.0 if _is_finite(r.get("r2_dec")) else None for r in step_recs]
+            r2_pm_s = [r["r2_pm"] * 100.0 if _is_finite(r.get("r2_pm")) else None for r in step_recs]
+            r2_vr_s = [r["r2_vr"] * 100.0 if _is_finite(r.get("r2_vr")) else None for r in step_recs]
+            r2_all = [v for seq in (r2_dec_s, r2_pm_s, r2_vr_s) for v in seq if v is not None]
+            r2_ymax = max(50.0, (max(r2_all) + 8.0) if r2_all else 50.0)
+            charts_html.append(
+                _svg_line_chart(
+                    "R2 TavernBench 288-Task Accuracy (%)",
+                    sxs,
+                    [
+                        ("decision_acc %", r2_dec_s, "#38bdf8"),
+                        ("policy_map %", r2_pm_s, "#4ade80"),
+                        ("value_rank %", r2_vr_s, "#a78bfa"),
+                    ],
+                    y_min=0.0,
+                    y_max=min(100.0, r2_ymax),
+                    ref_lines=[(25.0, "below:Policy-Map Gate (25% / 20/80)", "#22c55e")],
+                    x_prefix="step ",
+                    val_fmt=".1f",
+                    unit="%",
+                    empty_text="Waiting for R2 TavernBench evaluations...",
+                )
+            )
+            charts_html.append(
+                _svg_line_chart(
+                    "R3 OpenSkill vs HELD_OUT L-575 (μ−3σ Margin)",
+                    sxs,
+                    [
+                        ("vs L-575 (Δ μ−3σ)", [r.get("r3_vs_l575") for r in step_recs], "#4ade80"),
+                        ("candidate μ−3σ", [r.get("r3_cand_cons") for r in step_recs], "#38bdf8"),
+                    ],
+                    ref_lines=[
+                        (_L600_REF_R3, f"L-600 vs L-575 (+{_L600_REF_R3:.2f})", "#fbbf24"),
+                        (0.0, "below:Parity (0.0)", "#94a3b8"),
+                    ],
+                    x_prefix="step ",
+                    val_fmt=".2f",
+                    empty_text="Waiting for R3 OpenSkill arena evaluations...",
+                )
+            )
+
+        rows_html: list[str] = []
+        for idx, rec in enumerate(eval_records):
+            is_last = idx == len(eval_records) - 1
+            step_txt = f"step {rec['step']}" if rec.get("step") is not None else str(rec["name"])
+            t0_txt = _fmt_f(rec.get("t0_s"))
+            t2_txt = _fmt_f(rec.get("t2_s"))
+            t3_txt = f"{_fmt_f(rec.get('t3_s'))} / {_fmt_f(rec.get('t3_g'))}"
+            t4_txt = f"{_fmt_f(rec.get('t4_s'))} / {_fmt_f(rec.get('t4_g'))}"
+            dec_txt = f"{rec['r2_dec'] * 100:.1f}%" if _is_finite(rec.get("r2_dec")) else "-"
+            if _is_finite(rec.get("r2_pm")):
+                pm_n = rec.get("r2_pm_n") or 80
+                pm_hits = rec.get("r2_pm_hits") if rec.get("r2_pm_hits") is not None else int(round(rec["r2_pm"] * pm_n))
+                pm_cls = "eval-pos" if rec["r2_pm"] >= 0.25 else ""
+                pm_txt = f'<span class="{pm_cls}">{pm_hits}/{pm_n} ({rec["r2_pm"] * 100:.1f}%)</span>'
+            else:
+                pm_txt = "-"
+            rv = rec.get("r3_vs_l575")
+            if _is_finite(rv):
+                rc = "eval-pos" if float(rv) > 0 else "eval-neg"
+                r3_txt = f'<span class="{rc}">{float(rv):+.2f}</span>'
+            else:
+                r3_txt = "-"
+            st = str(rec.get("status") or "partial").lower()
+            st_cls = "eval-st-complete" if st == "complete" else ("eval-st-running" if st == "running" else "eval-st-partial")
+            tr_cls = ' class="is-latest"' if is_last else ""
+            rows_html.append(
+                f"<tr{tr_cls}>"
+                f"<td>{html.escape(step_txt)}</td>"
+                f"<td>{t0_txt}</td>"
+                f"<td>{t2_txt}</td>"
+                f"<td>{t3_txt}</td>"
+                f"<td>{t4_txt}</td>"
+                f"<td>{dec_txt}</td>"
+                f"<td>{pm_txt}</td>"
+                f"<td>{r3_txt}</td>"
+                f'<td><span class="eval-st {st_cls}">{html.escape(st)}</span></td>'
+                f"</tr>"
+            )
+        table_html = (
+            '<div class="eval-table-wrap"><table class="eval-table">'
+            "<thead><tr>"
+            "<th>Checkpoint</th><th>T0 (s)</th><th>T2 (s)</th><th>T3 (s / g)</th><th>T4 (s / g)</th>"
+            "<th>R2 Dec%</th><th>Policy-Map</th><th>R3 vs L-575</th><th>Status</th>"
+            "</tr></thead>"
+            f'<tbody>{"".join(rows_html)}</tbody></table></div>'
+        )
+
+    quoted_run = urllib.parse.quote(run_name, safe="")
+    evals_path = f"/runs/{quoted_run}/evals.html" if run_name.endswith(".evals") else f"/runs/{quoted_run}.evals.html"
+    standalone_btn = (
+        f'<a class="eval-open-link" href="{html.escape(evals_path)}" '
+        f'onclick="location.href=this.getAttribute(\'href\')+location.search;return false;">独立 R1/R2/R3 评估页 &rarr;</a>'
+        if show_standalone_link
+        else ""
+    )
+    charts_grid_html = f'<div class="eval-charts-grid">{"".join(charts_html)}</div>' if charts_html else ""
+    return (
+        f'<section id="eval-progress-section" class="eval-section">'
+        f'<div class="eval-sec-hd">'
+        f'<div class="eval-sec-title"><h2>External Evaluation &amp; Strength Progress</h2>'
+        f'<span class="eval-badge">{html.escape(badge_text)}</span></div>'
+        f'{standalone_btn}'
+        f'</div>'
+        f'{kpi_html}'
+        f'{charts_grid_html}'
+        f'{table_html}'
+        f'</section>'
+    )
+
+
 def _latest_finite(rows: Sequence[dict[str, Any]], key: str) -> float | None:
     for r in reversed(rows):
         if _is_finite(r.get(key)):
@@ -1003,6 +1570,7 @@ def build_summary(
             "norm_entropy": None,
             "tb_decision_acc": None,
             "eval_avg_placement": None,
+            "pfsp_init_win_rate": None,
             "action_fracs": None,
             "allocated_gpu_ids": confirmed_ids or None,
             **gpu_summary,
@@ -1034,6 +1602,7 @@ def build_summary(
     norm_ent = _latest_finite(rows, "norm_entropy")
     tb_acc = _latest_finite(rows, "tb_decision_acc")
     eval_pl = _latest_finite(rows, "eval_avg_placement")
+    _, _, _, _, _, latest_pfsp_init = _extract_pfsp_series(rows)
     latest_fracs = next((r["action_fracs"] for r in reversed(rows) if isinstance(r.get("action_fracs"), dict)), None)
     ws_selector = _safe_int(last.get("world_size"), 0) if _is_finite(last.get("world_size")) else None
     ws_selector = ws_selector if (ws_selector is not None and ws_selector > 0) else None
@@ -1062,6 +1631,7 @@ def build_summary(
         "norm_entropy": round(norm_ent, 4) if norm_ent is not None else None,
         "tb_decision_acc": round(tb_acc, 4) if tb_acc is not None else None,
         "eval_avg_placement": round(eval_pl, 3) if eval_pl is not None else None,
+        "pfsp_init_win_rate": round(latest_pfsp_init, 4) if latest_pfsp_init is not None else None,
         "action_fracs": latest_fracs,
         "precision": str(last.get("precision", "fp32")),
         "world_size": ws_display,
@@ -1184,7 +1754,10 @@ def render_dashboard_html(
         action_series.append((label, ys, color))
 
     run_mode = str(rows[-1].get("mode", "bots")) if rows else "bots"
-    if run_mode == "mixed":
+    if _is_pfsp_selfplay(rows):
+        place_title = "Avg Placement (PFSP Self-Play vs Pool, Lower is Better)"
+        train_place_label = "train_pfsp_place"
+    elif run_mode == "mixed":
         place_title = "Avg Placement (4v4 Train vs 1v7 Greedy Eval, Lower is Better)"
         train_place_label = "train_4v4_place"
     elif run_mode == "selfplay":
@@ -1203,6 +1776,9 @@ def render_dashboard_html(
     if any(v is not None for v in eval_hier_places):
         place_series.append(("eval_hier_place", eval_hier_places, "#22d3ee"))
 
+    has_pfsp, pfsp_xs, pfsp_init, pfsp_min, pfsp_mean, _ = _extract_pfsp_series(rows)
+    eval_records = load_eval_summaries(run_dir / "evals")
+
     charts = [
         _svg_line_chart(
             place_title,
@@ -1213,6 +1789,26 @@ def render_dashboard_html(
             target_y=3.5,
             target_label="Rung 1 Gate (3.5)",
         ),
+    ]
+    if has_pfsp:
+        charts.append(
+            _svg_line_chart(
+                "PFSP Win Rate vs Opponent Pool (%)",
+                pfsp_xs,
+                [
+                    ("vs init (L-600)", pfsp_init, "#38bdf8"),
+                    ("pool_mean", pfsp_mean, "#4ade80"),
+                    ("pool_min", pfsp_min, "#f87171"),
+                ],
+                y_min=0.0,
+                y_max=100.0,
+                target_y=50.0,
+                target_label="Parity (50%)",
+                val_fmt=".1f",
+                unit="%",
+            )
+        )
+    charts.extend([
         _svg_line_chart(
             "Top-4 & Top-1 Rates (%)",
             xs,
@@ -1275,7 +1871,7 @@ def render_dashboard_html(
             [("dec/s", fps_list, "#60a5fa")],
             y_min=0.0,
         ),
-    ]
+    ])
     if any(v is not None and v > 0 for v in iter_s_list):
         charts.append(
             _svg_line_chart(
@@ -1316,12 +1912,26 @@ def render_dashboard_html(
         rows,
         resource_samples,
     )
+    eval_section_html = _render_eval_progress_section(
+        run_dir.name,
+        eval_records,
+        rows,
+        include_pfsp_chart=False,
+        show_standalone_link=True,
+    )
     quoted_run = urllib.parse.quote(run_dir.name, safe="")
     gpu_hdr_path = f"/runs/{quoted_run}/gpu.html" if run_dir.name.endswith(".gpu") else f"/runs/{quoted_run}.gpu.html"
     gpu_header_link = (
         f' | <a href="{html.escape(gpu_hdr_path)}" '
         f'onclick="location.href=this.getAttribute(\'href\')+location.search;return false;">GPU Monitor</a>'
     )
+    eval_header_link = ""
+    if eval_records or has_pfsp:
+        eval_hdr_path = f"/runs/{quoted_run}/evals.html" if run_dir.name.endswith(".evals") else f"/runs/{quoted_run}.evals.html"
+        eval_header_link = (
+            f' | <a href="{html.escape(eval_hdr_path)}" '
+            f'onclick="location.href=this.getAttribute(\'href\')+location.search;return false;">R1/R2/R3 Evals</a>'
+        )
     log_tail = html.escape(read_log_tail(run_dir / "train.log", max_lines=log_tail_lines))
 
     doc = f"""<!doctype html>
@@ -1402,13 +2012,14 @@ def render_dashboard_html(
   .gpu-temp-hot {{ color:#f87171; }}
   .gpu-wave-card {{ margin-bottom:12px; }}
   .gpu-iter-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:10px; }}
+  {_EVAL_PROGRESS_CSS}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <h1>{html.escape(page_title)}</h1>
-    <div class="meta">Updated: {html.escape(summary['updated_at_cn'])} | Auto-refresh 30s{gpu_header_link} | <a href="/" onclick="location.href='/'+location.search;return false;">All Runs</a></div>
+    <div class="meta">Updated: {html.escape(summary['updated_at_cn'])} | Auto-refresh 30s{gpu_header_link}{eval_header_link} | <a href="/" onclick="location.href='/'+location.search;return false;">All Runs</a></div>
   </header>
   {health_banner}
   <section class="kpis">
@@ -1422,6 +2033,7 @@ def render_dashboard_html(
     <div class="kpi {dpg_cls}"><div class="lbl">Dec / Game</div><div class="val">{dpg_str}</div><div class="sub">halt &gt; 1500 x3</div></div>
   </section>
   {gpu_section_html}
+  {eval_section_html}
   <section class="grid">
     {"".join(charts)}
   </section>

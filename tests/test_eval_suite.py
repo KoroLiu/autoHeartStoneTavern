@@ -374,3 +374,82 @@ def test_curves_file_without_curve_source_is_refused(suite_inputs, tmp_path, ben
     argv = _argv({**suite_inputs, "curves": bad}, tmp_path / "out", bench_root)
     with pytest.raises(SystemExit, match="curve_source"):
         eval_suite.main(argv)
+
+
+# ---------------------------------------------------------------- parallel sharded watch (--step-stride, --shard-index/--shard-total)
+def test_watch_step_stride_and_sharding_partition_disjoint_complete(
+    tmp_path, tiny_model_cfg, tiny_adapter, static_meta_table
+):
+    ck = tmp_path / "run" / "checkpoints"
+    ck.mkdir(parents=True)
+    all_steps = [25, 50, 75, 100, 125, 150, 175, 200]
+    for step in all_steps:
+        _tiny_ckpt(ck / f"slim_step_{step:08d}.pt", tiny_model_cfg, tiny_adapter, static_meta_table, step)
+
+    # Pure partitioning helper: stride=0, 4 shards -> disjoint complete union of all 8 steps
+    shard_steps = []
+    for idx in range(4):
+        picked = eval_suite.select_watch_checkpoints(ck, step_stride=0, shard_index=idx, shard_total=4)
+        shard_steps.append([s for s, _, _ in picked])
+    assert shard_steps == [[25, 125], [50, 150], [75, 175], [100, 200]]
+    flat = [s for grp in shard_steps for s in grp]
+    assert len(flat) == len(all_steps) and sorted(flat) == all_steps
+
+    # Stride=50 filters to [50, 100, 150, 200], then 2 shards -> [50, 150] and [100, 200]
+    s0 = [s for s, _, _ in eval_suite.select_watch_checkpoints(ck, step_stride=50, shard_index=0, shard_total=2)]
+    s1 = [s for s, _, _ in eval_suite.select_watch_checkpoints(ck, step_stride=50, shard_index=1, shard_total=2)]
+    assert s0 == [50, 150] and s1 == [100, 200]
+
+    # End-to-end watch with --step-stride 50 and 2 shards evaluates only assigned checkpoints
+    out_dir = tmp_path / "evals"
+    base_argv = [
+        "--watch", str(ck), "--every-slim", "--name", "runS", "--out", str(out_dir), "--seedset", "smoke",
+        "--r1-tiers", "T0", "--r1-games", "4", "--r1-chunk", "4", "--r2", "", "--decoding", "greedy",
+        "--threads", "1", "--device", "cpu", "--max-polls", "1", "--step-stride", "50", "--shard-total", "2",
+    ]
+    assert eval_suite.main([*base_argv, "--shard-index", "0"]) == 0
+    assert sorted(p.name for p in out_dir.iterdir()) == ["runS_step00000050", "runS_step00000150"]
+
+    assert eval_suite.main([*base_argv, "--shard-index", "1"]) == 0
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        "runS_step00000050",
+        "runS_step00000100",
+        "runS_step00000150",
+        "runS_step00000200",
+    ]
+
+    # Single-worker re-run with defaults (shard-total=1) skips already-complete checkpoints without config mismatch
+    single_argv = [
+        "--watch", str(ck), "--every-slim", "--name", "runS", "--out", str(out_dir), "--seedset", "smoke",
+        "--r1-tiers", "T0", "--r1-games", "4", "--r1-chunk", "4", "--r2", "", "--decoding", "greedy",
+        "--threads", "1", "--device", "cpu", "--max-polls", "1", "--step-stride", "50",
+    ]
+    mtimes = {
+        p.name: (p / "summary.json").stat().st_mtime_ns
+        for p in out_dir.iterdir()
+    }
+    assert eval_suite.main(single_argv) == 0
+    assert {p.name: (p / "summary.json").stat().st_mtime_ns for p in out_dir.iterdir()} == mtimes
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--step-stride", "-1"],
+        ["--shard-total", "0"],
+        ["--shard-total", "-2"],
+        ["--shard-total", "4", "--shard-index", "-1"],
+        ["--shard-total", "4", "--shard-index", "4"],
+        ["--shard-total", "1", "--shard-index", "1"],
+    ],
+)
+def test_watch_invalid_stride_or_shard_args_rejected(tmp_path, extra_args):
+    ck = tmp_path / "ckpts"
+    ck.mkdir()
+    argv = [
+        "--watch", str(ck), "--every-slim", "--name", "runBad", "--out", str(tmp_path / "out"),
+        "--seedset", "smoke", "--r1-tiers", "T0", "--r1-games", "4", "--r2", "", "--decoding", "greedy",
+        "--max-polls", "1", *extra_args,
+    ]
+    with pytest.raises(SystemExit, match="step-stride|shard"):
+        eval_suite.main(argv)

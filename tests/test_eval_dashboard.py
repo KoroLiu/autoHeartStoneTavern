@@ -1,0 +1,470 @@
+"""TDD tests for PFSP win-rate & R1/R2/R3 external evaluation charts on dashboard.py and dashboard_receiver.py."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import sys
+import threading
+import urllib.error
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+from autotavern_rl import dashboard
+
+
+def _load_receiver_module():
+    spec = importlib.util.spec_from_file_location(
+        "dashboard_receiver_eval_test",
+        Path(__file__).resolve().parents[1] / "scripts" / "dashboard_receiver.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _AnchorNestingChecker(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.nested_found = False
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag.lower() == "a":
+            if self.depth > 0:
+                self.nested_found = True
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a":
+            self.depth = max(0, self.depth - 1)
+
+
+def _make_pfsp_metrics_rows(n_iters: int = 6) -> list[dict]:
+    rows = []
+    for it in range(1, n_iters + 1):
+        wr_map = {"init": 0.50 + 0.025 * it}
+        if it >= 3:
+            wr_map["step_000050"] = 0.48 + 0.015 * it
+        if it >= 5:
+            wr_map["step_000100"] = 0.45 + 0.01 * it
+        rows.append(
+            {
+                "iteration": it * 25,
+                "wall_time_s": 1796500000.0 + it * 500.0,
+                "elapsed_s": it * 500.0,
+                "iter_s": 20.0,
+                "rollout_s": 13.0,
+                "update_s": 7.0,
+                "total_decisions": it * 25 * 65536,
+                "decisions_per_sec": 3276.8,
+                "decisions_per_game": 285.0,
+                "world_size": 4,
+                "precision": "fp32",
+                "mode": "mixed",
+                "completed_games": 256.0,
+                "completed_tables": 128,
+                "avg_placement": 3.40,
+                "top1_rate": 0.16,
+                "top4_rate": 0.66,
+                "explained_variance": 0.62,
+                "placement_acc": 0.39,
+                "entropy": 0.55,
+                "norm_entropy": 0.17,
+                "approx_kl": 0.002,
+                "pfsp_win_rates": wr_map,
+                "opponent_exposure": {"init": 40, "step_000050": 50},
+            }
+        )
+    return rows
+
+
+def _make_eval_summary(
+    name: str,
+    *,
+    t0_s: float = 1.55,
+    t2_s: float = 1.90,
+    t3_s: float = 3.20,
+    t3_g: float = 3.25,
+    t4_s: float = 6.05,
+    t4_g: float = 6.10,
+    r2_dec: float = 0.3125,
+    r2_pm: float = 0.30,
+    r2_vr: float = 0.315,
+    r3_cand: float = 31.5,
+    r3_vs_l575: float = 6.40,
+    status: str = "complete",
+    pending: list[str] | None = None,
+) -> dict:
+    completed = [
+        "r1_T0_sample",
+        "r1_T0_greedy",
+        "r1_T2_sample",
+        "r1_T3_sample",
+        "r1_T3_greedy",
+        "r1_T4_sample",
+        "r1_T4_greedy",
+        "r2_network",
+        "r3",
+    ]
+    if pending:
+        completed = [k for k in completed if k not in pending]
+    results = {
+        "r1_T0_sample": {"avg_placement": {"mean": t0_s}, "n": 512},
+        "r1_T2_sample": {"avg_placement": {"mean": t2_s}, "n": 512},
+        "r1_T3_sample": {"avg_placement": {"mean": t3_s}, "n": 512},
+        "r1_T3_greedy": {"avg_placement": {"mean": t3_g}, "n": 512},
+        "r1_T4_sample": {"avg_placement": {"mean": t4_s}, "n": 512},
+        "r1_T4_greedy": {"avg_placement": {"mean": t4_g}, "n": 512},
+        "r2_network": {
+            "decision_accuracy": r2_dec,
+            "groups": {"engine_combat": 1.0, "policy_map": r2_pm, "value_rank": r2_vr},
+            "fallback_count": 0,
+        },
+        "r3": {
+            "candidate": {"conservative": r3_cand, "mu": r3_cand + 6.0, "sigma": 2.0},
+            "held_out": {
+                "L-575": {
+                    "candidate_conservative": r3_cand,
+                    "ref_conservative": r3_cand - r3_vs_l575,
+                    "candidate_minus_ref": r3_vs_l575,
+                    "candidate_above_ref": r3_vs_l575 > 0,
+                }
+            },
+            "n_tables": 256,
+        },
+    }
+    if pending:
+        for k in pending:
+            results.pop(k, None)
+    return {
+        "name": name,
+        "status": status,
+        "completed": completed,
+        "pending": list(pending or []),
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. dashboard.py: PFSP title fix, PFSP win-rate chart, #eval-progress-section
+# ---------------------------------------------------------------------------
+
+
+def test_dashboard_pfsp_title_winrate_chart_and_summary(tmp_path):
+    run_dir = tmp_path / "runs" / "stage2b_pfsp"
+    run_dir.mkdir(parents=True)
+    rows = _make_pfsp_metrics_rows(n_iters=6)
+    (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    _, doc, summary = dashboard.write_dashboard(run_dir)
+
+    assert "Avg Placement (PFSP Self-Play vs Pool, Lower is Better)" in doc
+    assert "train_pfsp_place" in doc
+    assert "4v4 Train" not in doc
+
+    # PFSP Win-Rate chart & summary field
+    assert summary["pfsp_init_win_rate"] == pytest.approx(0.65, abs=1e-4)
+    assert "vs init (L-600)" in doc
+    assert "pool_min" in doc
+    assert "pool_mean" in doc
+    assert "Parity (50%)" in doc
+
+    # Without evals/, external eval section is not rendered
+    assert 'id="eval-progress-section"' not in doc
+
+
+def test_dashboard_renders_eval_progress_from_local_subdir_layout(tmp_path):
+    run_dir = tmp_path / "runs" / "stage2b_local_evals"
+    run_dir.mkdir(parents=True)
+    rows = _make_pfsp_metrics_rows(n_iters=4)
+    (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    evals_dir = run_dir / "evals"
+    for step, t3, t4, dec, pm, r3 in (
+        (25, 3.75, 6.50, 0.299, 0.30, 2.55),
+        (100, 3.30, 6.19, 0.302, 0.3125, 4.85),
+        (300, 3.04, 5.97, 0.327, 0.30, 11.30),
+    ):
+        d = evals_dir / f"run1_step{step:08d}"
+        d.mkdir(parents=True)
+        (d / "summary.json").write_text(
+            json.dumps(_make_eval_summary(f"run1_step{step:08d}", t3_s=t3, t4_s=t4, r2_dec=dec, r2_pm=pm, r3_vs_l575=r3)),
+            encoding="utf-8",
+        )
+
+    # Also add a partial/in-progress step 325 (only R1 T0/T3 done, R3 pending)
+    d325 = evals_dir / "run1_step00000325"
+    d325.mkdir(parents=True)
+    (d325 / "summary.json").write_text(
+        json.dumps(
+            _make_eval_summary(
+                "run1_step00000325",
+                t3_s=3.01,
+                status="running",
+                pending=["r1_T4_sample", "r1_T4_greedy", "r2_network", "r3"],
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    _, doc, _ = dashboard.write_dashboard(run_dir)
+    assert 'id="eval-progress-section"' in doc
+    assert "R1 Ladder Avg Placement" in doc
+    assert "R2 TavernBench 288-Task Accuracy" in doc
+    assert "R3 OpenSkill vs HELD_OUT L-575" in doc
+    assert "step 300" in doc or "300" in doc
+    assert "11.30" in doc
+    assert "24/80" in doc or "25/80" in doc
+    assert "running" in doc and "complete" in doc
+
+
+def test_dashboard_renders_eval_progress_from_flat_vps_layout(tmp_path):
+    run_dir = tmp_path / "runs" / "stage2b_flat_evals"
+    evals_dir = run_dir / "evals"
+    evals_dir.mkdir(parents=True)
+    rows = _make_pfsp_metrics_rows(n_iters=2)
+    (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    (evals_dir / "run1_step00000050__summary.json").write_text(
+        json.dumps(_make_eval_summary("run1_step00000050", t3_s=3.55, r3_vs_l575=4.12)),
+        encoding="utf-8",
+    )
+    (evals_dir / "run1_step00000100__summary.json").write_text(
+        json.dumps(_make_eval_summary("run1_step00000100", t3_s=3.18, r3_vs_l575=8.76)),
+        encoding="utf-8",
+    )
+    # Hidden VPS meta file must be ignored cleanly
+    (evals_dir / ".run1_step00000100__summary.json.meta.json").write_text('{"sha256": "abc"}', encoding="utf-8")
+
+    _, doc, _ = dashboard.write_dashboard(run_dir)
+    assert 'id="eval-progress-section"' in doc
+    assert "3.18" in doc
+    assert "8.76" in doc
+
+
+def test_dashboard_backward_compat_without_pfsp_or_evals(tmp_path):
+    run_dir = tmp_path / "runs" / "legacy_bots"
+    run_dir.mkdir(parents=True)
+    rec = {
+        "iteration": 1,
+        "wall_time_s": 1700000000.0,
+        "elapsed_s": 10.0,
+        "total_decisions": 1024,
+        "decisions_per_sec": 102.4,
+        "decisions_per_game": 128.0,
+        "world_size": 1,
+        "mode": "bots",
+        "completed_games": 8.0,
+        "avg_placement": 4.5,
+        "top1_rate": 0.1,
+        "top4_rate": 0.5,
+        "explained_variance": 0.2,
+        "placement_acc": 0.3,
+        "entropy": 1.2,
+        "approx_kl": 0.001,
+    }
+    (run_dir / "metrics.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    _, doc, summary = dashboard.write_dashboard(run_dir)
+    assert summary["pfsp_init_win_rate"] is None
+    assert "Avg Placement (1v7 Bots, Lower is Better)" in doc
+    assert 'id="eval-progress-section"' not in doc
+    assert "vs init (L-600)" not in doc
+
+
+# ---------------------------------------------------------------------------
+# 2. scripts/dashboard_receiver.py: stdlib-only, /evals.html, live injection, index
+# ---------------------------------------------------------------------------
+
+
+def test_receiver_remains_strictly_stdlib_only():
+    src_path = Path(__file__).resolve().parents[1] / "scripts" / "dashboard_receiver.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    allowed = set(sys.stdlib_module_names) | {"__future__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] in allowed, f"Non-stdlib import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            assert (node.module or "").split(".")[0] in allowed, f"Non-stdlib from-import: {node.module}"
+
+
+def test_receiver_evals_routes_live_injection_index_and_resilience(tmp_path):
+    receiver = _load_receiver_module()
+    data_dir = tmp_path / "vps_eval_data"
+    data_dir.mkdir()
+
+    run_name = "stage2b_run1_demo"
+    rows = _make_pfsp_metrics_rows(n_iters=6)
+    # Also include occupied GPU telemetry so BOTH #gpu-monitor-section and #eval-progress-section inject cleanly
+    for r in rows:
+        r["resources"] = {
+            "n_samples": 2,
+            "gpus": [
+                {
+                    "id": 4,
+                    "util_mean": 72.0,
+                    "util_max": 95.0,
+                    "mem_used_mb_mean": 8800.0,
+                    "mem_used_mb_max": 8900.0,
+                    "mem_total_mb_mean": 49140.0,
+                    "power_w_mean": 310.0,
+                    "power_w_max": 400.0,
+                    "temp_c_mean": 58.0,
+                    "temp_c_max": 63.0,
+                    "foreign_pids_max": 0.0,
+                }
+            ],
+            "cpu_pct_mean": 110.0,
+            "rss_gb_max": 2.9,
+            "disk_free_gb_min": 180.0,
+        }
+
+    (data_dir / f"{run_name}.json").write_text(
+        json.dumps(
+            {
+                "run_name": run_name,
+                "status": "completed",
+                "status_reason": "已分配 GPU [4]，训练完成",
+                "health": "HEALTHY",
+                "iteration": 150,
+                "world_size": 1,
+                "avg_placement": 3.40,
+                "best_placement": 3.25,
+                "top4_rate": 0.66,
+                "decisions_per_game": 285.0,
+                "decisions_per_sec": 3276.8,
+                "elapsed_s": 3000.0,
+                "updated_at_cn": "2026-12-05 22:00:00 CST",
+                "received_at": 1796505000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / f"{run_name}.metrics.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    legacy_html = (
+        "<!doctype html><html><head><title>Legacy Run1</title><style>body{background:#0f141e;}</style></head>"
+        '<body><div class="wrap"><header><h1>Legacy Run1</h1>'
+        '<div class="meta">Updated: now | <a href="/">All Runs</a></div></header>'
+        '<section class="grid"><div class="card">Old Chart</div></section>'
+        "</div></body></html>"
+    )
+    (data_dir / f"{run_name}.html").write_text(legacy_html, encoding="utf-8")
+
+    # Seed flat VPS evals + one fallback-only partial step (without summary.json) + one corrupted JSON
+    evals_dir = data_dir / "files" / run_name / "evals"
+    evals_dir.mkdir(parents=True)
+    (evals_dir / "run1_step00000025__summary.json").write_text(
+        json.dumps(_make_eval_summary("run1_step00000025", t3_s=3.75, t4_s=6.50, r2_dec=0.299, r2_pm=0.30, r3_vs_l575=2.55)),
+        encoding="utf-8",
+    )
+    (evals_dir / "run1_step00000100__summary.json").write_text(
+        json.dumps(_make_eval_summary("run1_step00000100", t3_s=3.30, t4_s=6.19, r2_dec=0.3125, r2_pm=0.3125, r3_vs_l575=9.10)),
+        encoding="utf-8",
+    )
+    # Fallback individual JSON without summary.json (in-progress step 125)
+    (evals_dir / "run1_step00000125__r1_T3_sample.json").write_text(
+        json.dumps({"avg_placement": {"mean": 3.11}, "n": 512}),
+        encoding="utf-8",
+    )
+    # Corrupted summary JSON must be ignored without crashing
+    (evals_dir / "run1_step00000150__summary.json").write_text("{broken json", encoding="utf-8")
+    (evals_dir / ".run1_step00000100__summary.json.meta.json").write_text('{"sha256":"deadbeef"}', encoding="utf-8")
+
+    # Seed a modern run that ALREADY has id="eval-progress-section" -> MUST NOT double-inject
+    run_modern = "stage2b_already_rendered"
+    (data_dir / f"{run_modern}.json").write_text(
+        json.dumps({"run_name": run_modern, "status": "running", "received_at": 1796505100.0}),
+        encoding="utf-8",
+    )
+    (data_dir / f"{run_modern}.metrics.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    (data_dir / f"{run_modern}.html").write_text(
+        '<!doctype html><html><head></head><body><section id="eval-progress-section">existing</section><section class="grid"></section></body></html>',
+        encoding="utf-8",
+    )
+
+    # Seed a run literally named `demo.evals` to verify anti-shadowing
+    (data_dir / "demo.evals.html").write_text("<html><body>DEMO_EVALS_DASHBOARD</body></html>", encoding="utf-8")
+    (data_dir / "demo.evals.json").write_text(
+        json.dumps({"run_name": "demo.evals", "status": "completed", "received_at": 1796505200.0}),
+        encoding="utf-8",
+    )
+
+    srv = receiver.create_server("127.0.0.1", 0, data_dir, upload_token="up-tok", view_token="vk-999")
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        # 1. Auth required on both eval routes
+        for route in (f"/runs/{run_name}.evals.html", f"/runs/{run_name}/evals.html"):
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                direct.open(f"http://127.0.0.1:{port}{route}")
+            assert exc.value.code == 401
+
+        # 2. Invalid run name rejected with 400
+        for bad_route in ("/runs/.hidden.evals.html", "/runs/.hidden/evals.html"):
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                direct.open(f"http://127.0.0.1:{port}{bad_route}?key=vk-999")
+            assert exc.value.code == 400
+
+        # 3. Missing run returns 404
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            direct.open(f"http://127.0.0.1:{port}/runs/missing_run/evals.html?key=vk-999")
+        assert exc.value.code == 404
+
+        # 4. Both /runs/<run>.evals.html and /runs/<run>/evals.html render full PFSP + R1/R2/R3 page
+        for route in (f"/runs/{run_name}.evals.html?key=vk-999", f"/runs/{run_name}/evals.html?key=vk-999"):
+            page = direct.open(f"http://127.0.0.1:{port}{route}").read().decode("utf-8")
+            assert 'content="30"' in page
+            assert f"/runs/{run_name}.html?key=vk-999" in page
+            assert f"/runs/{run_name}.gpu.html?key=vk-999" in page or f"/runs/{run_name}/gpu.html?key=vk-999" in page
+            assert "/?key=vk-999" in page
+            assert "vs init (L-600)" in page
+            assert "Parity (50%)" in page
+            assert "R1 Ladder Avg Placement" in page
+            assert "R2 TavernBench 288-Task Accuracy" in page
+            assert "R3 OpenSkill vs HELD_OUT L-575" in page
+            assert "3.30" in page and "9.10" in page and "3.11" in page
+
+        # 5. Live injection into legacy /runs/<run>.html injects BOTH #gpu-monitor-section AND #eval-progress-section
+        injected = direct.open(f"http://127.0.0.1:{port}/runs/{run_name}.html?key=vk-999").read().decode("utf-8")
+        assert injected.count('id="gpu-monitor-section"') == 1
+        assert injected.count('id="eval-progress-section"') == 1
+        # Order: gpu-monitor-section -> eval-progress-section -> grid
+        assert injected.index('id="gpu-monitor-section"') < injected.index('id="eval-progress-section"')
+        assert injected.index('id="eval-progress-section"') < injected.index('<section class="grid">')
+        assert "vs init (L-600)" in injected
+        assert "9.10" in injected
+        assert f"{run_name}.evals.html" in injected or f"{run_name}/evals.html" in injected
+
+        # 6. No double-injection on modern HTML
+        modern_doc = direct.open(f"http://127.0.0.1:{port}/runs/{run_modern}.html?key=vk-999").read().decode("utf-8")
+        assert modern_doc.count('id="eval-progress-section"') == 1
+
+        # 7. Anti-shadowing for run literally named `demo.evals`
+        demo_dash = direct.open(f"http://127.0.0.1:{port}/runs/demo.evals.html?key=vk-999").read().decode("utf-8")
+        assert "DEMO_EVALS_DASHBOARD" in demo_dash
+        demo_evals = direct.open(f"http://127.0.0.1:{port}/runs/demo.evals/evals.html?key=vk-999").read().decode("utf-8")
+        assert 'id="eval-progress-section"' in demo_evals and "demo.evals" in demo_evals
+
+        # 8. Index page has R1/R2/R3 eval quick link with ?key=, stats snippet, and ZERO nested <a>
+        idx = direct.open(f"http://127.0.0.1:{port}/?key=vk-999").read().decode("utf-8")
+        checker = _AnchorNestingChecker()
+        checker.feed(idx)
+        assert checker.nested_found is False, "Index HTML must not nest <a> inside <a>"
+        assert "R1/R2/R3 评估" in idx
+        assert f"/runs/{run_name}.evals.html?key=vk-999" in idx or f"/runs/{run_name}/evals.html?key=vk-999" in idx
+        assert "9.10" in idx or "3.30" in idx
+    finally:
+        srv.shutdown()
+        srv.server_close()
