@@ -595,7 +595,8 @@ def test_codex_r1_p1_regressions(tmp_path):
     # Also verify pre-fix HTML containing PFSP chart without `data-chart` attribute does NOT get a duplicate chart
     legacy_pfsp_doc = pfsp_doc.replace(' data-chart="pfsp-winrate"', "")
     served_legacy_pfsp = receiver._inject_eval_into_legacy_html(legacy_pfsp_doc, vps_dir, "pfsp_only")
-    assert served_legacy_pfsp.count("PFSP Win Rate vs Opponent Pool") == 1
+    assert served_legacy_pfsp == legacy_pfsp_doc
+    assert served_legacy_pfsp.count("<h3>PFSP Win Rate vs Opponent Pool (%)</h3>") == 1
     assert 'id="eval-progress-section"' not in served_legacy_pfsp
 
     # P1 #7: Deeply nested JSON (triggers RecursionError in json.loads) must NOT crash loader or index
