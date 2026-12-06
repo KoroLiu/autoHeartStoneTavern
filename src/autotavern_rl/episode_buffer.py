@@ -438,7 +438,13 @@ def collect_complete_episodes(
 
             snap_by_sha: dict[str, np.ndarray] = {}
             snap_filters: dict[str, ActionFilter] = {}
+            snap_models: dict[str, Any] = {}
             snap_ckpt_by_sha: dict[str, str] = {}
+            snap_amp_dtype = (
+                opponent_mixer.resolve_snapshot_amp_dtype(amp_dtype)
+                if opponent_mixer is not None and hasattr(opponent_mixer, "resolve_snapshot_amp_dtype")
+                else amp_dtype
+            )
             if plan is not None:
                 sha_lists: dict[str, list[int]] = {}
                 for s_idx_i, (opp_name, opp_sha) in enumerate(zip(plan.slot_opp_name, plan.slot_opp_sha)):
@@ -449,6 +455,7 @@ def collect_complete_episodes(
                 for sha, s_list in sha_lists.items():
                     snap_by_sha[sha] = np.asarray(s_list, dtype=np.int64)
                     snap_m = opponent_mixer.get_model(sha, snap_ckpt_by_sha[sha])
+                    snap_models[sha] = snap_m
                     snap_filters[sha] = ActionFilter.from_model(n_slots, snap_m)
 
             slot_done = np.zeros(n_slots, dtype=bool)
@@ -577,25 +584,49 @@ def collect_complete_episodes(
                             if diag is not None:
                                 diag.before_step(int(slot_i), int(act_np[k]), m_act[k])
 
-                    # Frozen snapshot seats: batched by weight sha256, identical ActionFilter, NEVER in RolloutBatch
+                    # Frozen snapshot seats: batched by weight sha256, identical ActionFilter, NEVER in RolloutBatch.
+                    # Single encode + single H2D + deferred single D2H sync avoids per-snapshot CUDA stalls.
                     snap_moved: list[tuple[str, np.ndarray]] = []
                     if snap_by_sha and len(active_idx) > 0:
+                        snap_groups: list[tuple[str, np.ndarray, np.ndarray]] = []
                         for sha, sha_slots in snap_by_sha.items():
                             s_idx = sha_slots[ready[sha_slots] & ~slot_done[sha_slots]]
                             if s_idx.size == 0:
                                 continue
                             f_s = obs["features"][s_idx]
-                            c_s = obs["cards"][s_idx]
                             m_s = snap_filters[sha].apply(f_s, obs["action_mask"][s_idx], s_idx)
-                            t_s0 = time.perf_counter()
-                            b_s = adapter.encode_batch(f_s, c_s, device=device)
-                            mt_s = torch.from_numpy(m_s).to(device, non_blocking=True)
-                            snap_m = opponent_mixer.get_model(sha, snap_ckpt_by_sha[sha])
-                            with _amp_context(device, amp_dtype):
-                                a_s, _, _ = snap_m.act(b_s, mt_s, deterministic=False)
-                            actions_arr[s_idx] = a_s.cpu().numpy()
-                            t_snapshot_infer += time.perf_counter() - t_s0
+                            snap_groups.append((sha, s_idx, m_s))
                             snap_moved.append((sha, s_idx))
+                        if snap_groups:
+                            t_s0 = time.perf_counter()
+                            if len(snap_groups) == 1:
+                                sha0, s_idx0, m_s0 = snap_groups[0]
+                                b_s = adapter.encode_batch(
+                                    obs["features"][s_idx0], obs["cards"][s_idx0], device=device
+                                )
+                                mt_s = torch.from_numpy(m_s0).to(device, non_blocking=True)
+                                with _amp_context(device, snap_amp_dtype):
+                                    a_s, _, _ = snap_models[sha0].act(b_s, mt_s, deterministic=False)
+                                actions_arr[s_idx0] = a_s.cpu().numpy()
+                            else:
+                                all_s_idx = np.concatenate([g[1] for g in snap_groups], axis=0)
+                                all_m_s = np.concatenate([g[2] for g in snap_groups], axis=0)
+                                b_all = adapter.encode_batch(
+                                    obs["features"][all_s_idx], obs["cards"][all_s_idx], device=device
+                                )
+                                mt_all = torch.from_numpy(all_m_s).to(device, non_blocking=True)
+                                acts_gpu: list[torch.Tensor] = []
+                                offset = 0
+                                with _amp_context(device, snap_amp_dtype):
+                                    for sha, s_idx, _ in snap_groups:
+                                        end = offset + int(s_idx.size)
+                                        b_sub = {k: v[offset:end] for k, v in b_all.items()}
+                                        mt_sub = mt_all[offset:end]
+                                        offset = end
+                                        a_s, _, _ = snap_models[sha].act(b_sub, mt_sub, deterministic=False)
+                                        acts_gpu.append(a_s)
+                                actions_arr[all_s_idx] = torch.cat(acts_gpu, dim=0).cpu().numpy()
+                            t_snapshot_infer += time.perf_counter() - t_s0
 
                     t0 = time.perf_counter()
                     rewards, dones, info = env.step(actions_arr)

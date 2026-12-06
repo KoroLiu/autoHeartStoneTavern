@@ -122,6 +122,8 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "mix_library",
         "mix_max_active",
         "mix_register_every_iters",
+        "mix_wave_max_snapshots",
+        "mix_snapshot_precision",
     }
 )
 

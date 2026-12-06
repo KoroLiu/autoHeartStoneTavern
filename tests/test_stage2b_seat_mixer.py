@@ -298,3 +298,251 @@ def test_ddp_startup_pool_init_error_propagates_without_deadlock(tmp_path: Path,
     )
     results = dict([q.get(timeout=15), q.get(timeout=15)])
     assert results == {0: "DiskGuardError", 1: "DiskGuardError"}
+
+
+def test_stage2b_resume_with_wave_max_snapshots_and_snapshot_bf16_preserves_on_policy_ratio(
+    tmp_path: Path, tiny_model_cfg
+):
+    """Verify seamless --resume from a legacy checkpoint into wave_max_snapshots=2 + snapshot_precision=bf16
+    keeps learner strictly fp32 on-policy (first_mb_ratio_max_err < 1e-4) and batches multi-snapshot inference."""
+    src_dir = tmp_path / "runs" / "src_init"
+    base_cfg = TrainConfig(
+        seed=SEEDSET_SMOKE,
+        mode="mixed",
+        n_games_per_rank=2,
+        threads_per_rank=1,
+        target_decisions_per_iter=64,
+        max_aligned_decisions_per_iter=64,
+        total_iterations=1,
+        minibatch_size=32,
+        micro_batch_size=16,
+        epochs=1,
+        precision="fp32",
+        allow_tf32=False,
+        compile=False,
+        eval_every_iters=0,
+        slim_every_iters=0,
+        checkpoint_every_iters=1,
+        keep_full_checkpoints=2,
+        max_runs_gb=2.0,
+        min_partition_free_gb=0.001,
+    )
+    run_training(tiny_model_cfg, base_cfg, src_dir, device_override="cpu")
+    src_ckpt = CheckpointManager(src_dir).latest_path()
+    assert src_ckpt is not None
+
+    # Phase 1: run 2 iters with legacy opponent_mix (no wave_max_snapshots / snapshot_precision)
+    run_dir = tmp_path / "runs" / "run1_resume_fast"
+    cfg_phase1 = TrainConfig(
+        **{
+            **asdict(base_cfg),
+            "total_iterations": 2,
+            "init_from": str(src_ckpt),
+            "opponent_mix": {
+                "learners": 2,
+                "snapshots": 4,
+                "bots": 2,
+                "library": 0,
+                "register_every_iters": 1,
+                "max_active": 4,
+                "max_copies_per_table": 2,
+            },
+        }
+    )
+    run_training(tiny_model_cfg, cfg_phase1, run_dir, device_override="cpu")
+
+    # Phase 2: resume to iter 4 with wave_max_snapshots=2 + snapshot_precision="bf16" (learner stays fp32)
+    cfg_phase2 = TrainConfig(
+        **{
+            **asdict(cfg_phase1),
+            "total_iterations": 4,
+            "init_from": None,
+            "opponent_mix": {
+                **cfg_phase1.opponent_mix,
+                "wave_max_snapshots": 2,
+                "snapshot_precision": "bf16",
+            },
+        }
+    )
+    run_training(tiny_model_cfg, cfg_phase2, run_dir, resume=True, device_override="cpu")
+
+    rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["iteration"] for r in rows] == [1, 2, 3, 4]
+    for r in rows[2:]:
+        assert r["first_mb_ratio_max_err"] < 1e-4
+        assert r["t_snapshot_infer"] >= 0.0
+        assert len(r["pfsp_win_rates"]) >= 3
+    manifest = json.loads((run_dir / "run_manifest_resume_iter000002.json").read_text(encoding="utf-8"))
+    assert manifest["extra"]["mix_wave_max_snapshots"] == 2
+    assert manifest["extra"]["mix_snapshot_precision"] == "bf16"
+
+
+def test_batched_multi_snapshot_routes_distinct_actions_to_exact_slots():
+    """Verify single-encode / single-sync multi-snapshot batching routes each snapshot model's actions
+    back to its exact assigned slots with zero cross-seat swapping."""
+    import taverngym
+    from autotavern_rl.episode_buffer import collect_complete_episodes
+    from autotavern_rl.obs_adapter import ObsAdapter
+    from autotavern_rl.opponent_pool import WaveSeatPlan
+
+    adapter = ObsAdapter(taverngym.layout())
+    recorded_actions: list[np.ndarray] = []
+
+    class _FakeEnv:
+        n_slots = 4
+
+        def __init__(self) -> None:
+            self._step = 0
+            self._base_obs = {
+                "features": np.zeros((4, adapter.obs_floats), dtype=np.float32),
+                "cards": np.zeros((4, adapter.obs_cards), dtype=np.int32),
+                "action_mask": np.zeros((4, 245), dtype=bool),
+                "ready": np.ones(4, dtype=bool),
+            }
+            self._base_obs["action_mask"][:, [0, 1, 2]] = True
+
+        def observe(self) -> dict[str, np.ndarray]:
+            return {k: v.copy() for k, v in self._base_obs.items()}
+
+        def step(self, actions: np.ndarray):
+            recorded_actions.append(np.asarray(actions, dtype=np.int64).copy())
+            self._step += 1
+            done = np.ones(4, dtype=bool)
+            return np.zeros(4, dtype=np.float32), done, {"placement": np.array([1, 2, 3, 4], dtype=np.int64)}
+
+    class _FakeRunner:
+        n_games = 1
+
+        def state_dict(self):
+            return {"wave_counter": 0}
+
+        def make_wave_env(self, controlled=None):
+            return _FakeEnv()
+
+    class _ConstPolicy(torch.nn.Module):
+        def __init__(self, action_id: int) -> None:
+            super().__init__()
+            self.action_id = action_id
+
+        def act(self, batch, mask, deterministic=False):
+            b = mask.shape[0]
+            dev = mask.device
+            return (
+                torch.full((b,), self.action_id, dtype=torch.long, device=dev),
+                torch.zeros(b, dtype=torch.float32, device=dev),
+                torch.zeros(b, dtype=torch.float32, device=dev),
+            )
+
+    class _FakePool:
+        def get_entry(self, name: str):
+            return {"ckpt_path": f"{name}.pt"}
+
+    class _FakeMixer:
+        pool = _FakePool()
+
+        def __init__(self) -> None:
+            self._models = {"sha_a": _ConstPolicy(1), "sha_b": _ConstPolicy(2)}
+
+        def plan_wave(self, n_games: int, wave_idx: int) -> WaveSeatPlan:
+            # Slot 0 = learner (action 0), Slots 1 & 3 = sha_a (action 1), Slot 2 = sha_b (action 2)
+            return WaveSeatPlan(
+                controlled=(0, 1, 2, 3),
+                n_games=1,
+                n_ctrl=4,
+                is_learner_slot=np.array([True, False, False, False], dtype=bool),
+                slot_opp_name=[None, "snap_a", "snap_b", "snap_a"],
+                slot_opp_sha=[None, "sha_a", "sha_b", "sha_a"],
+            )
+
+        def get_model(self, sha: str, ckpt_path: str):
+            return self._models[sha]
+
+        def resolve_snapshot_amp_dtype(self, learner_amp_dtype):
+            return None
+
+    batch = collect_complete_episodes(
+        runner=_FakeRunner(),
+        model=_ConstPolicy(0),
+        adapter=adapter,
+        target_decisions=1,
+        device=torch.device("cpu"),
+        opponent_mixer=_FakeMixer(),
+    )
+    assert batch is not None
+    assert len(recorded_actions) == 1
+    assert recorded_actions[0].tolist() == [0, 1, 2, 1]
+    assert batch.actions.tolist() == [0]  # ONLY learner slot entered RolloutBatch
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()),
+    reason="CUDA with BF16 support required",
+)
+def test_cuda_snapshot_bf16_resume_keeps_fp32_learner_on_policy_exact(tmp_path: Path, tiny_model_cfg):
+    """Real CUDA BF16 test: learner stays fp32 (first_mb_ratio_max_err < 1e-4) while frozen snapshots run BF16."""
+    from autotavern_rl.opponent_pool import OpponentPool, OpponentSeatMixer
+
+    cuda_dev = torch.device("cuda:0")
+    probe_mixer = OpponentSeatMixer(
+        pool=OpponentPool(max_active=4, max_copies_per_table=2),
+        n_learners=2,
+        n_snapshots=4,
+        n_bots=2,
+        device=cuda_dev,
+        wave_max_snapshots=2,
+        snapshot_precision="bf16",
+    )
+    assert probe_mixer.resolve_snapshot_amp_dtype(None) == torch.bfloat16
+
+    run_dir = tmp_path / "runs" / "cuda_snap_bf16"
+    cfg_1 = TrainConfig(
+        seed=SEEDSET_SMOKE,
+        mode="mixed",
+        n_games_per_rank=2,
+        threads_per_rank=1,
+        target_decisions_per_iter=64,
+        max_aligned_decisions_per_iter=64,
+        total_iterations=1,
+        minibatch_size=32,
+        micro_batch_size=16,
+        epochs=1,
+        precision="fp32",
+        allow_tf32=False,
+        compile=False,
+        eval_every_iters=0,
+        slim_every_iters=0,
+        checkpoint_every_iters=1,
+        keep_full_checkpoints=2,
+        max_runs_gb=2.0,
+        min_partition_free_gb=0.001,
+        opponent_mix={
+            "learners": 2,
+            "snapshots": 4,
+            "bots": 2,
+            "library": 0,
+            "register_every_iters": 1,
+            "max_active": 4,
+            "max_copies_per_table": 2,
+            "wave_max_snapshots": 0,
+            "snapshot_precision": "match",
+        },
+    )
+    run_training(tiny_model_cfg, cfg_1, run_dir, device_override="cuda:0")
+
+    cfg_2 = TrainConfig(
+        **{
+            **asdict(cfg_1),
+            "total_iterations": 2,
+            "opponent_mix": {
+                **cfg_1.opponent_mix,
+                "wave_max_snapshots": 2,
+                "snapshot_precision": "bf16",
+            },
+        }
+    )
+    run_training(tiny_model_cfg, cfg_2, run_dir, resume=True, device_override="cuda:0")
+    rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["iteration"] for r in rows] == [1, 2]
+    for r in rows:
+        assert r["first_mb_ratio_max_err"] < 1e-4
+        assert r["t_snapshot_infer"] > 0.0
