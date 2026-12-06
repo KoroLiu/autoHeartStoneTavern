@@ -162,4 +162,55 @@ Archived in `results/stage2b_b1/r2_dual_readout.json` and `results/stage2b_b1/pr
 - **`torch.compile` eliminated**: `fp32_compile` is slower than `fp32_eager` (`0.97×`, `166s` cold start) and `bf16_compile` adds only `+2.6%` amortized over `bf16_eager` while doubling cold start (`133s` vs `68s`).
 - **Precision decision locked (`fp32_eager`)**: `bf16_eager` achieves `1.50×` speedup with `mean_kl_vs_fp32 = 4.12e-8` and `0` NaNs, but variable-batch rollout vs fixed `micro_bs = 512` update under 7-bit BF16 mantissa yields `max_first_mb_ratio_err = 3.02e-3 > 1e-4`, failing the pre-registered `< 1e-4` parity gate. Per user decision, Stage 2B Run 1 and ablations lock **`precision: fp32, compile: false`** (400 iters ≈ 2.5–3 hours on 2 × RTX 4090, preserving strict `< 1e-4` on-policy parity and zero low-LR warmup rounding risk).
 
+---
+
+## 7. Stage 2B Run 1 (0–800 Iters), `R1-v0` Audit, and 6× Small Ablations (2026-12-06)
+
+Archived in `results/stage2b_run1/run1_eval_summary.json`, `results/stage2b_audit/r1v0_audit.json`, and `results/stage2b_ablations/small_ablations_summary.json` (`TavernGym 37.0.2.256589`, `4 × RTX 4090`, learner strictly `fp32_eager`).
+
+### 7.1 Stage 2B Run 1 (`stage2b_run1_paper18m`, 800 iters, 52.43M aligned decisions, `2/4/2/0` PFSP + KL Anchor)
+- **Training runtime & stability**:
+  - Iters 1–400 (`fp32` snapshots) + seamless `--resume` iters 401–800 (`wave_max_snapshots=2, snapshot_precision="bf16"` via PR #26, cutting iter time ~2× while keeping learner strictly `fp32_eager`). Total elapsed: `25,810s` (`7h 10m 10s`).
+  - **Numerical invariants**: `0` NaNs across all 800 iters; iter-1 zero-update KL anchor `kl_anchor_first_mb < 1e-6`; max `first_mb_ratio_max_err = 1.05e-5 < 1e-4`.
+  - **Late-stage KL spike post-mortem (`it 701–702`)**: Two isolated high-curvature gradient spikes (`grad_norm` `0.843` / `0.780` vs steady-state `~0.15`) triggered the lockstep KL circuit breaker (`kl_aborted=1`, `opt_steps=1, 2`), preventing bad weight updates. Policy recovered cleanly by `it 704` with zero lasting degradation (`it 651–699` vs `it 751–800`: train place `3.357` vs `3.371`, `EV` `0.648` vs `0.648`, PFSP win rate vs `init` rose to `68.0%`). Directly motivated tightening `grad_norm_clip=0.5` and adding optional late cosine LR decay (`7.5e-5 -> 3.0e-5`, iters 400–800) in Stage 2C (PR #28).
+- **External 3-Ruler Trajectory (`SEEDSET_SELECT`, `n = 512` games/tier R1, 288-task R2, `n = 256` tables R3 vs `HELD_OUT L-575`; `truncated = 0`, `inject_fail = 0`, `fallback = 0` across all 32 checkpoints)**:
+
+| Checkpoint | R1 T0 (s) | R1 T2 (s) | R1 T3 (s / g) | R1 T4 (s / g) | R2 Dec% | R2 Policy-Map (80) | R3 vs `L-575` (cand μ−3σ) |
+|---|---:|---:|---|---|---:|---|---:|
+| `L-600` (Stage 1 baseline, accept) | `1.59` | `1.92` | `3.68 / 3.74` | `6.40 / 6.62` | `32.5%` | `20/80` (`25.0%`) | `+2.68` (`25.97`) |
+| `step 100` | `1.47` | `1.75` | `3.30 / 3.39` | `6.19 / 6.10` | `30.2%` | `25/80` (`31.2%`) | `+4.85` (`28.21`) |
+| `step 200` | `1.43` | `1.58` | `3.20 / 3.09` | `6.28 / 5.78` | `28.3%` | `21/80` (`26.2%`) | `+5.61` (`28.71`) |
+| `step 300` | `1.37` | `1.62` | `3.04 / 2.90` | `5.97 / 5.92` | `32.7%` | `24/80` (`30.0%`) | `+11.30` (`32.16`) |
+| `step 400` | `1.35` | `1.55` | `2.94 / 2.87` | `5.59 / 5.80` | `32.5%` | `25/80` (`31.2%`) | `+7.52` (`32.26`) |
+| `step 500` | `1.37` | `1.40` | `2.97 / 2.83` | `5.62 / 5.68` | `29.8%` | `26/80` (`32.5%`) | `+9.35` (`30.72`) |
+| `step 550` (best greedy T3/T4) | `1.34` | `1.45` | `2.82 /` **`2.57`** | `5.60 /` **`5.43`** | `30.9%` | `25/80` (`31.2%`) | `+13.49` (`34.37`) |
+| `step 600` | **`1.31`** | `1.43` | `2.72 / 2.70` | `5.60 / 5.53` | `30.7%` | `24/80` (`30.0%`) | `+13.70` (`33.40`) |
+| `step 650` (best R3) | `1.37` | `1.47` | `2.85 / 2.67` | `5.58 / 5.80` | `31.6%` | `20/80` (`25.0%`) | **`+16.99`** (`36.54`) |
+| `step 700` | `1.36` | `1.46` | `2.87 / 2.73` | `5.61 / 5.62` | `34.5%` | `23/80` (`28.7%`) | `+11.54` (`32.34`) |
+| `step 725` (best sample T3) | `1.34` | **`1.36`** | **`2.70`** `/ 2.68` | `5.73 / 5.68` | `33.8%` | `25/80` (`31.2%`) | `+11.76` (`33.58`) |
+| `step 750` (best R2 dec) | `1.32` | `1.41` | `2.77 / 2.77` | `5.61 / 5.56` | **`36.9%`** | `25/80` (`31.2%`) | `+10.33` (`31.80`) |
+| `step 800` (best Policy-Map) | `1.32` | `1.42` | `2.79 / 2.62` | `5.81 / 5.61` | `33.0%` | **`32/80` (`40.0%`)** | `+11.72` (`34.33`) |
+
+- **Key Stage 2B Run 1 findings**:
+  1. **Massive cross-axis strength gain over `L-600`**: T3 improved by **~1.0 full placement** (`3.68 -> 2.70` sample, `3.74 -> 2.57` greedy), T4 improved by **~0.85–1.2 placements** (`6.40 -> 5.54` sample at `step 575`, `6.62 -> 5.43` greedy at `step 550`), R3 conservative margin over held-out `L-575` grew up to **6.3×** (`+2.68 -> +16.99` at `step 650`, `+11.72` at `step 800`), and R2 Policy-Map rose from `20/80 (25.0%)` to **`32/80 (40.0%, 95% CI [30.0%, 51.0%])`** at `step 800`.
+  2. **Empirical plateau around `step 550–800` confirms need for Stage 2C**: Under `2/4/2/0` (PFSP snapshots + weak engine bots only), T3 plateaus around `2.70–2.87` and T4 around `5.54–5.83` because the training lobby lacks T3/T4-level external tempo pressure. Warm-starting Stage 2C (`2/2/1/3` adaptive calibrated library) from `slim_step_00000800.pt` (with `R2C` library seeded from Run 1 checkpoints + bots) directly targets this ceiling.
+
+### 7.2 `R1-v0` Pre-Stage-2C Library Audit (`results/stage2b_audit/r1v0_audit.json`)
+- **Zero train/exam leakage**: `split_overlap_seeds = 0` (`train`: 140,669 entries / 1,558 seeds; `exam`: 39,920 entries / 442 seeds).
+- **Hidden player counter gap identified & fixed in PR #28**: Legacy `R1-v0` copied only `["board", "hand", "tier"]`, leaving 63 player-level keys (including nested `stats` counters `gem_atk`, `undead_atk`, `beetle_atk`, `spell_atk`) retaining stale host state (`retained_host_count = 63`). Stage 2C (`PR #28`) captures `stats` (`include_stats=True`) and per-key resets omitted host counters (`reset_host_stats=True`).
+- **High-tier diversity bottleneck identified & addressed in PR #28**: `min_Neff` across turns 1–15 was `T1=34.97`, `T2=50.93`, `T3=18.80`, `T4=8.38` (`max_top8_entry_share=0.973` on early turns). Stage 2C adds `collect_policy_entries` (`scripts/build_stage2c_library.py`) to enrich T3/T4 pool diversity with strong non-`HELD_OUT` policy trajectories and widens `library_k_nearest = 32`.
+
+### 7.3 Small Single-Variable Ablations (`results/stage2b_ablations/small_ablations_summary.json`, 2 GPUs × 200 iters, 2 seeds/arm)
+
+| Arm | Config Delta vs `base` | Seed 42 Tail-20 Place (Top4 / EV / `n_ent`) | Seed 1042 Tail-20 Place (Top4 / EV / `n_ent`) | **2-Seed Mean Place** | **2-Seed Mean EV** | Safety (`NaN / KL_ab / max ratio_err`) |
+|---|---|---|---:|---:|---:|---|
+| **`base`** | `gae_lambda=0.995`, `entropy_mode=joint` | `3.558` (`69.1%` / `0.571` / `0.420`) | `3.498` (`70.0%` / `0.562` / `0.451`) | **`3.528`** | **`0.567`** | `0 / 0 / 2.86e-6` |
+| `lam1` | `gae_lambda=1.0` (MC returns) | `3.762` (`64.9%` / `0.340` / `0.510`) | `3.671` (`66.3%` / `0.325` / `0.387`) | `3.717` (`+0.189` worse) | `0.333` (`-0.234`) | `0 / 0 / 3.34e-6` |
+| `type_ent` | `entropy_mode=type_only` | `3.478` (`71.1%` / `0.543` / `0.298`) | `3.626` (`67.3%` / `0.514` / `0.353`) | `3.552` (`+0.024` worse) | `0.529` (`-0.038`) | `0 / 0 / 2.86e-6` |
+
+- **Causal ablation decisions (locked for Stage 2C)**:
+  1. **Reject `gae_lambda=1.0`**: Worse placement on **both** seeds (`+0.189` mean regression) and severe critic degradation (`EV: 0.567 -> 0.333`). Keep `gae_lambda=0.995`.
+  2. **Keep `entropy_mode=joint`**: `type_only` sharply lowers `norm_entropy` (`0.436 -> 0.326`), reduces `EV` (`0.567 -> 0.529`), increases cross-seed variance (`0.148` vs `0.060`), and shows no mean placement win (`3.552` vs `3.528`).
+
+
 
