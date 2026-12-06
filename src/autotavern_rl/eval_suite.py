@@ -133,6 +133,61 @@ def _subtasks(args: argparse.Namespace) -> list[str]:
     return keys
 
 
+def _shard_bucket(step: int, *, step_stride: int, shard_total: int) -> int:
+    """Stable shard owner for a checkpoint step, independent of directory mutations/pruning.
+
+    - With `step_stride > 0`: `((step // step_stride) - 1) % shard_total` gives exact balanced
+      round-robin ownership across stride multiples while staying invariant when earlier steps
+      are pruned or restored.
+    - With `step_stride == 0`: deterministic `blake2b(step) % shard_total` stays invariant even
+      across arbitrary/irregular step spacings.
+    """
+    if step_stride > 0:
+        return ((step // step_stride) - 1) % shard_total
+    digest = hashlib.blake2b(f"step:{step}".encode("ascii"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") % shard_total
+
+
+def select_watch_checkpoints(
+    ckpt_dir: Path,
+    *,
+    step_stride: int = 0,
+    shard_index: int = 0,
+    shard_total: int = 1,
+) -> list[tuple[int, str, Path]]:
+    """Return sorted `(step_int, step_str, path)` slim checkpoints assigned to this watch worker.
+
+    When `step_stride > 0`, only checkpoints with `step % step_stride == 0` are retained.
+    When `shard_total > 1`, each checkpoint is assigned deterministically by its own `step`
+    (`_shard_bucket`), so pruning or adding other checkpoints never shifts ownership.
+    """
+    if step_stride < 0:
+        raise SystemExit(f"eval_suite: --step-stride must be >= 0 (got {step_stride})")
+    if shard_total < 1:
+        raise SystemExit(f"eval_suite: --shard-total must be >= 1 (got {shard_total})")
+    if not (0 <= shard_index < shard_total):
+        raise SystemExit(
+            f"eval_suite: --shard-index must satisfy 0 <= shard_index < shard_total "
+            f"(got {shard_index}/{shard_total})"
+        )
+    if not ckpt_dir.is_dir():
+        return []
+    found: list[tuple[int, str, Path]] = []
+    for p in ckpt_dir.iterdir():
+        m = _SLIM_RE.match(p.name)
+        if not m or not p.is_file():
+            continue
+        step_str = m.group(1)
+        step = int(step_str)
+        if step_stride > 0 and (step % step_stride) != 0:
+            continue
+        if shard_total > 1 and _shard_bucket(step, step_stride=step_stride, shard_total=shard_total) != shard_index:
+            continue
+        found.append((step, step_str, p))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
 class _Suite:
     def __init__(self, args: argparse.Namespace, stop: _Stop) -> None:
         self.args = args
@@ -450,13 +505,19 @@ class _Suite:
     # ---------------------------------------------------------------- watch mode
     def watch(self, ckpt_dir: Path, prefix: str) -> int:
         polls = 0
+        step_stride = int(getattr(self.args, "step_stride", 0))
+        shard_index = int(getattr(self.args, "shard_index", 0))
+        shard_total = int(getattr(self.args, "shard_total", 1))
         while not self.stop.is_set():
             self._snapshot_inputs()
-            for p in sorted(ckpt_dir.iterdir()):
-                m = _SLIM_RE.match(p.name)
-                if not m:
-                    continue
-                name = f"{prefix}_step{m.group(1)}"
+            selected = select_watch_checkpoints(
+                ckpt_dir,
+                step_stride=step_stride,
+                shard_index=shard_index,
+                shard_total=shard_total,
+            )
+            for _, step_str, p in selected:
+                name = f"{prefix}_step{step_str}"
                 summ = Path(self.args.out) / name / "summary.json"
                 if summ.exists():
                     prev = _read_json(summ)
@@ -506,6 +567,24 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--push-run", default=None, help="Upload results to the VPS under this run (category evals)")
     ap.add_argument("--poll-s", type=int, default=60)
     ap.add_argument("--max-polls", type=int, default=0, help="Watch mode: stop after N polls (0 = forever)")
+    ap.add_argument(
+        "--step-stride",
+        type=int,
+        default=0,
+        help="Watch mode: evaluate only slim checkpoints where step %% stride == 0 (0 = all)",
+    )
+    ap.add_argument(
+        "--shard-index",
+        type=int,
+        default=0,
+        help="Watch mode: 0-based worker shard index for parallel multi-GPU evaluation",
+    )
+    ap.add_argument(
+        "--shard-total",
+        type=int,
+        default=1,
+        help="Watch mode: total number of parallel shards (>= 1)",
+    )
     return ap
 
 
@@ -521,6 +600,15 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("eval_suite: --watch needs --every-slim")
     if min(args.r1_chunk, args.r3_chunk) < 1:
         raise SystemExit("eval_suite: chunk sizes must be >= 1")
+    if args.step_stride < 0:
+        raise SystemExit(f"eval_suite: --step-stride must be >= 0 (got {args.step_stride})")
+    if args.shard_total < 1:
+        raise SystemExit(f"eval_suite: --shard-total must be >= 1 (got {args.shard_total})")
+    if not (0 <= args.shard_index < args.shard_total):
+        raise SystemExit(
+            f"eval_suite: --shard-index must satisfy 0 <= shard_index < shard_total "
+            f"(got {args.shard_index}/{args.shard_total})"
+        )
     _safe_name(args.name)
     stop = _Stop()
     handlers: dict[int, Callable] = {}
