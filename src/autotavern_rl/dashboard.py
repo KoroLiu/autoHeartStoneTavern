@@ -1530,13 +1530,18 @@ def _render_eval_progress_section(
             )
 
         show_t1_col = any(r.get("t1_s") is not None or r.get("t1_g") is not None for r in eval_records)
+        show_t1_g = any(r.get("t1_g") is not None for r in eval_records)
         show_t2_g = any(r.get("t2_g") is not None for r in eval_records)
         rows_html: list[str] = []
         for idx, rec in enumerate(eval_records):
             is_last = idx == len(eval_records) - 1
             step_txt = f"step {rec['step']}" if rec.get("step") is not None else str(rec["name"])
             t0_txt = _fmt_f(rec.get("t0_s")) if rec.get("t0_s") is not None else _fmt_f(rec.get("t0_g"))
-            t1_cell = f"<td>{_fmt_f(rec.get('t1_s')) if rec.get('t1_s') is not None else _fmt_f(rec.get('t1_g'))}</td>" if show_t1_col else ""
+            if show_t1_col:
+                t1_txt = f"{_fmt_f(rec.get('t1_s'))} / {_fmt_f(rec.get('t1_g'))}" if show_t1_g else _fmt_f(rec.get("t1_s"))
+                t1_cell = f"<td>{t1_txt}</td>"
+            else:
+                t1_cell = ""
             t2_txt = f"{_fmt_f(rec.get('t2_s'))} / {_fmt_f(rec.get('t2_g'))}" if show_t2_g else _fmt_f(rec.get("t2_s"))
             t3_txt = f"{_fmt_f(rec.get('t3_s'))} / {_fmt_f(rec.get('t3_g'))}"
             t4_txt = f"{_fmt_f(rec.get('t4_s'))} / {_fmt_f(rec.get('t4_g'))}"
@@ -1571,7 +1576,7 @@ def _render_eval_progress_section(
                 f'<td><span class="eval-st {st_cls}">{html.escape(st)}</span></td>'
                 f"</tr>"
             )
-        t1_th = "<th>T1</th>" if show_t1_col else ""
+        t1_th = ("<th>T1 (s / g)</th>" if show_t1_g else "<th>T1 (s)</th>") if show_t1_col else ""
         t2_th = "<th>T2 (s / g)</th>" if show_t2_g else "<th>T2 (s)</th>"
         table_html = (
             '<div class="eval-table-wrap"><table class="eval-table">'

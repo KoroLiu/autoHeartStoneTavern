@@ -1796,13 +1796,18 @@ def _render_eval_progress_section(
             )
 
         show_t1_col = any(r.get("t1_s") is not None or r.get("t1_g") is not None for r in eval_records)
+        show_t1_g = any(r.get("t1_g") is not None for r in eval_records)
         show_t2_g = any(r.get("t2_g") is not None for r in eval_records)
         rows_html: list[str] = []
         for idx, rec in enumerate(eval_records):
             is_last = idx == len(eval_records) - 1
             step_txt = f"step {rec['step']}" if rec.get("step") is not None else str(rec["name"])
             t0_txt = _fmt_f(rec.get("t0_s")) if rec.get("t0_s") is not None else _fmt_f(rec.get("t0_g"))
-            t1_cell = f"<td>{_fmt_f(rec.get('t1_s')) if rec.get('t1_s') is not None else _fmt_f(rec.get('t1_g'))}</td>" if show_t1_col else ""
+            if show_t1_col:
+                t1_txt = f"{_fmt_f(rec.get('t1_s'))} / {_fmt_f(rec.get('t1_g'))}" if show_t1_g else _fmt_f(rec.get("t1_s"))
+                t1_cell = f"<td>{t1_txt}</td>"
+            else:
+                t1_cell = ""
             t2_txt = f"{_fmt_f(rec.get('t2_s'))} / {_fmt_f(rec.get('t2_g'))}" if show_t2_g else _fmt_f(rec.get("t2_s"))
             t3_txt = f"{_fmt_f(rec.get('t3_s'))} / {_fmt_f(rec.get('t3_g'))}"
             t4_txt = f"{_fmt_f(rec.get('t4_s'))} / {_fmt_f(rec.get('t4_g'))}"
@@ -1837,7 +1842,7 @@ def _render_eval_progress_section(
                 f'<td><span class="eval-st {st_cls}">{html.escape(st)}</span></td>'
                 f"</tr>"
             )
-        t1_th = "<th>T1</th>" if show_t1_col else ""
+        t1_th = ("<th>T1 (s / g)</th>" if show_t1_g else "<th>T1 (s)</th>") if show_t1_col else ""
         t2_th = "<th>T2 (s / g)</th>" if show_t2_g else "<th>T2 (s)</th>"
         table_html = (
             '<div class="eval-table-wrap"><table class="eval-table">'
@@ -1882,6 +1887,10 @@ def _replace_section_by_id(html_text: str, section_id: str, replacement: str) ->
     return html_text[:sec_start] + replacement + html_text[sec_end + len("</section>") :]
 
 
+def _has_pfsp_winrate_chart(html_text: str) -> bool:
+    return 'data-chart="pfsp-winrate"' in html_text or "PFSP Win Rate vs Opponent Pool" in html_text
+
+
 def _inject_eval_into_legacy_html(
     html_text: str,
     data_dir: Path,
@@ -1890,7 +1899,7 @@ def _inject_eval_into_legacy_html(
 ) -> str:
     """Inject or live-refresh PFSP + R1/R2/R3 eval progress in `<run>.html` without duplicating."""
     has_existing_section = 'id="eval-progress-section"' in html_text
-    has_embedded_pfsp = 'data-chart="pfsp-winrate"' in html_text
+    has_embedded_pfsp = _has_pfsp_winrate_chart(html_text)
     try:
         metrics_rows = _load_run_metrics(data_dir, run_name)
         eval_records = _load_run_evals(data_dir, run_name)
@@ -1904,7 +1913,7 @@ def _inject_eval_into_legacy_html(
             outside_pfsp = False
             replaced_probe = _replace_section_by_id(html_text, "eval-progress-section", "")
             if replaced_probe is not None:
-                outside_pfsp = 'data-chart="pfsp-winrate"' in replaced_probe
+                outside_pfsp = _has_pfsp_winrate_chart(replaced_probe)
             need_pfsp = has_pfsp and not outside_pfsp
         else:
             need_pfsp = has_pfsp and not has_embedded_pfsp

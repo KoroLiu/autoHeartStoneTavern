@@ -511,7 +511,7 @@ def test_codex_r1_p1_regressions(tmp_path):
     assert recs_recv[0]["r2_dec"] == pytest.approx(0.31)
     assert recs_recv[0]["r2_pm_hits"] == 24
 
-    # P1 #4: Valid T1-only or T2-greedy-only evals must NOT be dropped
+    # P1 #4: Valid T1-only (both sample & greedy) or T2-greedy-only evals must NOT be dropped or hidden
     t1_dir = tmp_path / "t1_only" / "evals"
     t1_dir.mkdir(parents=True)
     (t1_dir / "run1_step00000025__summary.json").write_text(
@@ -519,9 +519,12 @@ def test_codex_r1_p1_regressions(tmp_path):
             {
                 "name": "run1_step00000025",
                 "status": "complete",
-                "completed": ["r1_T1_sample"],
+                "completed": ["r1_T1_sample", "r1_T1_greedy"],
                 "pending": [],
-                "results": {"r1_T1_sample": {"avg_placement": {"mean": 2.15}, "n": 512}},
+                "results": {
+                    "r1_T1_sample": {"avg_placement": {"mean": 2.15}, "n": 512},
+                    "r1_T1_greedy": {"avg_placement": {"mean": 2.04}, "n": 512},
+                },
             }
         ),
         encoding="utf-8",
@@ -541,7 +544,7 @@ def test_codex_r1_p1_regressions(tmp_path):
     t1_recs = dashboard.load_eval_summaries(t1_dir)
     assert [r["step"] for r in t1_recs] == [25, 50]
     t1_sec = dashboard._render_eval_progress_section("t1_only", t1_recs)
-    assert "2.15" in t1_sec and "2.45" in t1_sec
+    assert "2.15" in t1_sec and "2.04" in t1_sec and "2.45" in t1_sec
 
     # P1 #5: Local dashboard.py MUST emit collision-free `/runs/<run>/evals.html`
     run_local = tmp_path / "runs" / "demo"
@@ -588,6 +591,12 @@ def test_codex_r1_p1_regressions(tmp_path):
     served_pfsp = receiver._inject_eval_into_legacy_html(pfsp_doc, vps_dir, "pfsp_only")
     assert served_pfsp.count('data-chart="pfsp-winrate"') == 1
     assert 'id="eval-progress-section"' not in served_pfsp
+
+    # Also verify pre-fix HTML containing PFSP chart without `data-chart` attribute does NOT get a duplicate chart
+    legacy_pfsp_doc = pfsp_doc.replace(' data-chart="pfsp-winrate"', "")
+    served_legacy_pfsp = receiver._inject_eval_into_legacy_html(legacy_pfsp_doc, vps_dir, "pfsp_only")
+    assert served_legacy_pfsp.count("PFSP Win Rate vs Opponent Pool") == 1
+    assert 'id="eval-progress-section"' not in served_legacy_pfsp
 
     # P1 #7: Deeply nested JSON (triggers RecursionError in json.loads) must NOT crash loader or index
     deep_json = "[" * 5000 + "]" * 5000
