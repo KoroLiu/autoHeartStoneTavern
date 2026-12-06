@@ -276,9 +276,9 @@ _GLOSSARY_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str, str, str], ...]], 
             (
                 "action_breakdown",
                 "Tavern Action Breakdown",
-                "酒馆操作占比拆解",
+                "酒馆全 10 类操作占比拆解",
                 "info",
-                "8 类动作占总决策比例：Play/Mag（打手牌/磁力）、Buy（买牌）、Move（调站位）、EndTurn（结束回合）、Refresh（刷新商店）、Freeze（冻结）、Sell（卖牌）、Upgrade（升本）。",
+                "全部 10 类动作占总决策比例（合计 100%）：Play/Mag（打手牌/磁力）、Choose/Act（选英雄/大小饰品/发现/选目标/随从激活）、Buy（买牌）、Hero/Gift（英雄技能/黑暗之赐/取消）、Move（调站位）、EndTurn（结束回合）、Refresh（刷新商店）、Freeze（冻结）、Sell（卖牌）、Upgrade（升本）。",
             ),
             (
                 "throughput_timing",
@@ -487,7 +487,7 @@ def _render_glossary_widget() -> str:
       ["top-4 & top-1", "top4_top1", "怎么看：前四率（绿线，进前四算上分）与吃鸡率（黄线，拿第一），越高越好；自博弈模式前四率 65%～75% 属健康。"],
       ["value explained variance", "explained_var", "怎么看：EV（紫线，裁判预测最终名次准度，健康 >0.55）；p_acc（橙线，直接猜中 1～8 名的准确率）。"],
       ["normalized entropy", "norm_entropy", "怎么看：归一化策略熵（0=彻底死板，1=闭眼瞎点），健康 0.15～0.35；跌破 0.12 红线说明策略过早僵化。"],
-      ["tavern action breakdown", "action_breakdown", "怎么看：8 类出牌占比——Play/Mag(打牌/磁力)、Buy(买)、Move(挪位)、EndTurn(结束)、Refresh(刷)、Freeze(冻)、Sell(卖)、Upgrade(升本)。"],
+      ["tavern action breakdown", "action_breakdown", "怎么看：全 10 类操作占比（合计 100%）——Play/Mag(打牌/磁力)、Choose/Act(选英雄/饰品/发现/目标/激活)、Buy(买)、Hero/Gift(英雄技能/黑暗之赐/取消)、Move(挪位)、EndTurn(结束)、Refresh(刷)、Freeze(冻)、Sell(卖)、Upgrade(升本)。"],
       ["tavernbench 30-task", "r2_tavernbench", "怎么看：训练中抽查的 30 道残局速测题准确率（越高越好）；未开速测时请直接看上方完整的 288 题 R2 考分。"],
       ["policy entropy & approx kl", "approx_kl", "怎么看：粉线=原始策略熵；青线=单轮更新步幅（KL × 100），稳在 0.2～2.0 说明更新稳健，飙太高会触发熔断。"],
       ["decisions / game", "dec_per_game", "怎么看：平均每局操作步数（正常 250～380）。飙破 600 虚线说明陷入免费动作死循环，超 1500 会急停。"],
@@ -602,7 +602,9 @@ def _render_glossary_widget() -> str:
 
 _ACTION_CHART_SPECS: tuple[tuple[str, str, str], ...] = (
     ("play_mag", "Play/Mag", "#38bdf8"),
+    ("activate_choose", "Choose/Act", "#a3e635"),
     ("buy", "Buy", "#4ade80"),
+    ("hero_other", "Hero/Gift", "#e2e8f0"),
     ("move", "Move", "#f87171"),
     ("end_turn", "EndTurn", "#fbbf24"),
     ("refresh", "Refresh", "#a78bfa"),
@@ -2683,7 +2685,11 @@ def render_dashboard_html(
     for key, label, color in _ACTION_CHART_SPECS:
         ys = [
             float(r["action_fracs"][key]) * 100.0
-            if isinstance(r.get("action_fracs"), dict) and _is_finite(r["action_fracs"].get(key))
+            if (
+                isinstance(r.get("action_fracs"), dict)
+                and _is_finite(r["action_fracs"].get(key))
+                and 0.0 <= float(r["action_fracs"][key]) <= 1.0
+            )
             else None
             for r in rows
         ]
@@ -2792,10 +2798,12 @@ def render_dashboard_html(
             action_series,
             y_min=0.0,
             y_max=100.0,
+            val_fmt=".1f",
             unit="%",
+            card_attr=' data-chart="action-breakdown"',
             empty_text="Waiting for action breakdown metrics...",
             help_key="action_breakdown",
-            hint="怎么看：8 类操作占比——Play/Mag(打手牌/磁力)、Buy(买牌)、Move(调站位)、EndTurn(结束)、Refresh(刷新)、Freeze(冻结)、Sell(卖牌)、Upgrade(升本)。",
+            hint="怎么看：全 10 类操作占比（合计 100%）——Play/Mag(打牌/磁力)、Choose/Act(选英雄/饰品/发现/目标/激活)、Buy(买牌)、Hero/Gift(英雄技能/黑暗之赐/取消)、Move(调站位)、EndTurn(结束)、Refresh(刷新)、Freeze(冻结)、Sell(卖牌)、Upgrade(升本)。",
         ),
         _svg_line_chart(
             "TavernBench 30-Task Accuracy (%)",
