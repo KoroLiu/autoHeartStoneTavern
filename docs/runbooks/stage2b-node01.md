@@ -113,7 +113,24 @@ tail -n 30 "$AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/train.log"
 - 每 5 轮自动刷新 VPS 面板与 `metrics.jsonl`，每 25 轮生成并上传 `slim_step_XXXXXXXX.pt`；
 - 400 轮结束时退出码为 0，收到完成通知。
 
-> **无缝续跑至 800 到 1,600 轮**：若中期体检趋势继续上升，复制 `configs/ppo_stage2b_run1_paper18m.yaml` 至 `/tmp/ppo_stage2b_run1_800.yaml` 将 `total_iterations` 改为 `800`（其余字段不变），使用相同 `run_name` 加 `--resume --wait-idle` 启动即可无缝衔接 PFSP 池与优化器状态。
+> **无缝续跑至 800 轮（推荐 · 启用 2× 快照推理提速）**：已内置 `configs/ppo_stage2b_run1_paper18m_800.yaml`（learner 严格维持 `fp32_eager`，仅对冻结 PFSP 对手启用 `wave_max_snapshots: 2` + `snapshot_precision: "bf16"`，单卡每波从 8 到 12 个碎小前向收敛为 2 个大 batch 前向 + 单次 H2D/D2H 同步，实测快照推理提速约 `3.6×～4.4×`，400 到 800 轮预计约 2.8 到 3.2 小时）。在 node01 上使用相同 `run_name` 加 `--resume --wait-idle` 无缝衔接 `ckpt_step_00000400.pt`、PFSP 池与优化器状态：
+>
+> ```bash
+> export AUTOTAVERN_ROOT="$HOME/autoHeartStoneTavern"
+> source "$AUTOTAVERN_ROOT/env_node01.sh"
+> cd "$AUTOTAVERN_ROOT/repos/autoHeartStoneTavern" \
+>   && git pull https://ghfast.top/https://github.com/KoroLiu/autoHeartStoneTavern main \
+>   && git log --oneline -1 \
+>   && test -f configs/ppo_stage2b_run1_paper18m_800.yaml \
+>   && bash scripts/run_stage_tmux.sh stage2b_run1_800 4 \
+>        configs/model_paper.yaml \
+>        configs/ppo_stage2b_run1_paper18m_800.yaml \
+>        stage2b_run1_paper18m \
+>        --resume \
+>        --wait-idle
+> ```
+>
+> 续跑完成后，用下方步骤 ③ 的 **4 卡并行分片评估（推荐 `--step-stride 50` 覆盖 450 到 800 共 8 个里程碑，约 80 分钟完成全科 R1/R2/R3 体检）** 即可自动回传 VPS 看板。
 
 ---
 

@@ -151,3 +151,110 @@ def test_seat_mixer_get_model_verifies_file_sha256_on_load(tmp_path: Path, tiny_
     mixer = OpponentSeatMixer(pool=pool, n_learners=2, n_snapshots=4, n_bots=2, device=torch.device("cpu"))
     with pytest.raises(ValueError, match="integrity|mismatch"):
         mixer.get_model(sha, snap_path)
+
+
+def test_wave_max_snapshots_caps_distinct_models_and_preserves_pfsp_constraints(tmp_path: Path, tiny_model, tiny_model_cfg):
+    import torch
+    from dataclasses import asdict
+
+    pool = OpponentPool(max_active=8, max_copies_per_table=2)
+    for i in range(6):
+        p = tmp_path / f"snap_{i}.pt"
+        # Perturb one parameter slightly so every snapshot has a distinct sha256
+        sd = {k: (v + i * 1e-4 if k == "value_head.bias" else v) for k, v in tiny_model.state_dict().items()}
+        torch.save({"model": sd, "model_cfg": asdict(tiny_model_cfg)}, p)
+        pool.register(f"v{i}", p, step=i * 50, protected=(i == 0))
+
+    # Give v2 a much lower learner win rate (nemesis) so PFSP favors it strongly
+    for _ in range(40):
+        pool.record_table([7, 8], {"v2": [1, 2]})
+        pool.record_table([1, 2], {"v0": [7, 8], "v1": [6, 7], "v3": [5, 6], "v4": [5, 6]})
+
+    mixer = OpponentSeatMixer(
+        pool=pool,
+        n_learners=2,
+        n_snapshots=4,
+        n_bots=2,
+        device=torch.device("cpu"),
+        seed=123,
+        wave_max_snapshots=2,
+        snapshot_precision="bf16",
+    )
+    # On CPU, bf16 snapshot precision falls back safely to None (fp32)
+    assert mixer.resolve_snapshot_amp_dtype(None) is None
+    assert mixer.resolve_snapshot_amp_dtype(torch.bfloat16) is None
+
+    v2_waves = 0
+    v0_waves = 0
+    for w in range(30):
+        plan = mixer.plan_wave(n_games=8, wave_idx=w)
+        wave_shas = {s for s in plan.slot_opp_sha if s is not None}
+        wave_names = {n for n in plan.slot_opp_name if n is not None}
+        # Strict cap: at most 2 distinct GPU models active per wave across all 8 tables!
+        assert len(wave_shas) == 2
+        if "v2" in wave_names:
+            v2_waves += 1
+        if "v0" in wave_names:
+            v0_waves += 1
+        # Every table strictly obeys max_copies_per_table=2
+        for g in range(8):
+            base = g * plan.n_ctrl
+            table_shas = [s for s in plan.slot_opp_sha[base : base + plan.n_ctrl] if s is not None]
+            assert len(table_shas) == 4
+            for s in set(table_shas):
+                assert table_shas.count(s) <= 2
+
+    # Nemesis v2 must appear significantly more often than weak v0 across waves
+    assert v2_waves > v0_waves
+
+    # Invalid wave_max_snapshots < ceil(4/2)=2 must fail fast
+    with pytest.raises(ValueError, match="wave_max_snapshots"):
+        OpponentSeatMixer(
+            pool=pool,
+            n_learners=2,
+            n_snapshots=4,
+            n_bots=2,
+            device=torch.device("cpu"),
+            wave_max_snapshots=1,
+        )
+    with pytest.raises(ValueError, match="wave_max_snapshots"):
+        OpponentSeatMixer(
+            pool=pool,
+            n_learners=2,
+            n_snapshots=4,
+            n_bots=2,
+            device=torch.device("cpu"),
+            wave_max_snapshots=0.5,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="snapshot_precision"):
+        OpponentSeatMixer(
+            pool=pool,
+            n_learners=2,
+            n_snapshots=4,
+            n_bots=2,
+            device=torch.device("cpu"),
+            snapshot_precision="fp16",
+        )
+
+
+def test_wave_max_snapshots_gracefully_handles_single_snapshot_pool(tmp_path: Path, tiny_model, tiny_model_cfg):
+    import torch
+    from dataclasses import asdict
+
+    p = tmp_path / "snap_only.pt"
+    torch.save({"model": tiny_model.state_dict(), "model_cfg": asdict(tiny_model_cfg)}, p)
+    pool = OpponentPool(max_active=8, max_copies_per_table=2)
+    pool.register("init", p, step=0, protected=True)
+
+    mixer = OpponentSeatMixer(
+        pool=pool,
+        n_learners=2,
+        n_snapshots=4,
+        n_bots=2,
+        device=torch.device("cpu"),
+        wave_max_snapshots=2,
+        snapshot_precision="fp32",
+    )
+    plan = mixer.plan_wave(n_games=4, wave_idx=0)
+    assert all(n == "init" for n in plan.slot_opp_name if n is not None)
+    assert sum(1 for n in plan.slot_opp_name if n is not None) == 16

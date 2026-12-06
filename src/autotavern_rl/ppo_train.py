@@ -1074,6 +1074,8 @@ _OPPONENT_MIX_KEYS: frozenset[str] = frozenset(
         "latest_weight",
         "max_copies_per_table",
         "blocked_sha256",
+        "wave_max_snapshots",
+        "snapshot_precision",
     }
 )
 
@@ -1103,6 +1105,26 @@ def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
     register_every = int(opponent_mix.get("register_every_iters", 50))
     if register_every < 0:
         raise ValueError(f"opponent_mix.register_every_iters must be >= 0, got {register_every}")
+    max_copies = int(opponent_mix.get("max_copies_per_table", 2))
+    if max_copies < 1:
+        raise ValueError(f"opponent_mix.max_copies_per_table must be >= 1, got {max_copies}")
+    raw_wms = opponent_mix.get("wave_max_snapshots", 0)
+    if isinstance(raw_wms, bool) or not isinstance(raw_wms, int) or raw_wms < 0:
+        raise ValueError(f"opponent_mix.wave_max_snapshots must be an int >= 0, got {raw_wms!r}")
+    wave_max_snapshots = int(raw_wms)
+    if wave_max_snapshots > 0 and snapshots > 0:
+        min_needed = math.ceil(snapshots / max_copies)
+        if wave_max_snapshots < min_needed:
+            raise ValueError(
+                f"opponent_mix.wave_max_snapshots ({wave_max_snapshots}) must be >= "
+                f"ceil(snapshots / max_copies_per_table) = {min_needed}"
+            )
+    snapshot_precision = str(opponent_mix.get("snapshot_precision", "match")).strip().lower()
+    if snapshot_precision not in OpponentSeatMixer.VALID_SNAPSHOT_PRECISIONS:
+        raise ValueError(
+            f"opponent_mix.snapshot_precision must be one of {OpponentSeatMixer.VALID_SNAPSHOT_PRECISIONS}, "
+            f"got {snapshot_precision!r}"
+        )
     return {
         "learners": learners,
         "snapshots": snapshots,
@@ -1116,8 +1138,10 @@ def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
         "pfsp_weight": float(opponent_mix.get("pfsp_weight", 0.60)),
         "uniform_weight": float(opponent_mix.get("uniform_weight", 0.25)),
         "latest_weight": float(opponent_mix.get("latest_weight", 0.15)),
-        "max_copies_per_table": int(opponent_mix.get("max_copies_per_table", 2)),
+        "max_copies_per_table": max_copies,
         "blocked_sha256": list(opponent_mix.get("blocked_sha256", ())),
+        "wave_max_snapshots": wave_max_snapshots,
+        "snapshot_precision": snapshot_precision,
     }
 
 
@@ -1524,6 +1548,8 @@ def run_training(
                 "mix_library": opponent_mix_cfg["library"],
                 "mix_max_active": opponent_mix_cfg["max_active"],
                 "mix_register_every_iters": opponent_mix_cfg["register_every_iters"],
+                "mix_wave_max_snapshots": opponent_mix_cfg["wave_max_snapshots"],
+                "mix_snapshot_precision": opponent_mix_cfg["snapshot_precision"],
             }
         )
         opponent_pool = OpponentPool(
@@ -1584,13 +1610,17 @@ def run_training(
             device=device,
             seed=train_cfg.seed + rank * 100_003,
             pool_dir=pool_dir,
+            wave_max_snapshots=opponent_mix_cfg["wave_max_snapshots"],
+            snapshot_precision=opponent_mix_cfg["snapshot_precision"],
         )
         if rank == 0:
             print(
                 f"[ppo_train] Enabled opponent_mix {opponent_mix_cfg['learners']}/"
                 f"{opponent_mix_cfg['snapshots']}/{opponent_mix_cfg['bots']}/0 "
                 f"(pool active={len(opponent_pool.active_names())}, "
-                f"register_every={opponent_mix_cfg['register_every_iters']})",
+                f"register_every={opponent_mix_cfg['register_every_iters']}, "
+                f"wave_max_snapshots={opponent_mix_cfg['wave_max_snapshots']}, "
+                f"snapshot_precision={opponent_mix_cfg['snapshot_precision']})",
                 flush=True,
             )
 

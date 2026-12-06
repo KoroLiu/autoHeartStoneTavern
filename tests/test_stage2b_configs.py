@@ -135,3 +135,24 @@ def test_stage2b_runbook_covers_required_sections_and_templates():
     # 18M controls must run on 4 GPUs (matching Run 1's 4 GPUs x n_games_per_rank=32 = 128 tables/wave).
     assert "run_side_worker.sh ctrl_4v4 4" in txt
     assert "run_side_worker.sh ctrl_no_anchor 4" in txt
+    assert "ppo_stage2b_run1_paper18m_800.yaml" in txt
+
+
+def test_stage2b_run1_800_resume_config_keeps_learner_fp32_and_enables_fast_snapshots():
+    base = TrainConfig.from_yaml("configs/ppo_stage2b_run1_paper18m.yaml")
+    ext = TrainConfig.from_yaml("configs/ppo_stage2b_run1_paper18m_800.yaml")
+    ext.check_reserved()
+    _validate_kl_anchor(ext.kl_anchor)
+    mix = _validate_opponent_mix(ext.opponent_mix)
+
+    # Learner precision & PPO hyperparameters stay strictly identical to Run 1
+    assert ext.precision == "fp32"
+    assert ext.allow_tf32 is False
+    assert ext.compile is False
+    assert ext.total_iterations == 800
+    assert ext.lr == pytest.approx(base.lr)
+    assert ext.minibatch_size == base.minibatch_size
+    assert ext.max_aligned_decisions_per_iter == base.max_aligned_decisions_per_iter
+    assert mix["wave_max_snapshots"] == 2
+    assert mix["snapshot_precision"] == "bf16"
+    assert (mix["learners"], mix["snapshots"], mix["bots"], mix["library"]) == (2, 4, 2, 0)

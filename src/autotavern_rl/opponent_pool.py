@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Any
 
@@ -235,11 +236,54 @@ class OpponentPool:
         probs = probs / float(probs.sum())
         return {e.name: float(p) for e, p in zip(ordered, probs)}
 
-    def sample_seats(self, n_seats: int, rng: np.random.Generator) -> list[str]:
+    def sample_wave_subset(self, max_snapshots: int, rng: np.random.Generator) -> list[str]:
+        """Sample up to `max_snapshots` active opponent names with distinct sha256 using PFSP weights.
+
+        Drawing distinct-sha snapshots without replacement weighted by `sampling_probs()` bounds the
+        number of frozen Transformer models executed per rollout wave while preserving PFSP priority.
+        """
+        ordered = self._ordered_entries()
+        if not ordered:
+            raise ValueError("OpponentPool is empty; register at least one snapshot before sampling")
+        cap = int(max_snapshots)
+        if cap <= 0:
+            return [e.name for e in ordered]
+        prob_map = self.sampling_probs()
+        base_probs = np.array([prob_map[e.name] for e in ordered], dtype=np.float64)
+
+        chosen: list[str] = []
+        used_shas: set[str] = set()
+        for _ in range(cap):
+            eligible = np.array([e.sha256 not in used_shas for e in ordered], dtype=bool)
+            if not bool(eligible.any()):
+                break
+            p = np.where(eligible, base_probs, 0.0)
+            p_sum = float(p.sum())
+            if p_sum <= 0.0:
+                p = eligible.astype(np.float64)
+                p = p / float(p.sum())
+            else:
+                p = p / p_sum
+            idx = int(rng.choice(len(ordered), p=p))
+            pick = ordered[idx]
+            chosen.append(pick.name)
+            used_shas.add(pick.sha256)
+        return chosen
+
+    def sample_seats(
+        self,
+        n_seats: int,
+        rng: np.random.Generator,
+        *,
+        allowed_names: Sequence[str] | None = None,
+    ) -> list[str]:
         """Sample `n_seats` opponent names respecting `max_copies_per_table` per sha256 when possible."""
         if int(n_seats) <= 0:
             return []
         ordered = self._ordered_entries()
+        if allowed_names is not None:
+            allowed_set = set(allowed_names)
+            ordered = [e for e in ordered if e.name in allowed_set]
         if not ordered:
             raise ValueError("OpponentPool is empty; register at least one snapshot before sampling")
         prob_map = self.sampling_probs()
@@ -382,6 +426,8 @@ class WaveSeatPlan:
 class OpponentSeatMixer:
     """Plans rotated multi-role waves (learners + frozen snapshots + engine bots) and caches snapshot weights by sha256."""
 
+    VALID_SNAPSHOT_PRECISIONS: tuple[str, ...] = ("match", "fp32", "bf16")
+
     def __init__(
         self,
         *,
@@ -392,12 +438,28 @@ class OpponentSeatMixer:
         device: torch.device,
         seed: int = 0,
         pool_dir: Path | str | None = None,
+        wave_max_snapshots: int = 0,
+        snapshot_precision: str = "match",
     ) -> None:
         if int(n_learners) < 1 or int(n_snapshots) < 0 or int(n_bots) < 0:
             raise ValueError(f"Invalid seat counts: learners={n_learners}, snapshots={n_snapshots}, bots={n_bots}")
         if int(n_learners) + int(n_snapshots) + int(n_bots) != N_SEATS:
             raise ValueError(
                 f"learners ({n_learners}) + snapshots ({n_snapshots}) + bots ({n_bots}) must equal {N_SEATS}"
+            )
+        if isinstance(wave_max_snapshots, bool) or not isinstance(wave_max_snapshots, int) or wave_max_snapshots < 0:
+            raise ValueError(f"wave_max_snapshots must be an int >= 0, got {wave_max_snapshots!r}")
+        wms = int(wave_max_snapshots)
+        if wms > 0 and int(n_snapshots) > 0:
+            min_needed = math.ceil(int(n_snapshots) / max(1, int(pool.max_copies_per_table)))
+            if wms < min_needed:
+                raise ValueError(
+                    f"wave_max_snapshots ({wms}) must be >= ceil(n_snapshots / max_copies_per_table) = {min_needed}"
+                )
+        sprec = str(snapshot_precision).strip().lower()
+        if sprec not in self.VALID_SNAPSHOT_PRECISIONS:
+            raise ValueError(
+                f"Unsupported snapshot_precision {snapshot_precision!r}; expected one of {self.VALID_SNAPSHOT_PRECISIONS}"
             )
         self.pool = pool
         self.n_learners = int(n_learners)
@@ -406,7 +468,21 @@ class OpponentSeatMixer:
         self.device = device
         self.seed = int(seed)
         self.pool_dir = Path(pool_dir) if pool_dir is not None else None
+        self.wave_max_snapshots = wms
+        self.snapshot_precision = sprec
         self._models_by_sha: dict[str, EntityTransformerPolicy] = {}
+
+    def resolve_snapshot_amp_dtype(self, learner_amp_dtype: torch.dtype | None) -> torch.dtype | None:
+        """Resolve autocast dtype for frozen opponent snapshot inference only (never affects learner)."""
+        if self.snapshot_precision == "match":
+            return learner_amp_dtype
+        if self.snapshot_precision == "fp32":
+            return None
+        if self.snapshot_precision == "bf16":
+            if self.device.type == "cuda" and torch.cuda.is_bf16_supported():
+                return torch.bfloat16
+            return None
+        raise ValueError(f"Unsupported snapshot_precision {self.snapshot_precision!r}")
 
     def resolve_path(self, ckpt_path: str | Path) -> Path:
         p = Path(ckpt_path)
@@ -459,13 +535,18 @@ class OpponentSeatMixer:
         rng = np.random.default_rng(self.seed + int(wave_idx) * 9973 + 17)
         snap_ctrl_positions = [i for i, seat in enumerate(controlled) if seat in snap_set]
         learner_ctrl_positions = [i for i, seat in enumerate(controlled) if seat in learner_set]
+        wave_allowed = (
+            self.pool.sample_wave_subset(self.wave_max_snapshots, rng)
+            if (self.n_snapshots > 0 and self.wave_max_snapshots > 0)
+            else None
+        )
 
         for g in range(int(n_games)):
             base = g * n_ctrl
             for pos in learner_ctrl_positions:
                 is_learner[base + pos] = True
             if self.n_snapshots > 0:
-                picks = self.pool.sample_seats(self.n_snapshots, rng)
+                picks = self.pool.sample_seats(self.n_snapshots, rng, allowed_names=wave_allowed)
                 for pos, name in zip(snap_ctrl_positions, picks):
                     entry = self.pool.get_entry(name)
                     slot_opp_name[base + pos] = name
