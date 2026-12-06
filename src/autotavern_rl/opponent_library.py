@@ -10,6 +10,7 @@ minions carry `pool_copies = 0` so they never leak into the shared card pool.
 from __future__ import annotations
 
 import argparse
+import bisect
 import copy
 import gzip
 import hashlib
@@ -24,11 +25,14 @@ from typing import Any, TypedDict
 
 import numpy as np
 import taverngym
+import torch
 
-from autotavern_rl.action_filter import F_TURN
+from autotavern_rl.action_filter import ActionFilter, F_TURN
+from autotavern_rl.checkpoint import _sha256_file
 from autotavern_rl.env_runner import build_env_config
 from autotavern_rl.firestone_curves import _fill_log_linear
 from autotavern_rl.provenance import write_manifest
+from autotavern_rl.stats import mean_ci
 
 LibraryEntry = TypedDict(
     "LibraryEntry",
@@ -57,9 +61,16 @@ def _board_stats(board: Sequence[Mapping[str, Any]]) -> int:
     return int(sum(int(m.get("atk", 0)) + int(m.get("hp", 0)) for m in board))
 
 
-def _entry_from_player(p: Mapping[str, Any], turn: int, source_seed: int, seat: int) -> LibraryEntry:
+def _entry_from_player(
+    p: Mapping[str, Any],
+    turn: int,
+    source_seed: int,
+    seat: int,
+    *,
+    include_stats: bool = False,
+) -> LibraryEntry:
     board = copy.deepcopy(list(p.get("board") or []))
-    return {
+    entry: dict[str, Any] = {
         "turn": int(turn),
         "board": board,
         "hand": copy.deepcopy(list(p.get("hand") or [])),
@@ -68,6 +79,9 @@ def _entry_from_player(p: Mapping[str, Any], turn: int, source_seed: int, seat: 
         "source_seat": int(seat),
         "board_stats": _board_stats(board),
     }
+    if include_stats and isinstance(p.get("stats"), Mapping):
+        entry["stats"] = copy.deepcopy(dict(p["stats"]))
+    return entry  # type: ignore[return-value]
 
 
 def collect_entries(
@@ -76,6 +90,8 @@ def collect_entries(
     threads: int = 8,
     max_turn: int = 15,
     max_steps: int = 20_000,
+    *,
+    include_stats: bool = False,
 ) -> list[LibraryEntry]:
     """Snapshot every alive engine-bot seat (1..7) at the start of each recruit turn 1..max_turn.
 
@@ -114,7 +130,7 @@ def collect_entries(
             for seat in range(1, len(g["players"])):
                 p = g["players"][seat]
                 if p.get("alive", False):
-                    entries.append(_entry_from_player(p, turn, int(g["seed"]), seat))
+                    entries.append(_entry_from_player(p, turn, int(g["seed"]), seat, include_stats=include_stats))
             if not sunk[i]:
                 g["players"][0]["health"] = _SINK_HEALTH
                 env.load(int(i), json.dumps(state))
@@ -127,6 +143,203 @@ def collect_entries(
     unfinished = np.flatnonzero(~done).tolist()
     raise RuntimeError(
         f"collect_entries hit max_steps={max_steps} with {len(unfinished)} game(s) short of turn {max_turn} "
+        f"(games {unfinished[:10]}); refusing to publish a partial library"
+    )
+
+
+DEFAULT_POLICY_COLLECT_SEED_BASE = 8_000_000
+
+
+def _assert_allowed_library_ckpt(
+    ckpt_path: Path,
+    *,
+    blocked_sha256: Sequence[str] = (),
+) -> str:
+    """Reject HELD_OUT checkpoints (by filename/stem/sha256) from entering Stage 2C training library collection."""
+    from autotavern_rl.arena import HELD_OUT, HELD_OUT_SHA256, assert_not_held_out
+
+    p = Path(ckpt_path)
+    assert_not_held_out([p.stem, p.name])
+    if p.name in HELD_OUT:
+        raise ValueError(f"held-out R3 references must not enter a training library: {[p.name]}")
+    if not p.is_file():
+        raise FileNotFoundError(f"Policy checkpoint not found: {p}")
+    sha = _sha256_file(p).lower()
+    blocked = {s.lower() for s in HELD_OUT_SHA256} | {str(s).strip().lower() for s in blocked_sha256 if str(s).strip()}
+    if sha in blocked:
+        raise ValueError(f"held-out R3 reference sha256 {sha[:12]} ({p.name}) must not enter a training library")
+    return sha
+
+
+@torch.no_grad()
+def collect_policy_entries(
+    ckpt_paths: Sequence[Path | str],
+    n_games: int,
+    seed_base: int = DEFAULT_POLICY_COLLECT_SEED_BASE,
+    threads: int = 8,
+    max_turn: int = 15,
+    max_steps: int = 20_000,
+    *,
+    device: torch.device | str = "cpu",
+    include_stats: bool = True,
+    max_consecutive_rejected: int = 10,
+    blocked_sha256: Sequence[str] = (),
+) -> list[LibraryEntry]:
+    """Collect pre-combat board/hand/tier/stats snapshots from 8-seat policy lobbies (strictly excluding HELD_OUT).
+
+    Each alive seat is snapshotted right as it submits `EndTurn` (action 0) during Recruit turns 1..max_turn,
+    capturing its final pre-combat board for that turn (matching `collect_entries` engine-bot timing).
+    """
+    from autotavern_rl.arena import load_policy
+
+    if not ckpt_paths:
+        raise ValueError("collect_policy_entries requires at least one policy checkpoint")
+    if int(n_games) < 1:
+        raise ValueError(f"n_games must be >= 1, got {n_games}")
+    dev = torch.device(device)
+    loaded_models = []
+    adapter = None
+    for raw_p in ckpt_paths:
+        p = Path(raw_p)
+        _assert_allowed_library_ckpt(p, blocked_sha256=blocked_sha256)
+        m, ad, _ = load_policy(p, dev)
+        m.eval()
+        loaded_models.append(m)
+        if adapter is None:
+            adapter = ad
+    assert adapter is not None
+
+    n_models = len(loaded_models)
+    env = taverngym.BatchEnv(
+        n_games=int(n_games),
+        seed=int(seed_base),
+        controlled=tuple(range(8)),
+        config=build_env_config(),
+        threads=int(threads),
+    )
+    n_slots = env.n_slots
+    slot_model_idx = np.array([(s + (s // 8)) % n_models for s in range(n_slots)], dtype=np.int64)
+    by_model = {mi: np.flatnonzero(slot_model_idx == mi) for mi in range(n_models)}
+    filters = {mi: ActionFilter.from_model(n_slots, loaded_models[mi]) for mi in range(n_models)}
+
+    game_done = np.zeros(int(n_games), dtype=bool)
+    captured_slot_turn = np.zeros(n_slots, dtype=np.int64)
+    last_game_f = np.full(int(n_games), -1.0, dtype=np.float32)
+    consec_rej = np.zeros(n_slots, dtype=np.int64)
+    episode0 = [env.episode_index(i) for i in range(int(n_games))]
+    entries: list[LibraryEntry] = []
+
+    for _ in range(int(max_steps)):
+        obs = env.observe()
+        ready = obs["ready"]
+        mask = obs["action_mask"]
+        feats = obs["features"]
+
+        for gi in np.flatnonzero(~game_done):
+            g_int = int(gi)
+            if env.episode_index(g_int) != episode0[g_int]:
+                game_done[g_int] = True
+                continue
+            g_slots = np.arange(g_int * 8, (g_int + 1) * 8, dtype=np.int64)
+            r_slots = g_slots[ready[g_slots]]
+            if r_slots.size == 0:
+                continue
+            f_val = float(feats[r_slots[0], F_TURN])
+            if f_val != last_game_f[g_int]:
+                last_game_f[g_int] = f_val
+                g_turn_probe = int(json.loads(env.save(g_int))["game"].get("turn", 0))
+                if g_turn_probe > int(max_turn):
+                    game_done[g_int] = True
+
+        if bool(game_done.all()):
+            return entries
+
+        acts = np.where(mask[:, 0], 0, mask.argmax(axis=1)).astype(np.int64)
+        active_by_model: list[tuple[int, np.ndarray]] = []
+        ending_by_game: dict[int, list[int]] = {}
+        for mi, m_slots in by_model.items():
+            g_ids = m_slots // 8
+            s_idx = m_slots[ready[m_slots] & ~game_done[g_ids]]
+            if s_idx.size == 0:
+                continue
+            has_legal = mask[s_idx].any(axis=1)
+            if not bool(has_legal.all()):
+                bad_s = int(s_idx[~has_legal][0])
+                bad_g = bad_s // 8
+                st_err = json.loads(env.save(bad_g)).get("game", {})
+                raise RuntimeError(
+                    f"collect_policy_entries aborted on all-zero legal mask: game={bad_g} "
+                    f"seed={st_err.get('seed')} turn={st_err.get('turn')} slot={bad_s}; "
+                    f"refusing to publish a partial library"
+                )
+            f_m = feats[s_idx]
+            m_m = filters[mi].apply(f_m, mask[s_idx], s_idx)
+            batch_t = adapter.encode_batch(f_m, obs["cards"][s_idx], device=dev)
+            mask_t = torch.from_numpy(m_m).to(dev, non_blocking=True)
+            a_t, _, _ = loaded_models[mi].act(batch_t, mask_t, deterministic=False)
+            chosen = a_t.cpu().numpy()
+            acts[s_idx] = chosen
+            active_by_model.append((mi, s_idx))
+            for s_i, act_i in zip(s_idx, chosen):
+                if int(act_i) == 0:
+                    si = int(s_i)
+                    ending_by_game.setdefault(si // 8, []).append(si)
+
+        # Stage each seat's final pre-combat board right before submitting EndTurn (action 0);
+        # commit ONLY after env.step confirms the EndTurn action was not rejected.
+        pending_snapshots: list[tuple[int, int, LibraryEntry]] = []
+        for g_int, slots_ending in ending_by_game.items():
+            if game_done[g_int]:
+                continue
+            state = json.loads(env.save(g_int))
+            g = state["game"]
+            turn = int(g.get("turn", 0))
+            if str(g.get("phase")) != "Recruit" or turn < 1:
+                continue
+            if turn > int(max_turn):
+                game_done[g_int] = True
+                continue
+            src_seed = int(g["seed"])
+            players = g["players"]
+            for si in slots_ending:
+                if turn <= captured_slot_turn[si]:
+                    continue
+                seat = si % 8
+                p_obj = players[seat]
+                if p_obj.get("alive", False):
+                    pending_snapshots.append(
+                        (si, turn, _entry_from_player(p_obj, turn, src_seed, seat, include_stats=include_stats))
+                    )
+
+        _, _, info = env.step(acts)
+        rejected = np.asarray(info.get("rejected", np.zeros(n_slots, dtype=bool)), dtype=bool)
+        for si, turn, entry in pending_snapshots:
+            if not bool(rejected[si]) and turn > captured_slot_turn[si]:
+                captured_slot_turn[si] = turn
+                entries.append(entry)
+        for mi, s_idx in active_by_model:
+            acc = ~rejected[s_idx]
+            if bool(acc.any()):
+                filters[mi].record(s_idx[acc], acts[s_idx[acc]])
+            if max_consecutive_rejected > 0:
+                for s_i, is_rej in zip(s_idx, rejected[s_idx]):
+                    si = int(s_i)
+                    if bool(is_rej):
+                        consec_rej[si] += 1
+                        if consec_rej[si] >= max_consecutive_rejected:
+                            bad_g = si // 8
+                            st_err = json.loads(env.save(bad_g)).get("game", {})
+                            raise RuntimeError(
+                                f"collect_policy_entries aborted on {consec_rej[si]} consecutive rejected actions: "
+                                f"game={bad_g} seed={st_err.get('seed')} turn={st_err.get('turn')} slot={si}; "
+                                f"refusing to publish a partial library"
+                            )
+                    else:
+                        consec_rej[si] = 0
+
+    unfinished = np.flatnonzero(~game_done).tolist()
+    raise RuntimeError(
+        f"collect_policy_entries hit max_steps={max_steps} with {len(unfinished)} game(s) short of turn {max_turn} "
         f"(games {unfinished[:10]}); refusing to publish a partial library"
     )
 
@@ -171,6 +384,89 @@ def group_by_turn(entries: Sequence[LibraryEntry]) -> dict[int, list[LibraryEntr
     return {t: sorted(v, key=lambda e: e["board_stats"]) for t, v in sorted(by.items())}
 
 
+class LibraryTurnIndex:
+    """Read-only per-turn search index shared across all games/waves on a rank.
+
+    Groups identical `log(board_stats)` values into ascending-index runs so two-pointer `k`-nearest
+    search runs in O(log U + k) while remaining bit-identical to `np.argsort(dist, kind="stable")[:k]`
+    including duplicate `board_stats` tie-breaking.
+    """
+
+    def __init__(self, entries_by_turn: Mapping[int, Sequence[LibraryEntry]]) -> None:
+        cleaned = {int(t): list(v) for t, v in entries_by_turn.items() if len(v) > 0}
+        if not cleaned:
+            raise ValueError("library has no entries")
+        self.entries_by_turn: dict[int, list[LibraryEntry]] = cleaned
+        self.sorted_keys: list[int] = sorted(cleaned)
+        # Per turn: (nonempty, unique_logs, run_orig_indices)
+        self.turns: dict[int, tuple[list[LibraryEntry], list[float], list[list[int]]]] = {}
+        for t, pool in cleaned.items():
+            nonempty = [e for e in pool if e["board_stats"] > 0] or pool
+            by_log: dict[float, list[int]] = defaultdict(list)
+            for idx, e in enumerate(nonempty):
+                lv = math.log(max(int(e["board_stats"]), 1))
+                by_log[lv].append(idx)  # preserves ascending original index order within each run
+            unique_logs = sorted(by_log.keys())
+            runs = [by_log[lv] for lv in unique_logs]
+            self.turns[t] = (nonempty, unique_logs, runs)
+
+    def pick_k_nearest_indices(self, t_key: int, log_goal: float, k: int) -> tuple[list[LibraryEntry], list[int]]:
+        nonempty, unique_logs, runs = self.turns[t_key]
+        k = min(int(k), len(nonempty))
+        n_runs = len(unique_logs)
+        pos = bisect.bisect_left(unique_logs, log_goal)
+        lo = pos - 1
+        hi = pos
+        chosen: list[int] = []
+        while len(chosen) < k:
+            rem = k - len(chosen)
+            if lo < 0:
+                chosen.extend(runs[hi][:rem])
+                hi += 1
+            elif hi >= n_runs:
+                chosen.extend(runs[lo][:rem])
+                lo -= 1
+            else:
+                dl = abs(unique_logs[lo] - log_goal)
+                dr = abs(unique_logs[hi] - log_goal)
+                if dl < dr:
+                    chosen.extend(runs[lo][:rem])
+                    lo -= 1
+                elif dr < dl:
+                    chosen.extend(runs[hi][:rem])
+                    hi += 1
+                else:
+                    # Exact equidistant tie between left & right runs: merge both sorted index runs in ascending order
+                    a = runs[lo]
+                    b = runs[hi]
+                    ia = 0
+                    ib = 0
+                    while len(chosen) < k and (ia < len(a) or ib < len(b)):
+                        if ib >= len(b) or (ia < len(a) and a[ia] < b[ib]):
+                            chosen.append(a[ia])
+                            ia += 1
+                        else:
+                            chosen.append(b[ib])
+                            ib += 1
+                    lo -= 1
+                    hi += 1
+        return nonempty, chosen
+
+
+def _reset_stat_default(val: Any) -> Any:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return 0
+    if isinstance(val, float):
+        return 0.0
+    if isinstance(val, list):
+        return []
+    if isinstance(val, dict):
+        return {}
+    return val
+
+
 class LibrarySeatController:
     """Drives the library seats of ONE game: injects scaled boards per turn and picks their actions.
 
@@ -180,21 +476,31 @@ class LibrarySeatController:
 
     def __init__(
         self,
-        entries_by_turn: Mapping[int, Sequence[LibraryEntry]],
+        entries_by_turn: Mapping[int, Sequence[LibraryEntry]] | None,
         curve: Mapping[int, float],
         sigma: float,
         seed: int,
         k_nearest: int = 8,
         max_stall_steps: int = MAX_STALL_STEPS,
+        *,
+        copy_stats: bool = True,
+        reset_host_stats: bool = False,
+        turn_index: LibraryTurnIndex | None = None,
     ) -> None:
-        self.entries_by_turn = {int(t): list(v) for t, v in entries_by_turn.items() if len(v) > 0}
-        if not self.entries_by_turn:
-            raise ValueError("library has no entries")
+        if turn_index is not None:
+            self._index = turn_index
+        elif entries_by_turn is not None:
+            self._index = LibraryTurnIndex(entries_by_turn)
+        else:
+            raise ValueError("LibrarySeatController requires entries_by_turn or turn_index")
+        self.entries_by_turn = self._index.entries_by_turn
         self.curve = {int(t): float(v) for t, v in curve.items()}
         self.sigma = float(sigma)
         self.k_nearest = int(k_nearest)
         self.seed = int(seed) & 0xFFFFFFFFFFFFFFFF
         self.max_stall_steps = int(max_stall_steps)
+        self.copy_stats = bool(copy_stats)
+        self.reset_host_stats = bool(reset_host_stats)
         self.inject_fail = 0
         self.inject_calls = 0
         self.scale_n = 0  # injected boards, and how many of them needed a scale within [0.5, 2]
@@ -202,6 +508,8 @@ class LibrarySeatController:
         self._stall_turn: float | None = None
         self._stall_steps = 0
         self._pre_injection: dict[int, tuple[str, int, int]] = {}
+        self._sorted_keys = self._index.sorted_keys
+        self._curve_keys = sorted(self.curve)
 
     @staticmethod
     def _nearest_key(keys: Sequence[int], turn: int) -> int:
@@ -214,16 +522,13 @@ class LibrarySeatController:
         return np.random.default_rng([self.seed, int(turn), int(seat)])
 
     def _pick(self, turn: int, goal: float, rng: np.random.Generator) -> LibraryEntry:
-        pool = self.entries_by_turn[self._nearest_key(list(self.entries_by_turn), turn)]
-        nonempty = [e for e in pool if e["board_stats"] > 0] or pool
+        t_key = self._nearest_key(self._sorted_keys, turn)
         lg = math.log(max(goal, 1e-6))
-        dist = np.array([abs(math.log(max(e["board_stats"], 1)) - lg) for e in nonempty])
-        k = min(self.k_nearest, len(nonempty))
-        cand = np.argsort(dist, kind="stable")[:k]
-        return nonempty[int(cand[int(rng.integers(0, k))])]
+        nonempty, chosen_idx = self._index.pick_k_nearest_indices(t_key, lg, self.k_nearest)
+        return nonempty[int(chosen_idx[int(rng.integers(0, len(chosen_idx)))])]
 
     def _target(self, turn: int) -> float:
-        return self.curve[self._nearest_key(list(self.curve), turn)]
+        return self.curve[self._nearest_key(self._curve_keys, turn)]
 
     def on_turn_start(self, env: Any, slot: int, seats: Sequence[int], turn: int) -> dict[str, Any]:
         """Replace board/hand/tier of each alive library seat of game `slot` (its BatchEnv game index).
@@ -251,6 +556,15 @@ class LibrarySeatController:
                     m["eid"] = next_eid
                     next_eid += 1
             p["board"], p["hand"], p["tier"] = scaled["board"], scaled["hand"], scaled["tier"]
+            p_stats = p.get("stats")
+            if isinstance(p_stats, dict):
+                entry_stats = scaled.get("stats")
+                has_src = self.copy_stats and isinstance(entry_stats, Mapping)
+                for sk, sv in list(p_stats.items()):
+                    if has_src and sk in entry_stats:
+                        p_stats[sk] = copy.deepcopy(entry_stats[sk])
+                    elif self.reset_host_stats:
+                        p_stats[sk] = _reset_stat_default(sv)
             info["seats"].append(int(seat))
             info["scales"].append(float(scale))
             info["board_stats"].append(int(scaled["board_stats"]))
@@ -306,6 +620,274 @@ class LibrarySeatController:
             return False
         self._stall_steps += 1
         return self._stall_steps > self.max_stall_steps
+
+
+def load_tier_curves(path: Path) -> tuple[dict[str, dict[int, float]], dict[str, Any]]:
+    """Load T1..T4 curves JSON (`curves_sim_bot_relative.json`) and validate all four tiers exist."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    raw_curves = raw.get("curves")
+    if not isinstance(raw_curves, Mapping) or not raw_curves:
+        raise ValueError(f"Curves JSON {Path(path).name} missing non-empty 'curves' mapping")
+    parsed: dict[str, dict[int, float]] = {}
+    for tier in _TIER_NAMES:
+        mapping = raw_curves.get(tier)
+        if not isinstance(mapping, Mapping) or not mapping:
+            raise ValueError(f"Curves JSON {Path(path).name} missing required tier {tier!r}")
+        parsed[tier] = {int(t): float(v) for t, v in mapping.items()}
+    meta = {k: v for k, v in raw.items() if k != "curves"}
+    return parsed, meta
+
+
+def interpolate_tier_curve(curves: Mapping[str, Mapping[int, float]], rung: float) -> dict[int, float]:
+    """Log-linearly interpolate a continuous difficulty rung `d in [1.0, 4.0]` across T1..T4 curves."""
+    d = float(rung)
+    if not math.isfinite(d) or d < 1.0 or d > float(len(_TIER_NAMES)):
+        raise ValueError(f"rung must be finite and within [1.0, {float(len(_TIER_NAMES))}], got {rung!r}")
+    lo_idx = int(math.floor(d))
+    hi_idx = min(len(_TIER_NAMES), lo_idx + 1)
+    alpha = d - float(lo_idx)
+    lo_tier = _TIER_NAMES[lo_idx - 1]
+    hi_tier = _TIER_NAMES[hi_idx - 1]
+    if lo_tier not in curves or hi_tier not in curves:
+        raise ValueError(f"Curves missing required tiers {lo_tier!r}/{hi_tier!r}")
+    lo_c = {int(t): float(v) for t, v in curves[lo_tier].items()}
+    if alpha <= 1e-12 or lo_idx == hi_idx:
+        return lo_c
+    hi_c = {int(t): float(v) for t, v in curves[hi_tier].items()}
+    common_turns = sorted(set(lo_c) & set(hi_c))
+    if not common_turns:
+        raise ValueError(f"Tiers {lo_tier!r} and {hi_tier!r} share no common turn keys")
+    out: dict[int, float] = {}
+    for t in common_turns:
+        v_lo, v_hi = lo_c[t], hi_c[t]
+        if v_lo > 0.0 and v_hi > 0.0:
+            out[t] = float(math.exp((1.0 - alpha) * math.log(v_lo) + alpha * math.log(v_hi)))
+        else:
+            out[t] = float((1.0 - alpha) * v_lo + alpha * v_hi)
+    return out
+
+
+class AdaptiveLibraryDifficulty:
+    """Stage 2C adaptive difficulty controller (spec §5.5 v2).
+
+    Starts at `initial_rung` (T2 = 2.0) and adjusts by ±`step_size` (0.25) within `[min_rung, max_rung]`
+    (T1..T4 = [1.0, 4.0]) only after `consecutive_windows` (2) consecutive non-overlapping windows of
+    `window_tables` (256) independent tables have their 95% bootstrap CI strictly outside
+    `[target_low, target_high]` ([3.5, 5.0]).
+    """
+
+    def __init__(
+        self,
+        *,
+        initial_rung: float = 2.0,
+        min_rung: float = 1.0,
+        max_rung: float = 4.0,
+        step_size: float = 0.25,
+        window_tables: int = 256,
+        consecutive_windows: int = 2,
+        target_low: float = 3.5,
+        target_high: float = 5.0,
+        ci_alpha: float = 0.05,
+        ci_n_boot: int = 2000,
+        rng_seed: int = 42,
+    ) -> None:
+        if float(min_rung) < 1.0 or float(max_rung) > 4.0 or float(min_rung) > float(max_rung):
+            raise ValueError(f"Invalid rung bounds [{min_rung}, {max_rung}]; must lie in [1.0, 4.0]")
+        if not (float(min_rung) <= float(initial_rung) <= float(max_rung)):
+            raise ValueError(f"initial_rung {initial_rung} out of [{min_rung}, {max_rung}]")
+        if float(step_size) <= 0.0:
+            raise ValueError(f"step_size must be > 0, got {step_size}")
+        if int(window_tables) < 2:
+            raise ValueError(f"window_tables must be >= 2, got {window_tables}")
+        if int(consecutive_windows) < 1:
+            raise ValueError(f"consecutive_windows must be >= 1, got {consecutive_windows}")
+        if not (1.0 <= float(target_low) < float(target_high) <= 8.0):
+            raise ValueError(f"Invalid target band [{target_low}, {target_high}]")
+
+        self.rung = float(initial_rung)
+        self.min_rung = float(min_rung)
+        self.max_rung = float(max_rung)
+        self.step_size = float(step_size)
+        self.window_tables = int(window_tables)
+        self.consecutive_windows = int(consecutive_windows)
+        self.target_low = float(target_low)
+        self.target_high = float(target_high)
+        self.ci_alpha = float(ci_alpha)
+        self.ci_n_boot = int(ci_n_boot)
+        self.rng_seed = int(rng_seed)
+
+        self.window_buffer: list[float] = []
+        self.streak_dir: str = "hold"
+        self.streak_count: int = 0
+        self.windows_completed: int = 0
+        self.last_window_mean: float | None = None
+        self.last_window_ci: list[float] | None = None
+
+    def record_tables(
+        self,
+        table_mean_placements: Sequence[float],
+        *,
+        rung_used: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Append completed non-truncated table learner mean placements for `rung_used` and evaluate full windows.
+
+        Once a rung transition (`changed == True`) occurs, remaining tables from the same batch were played at
+        `old_rung` and are discarded so they never spill into `new_rung`'s first window or skip an untested rung.
+        """
+        if rung_used is not None and not math.isclose(float(rung_used), self.rung, abs_tol=1e-9):
+            return []
+        for val in table_mean_placements:
+            fv = float(val)
+            if math.isfinite(fv) and 1.0 <= fv <= 8.0:
+                self.window_buffer.append(fv)
+
+        events: list[dict[str, Any]] = []
+        while len(self.window_buffer) >= self.window_tables:
+            chunk = self.window_buffer[: self.window_tables]
+            del self.window_buffer[: self.window_tables]
+            self.windows_completed += 1
+            ci = mean_ci(
+                np.asarray(chunk, dtype=np.float64),
+                n_boot=self.ci_n_boot,
+                alpha=self.ci_alpha,
+                rng_seed=self.rng_seed + self.windows_completed * 7919,
+            )
+            mean_v = float(ci["mean"])
+            lo_v = float(ci["lo"]) if ci["lo"] is not None else mean_v
+            hi_v = float(ci["hi"]) if ci["hi"] is not None else mean_v
+            self.last_window_mean = mean_v
+            self.last_window_ci = [lo_v, hi_v]
+
+            if hi_v < self.target_low:
+                verdict = "up"
+            elif lo_v > self.target_high:
+                verdict = "down"
+            else:
+                verdict = "hold"
+
+            old_rung = self.rung
+            changed = False
+            if verdict == "hold":
+                self.streak_dir = "hold"
+                self.streak_count = 0
+            else:
+                if self.streak_dir == verdict:
+                    self.streak_count += 1
+                else:
+                    self.streak_dir = verdict
+                    self.streak_count = 1
+                if self.streak_count >= self.consecutive_windows:
+                    delta = self.step_size if verdict == "up" else -self.step_size
+                    new_rung = round(max(self.min_rung, min(self.max_rung, self.rung + delta)), 6)
+                    changed = new_rung != self.rung
+                    self.rung = new_rung
+                    self.streak_dir = "hold"
+                    self.streak_count = 0
+
+            events.append(
+                {
+                    "window_index": self.windows_completed,
+                    "mean": mean_v,
+                    "ci": [lo_v, hi_v],
+                    "verdict": verdict,
+                    "old_rung": old_rung,
+                    "new_rung": self.rung,
+                    "changed": changed,
+                    "streak_dir": self.streak_dir,
+                    "streak_count": self.streak_count,
+                }
+            )
+            if changed:
+                # Discard remaining tables from old_rung so new_rung starts with a clean window
+                self.window_buffer.clear()
+                break
+        return events
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "library_rung": float(self.rung),
+            "library_window_fill": int(len(self.window_buffer)),
+            "library_windows_completed": int(self.windows_completed),
+            "library_streak_dir": str(self.streak_dir),
+            "library_streak_count": int(self.streak_count),
+            "library_last_window_mean": self.last_window_mean,
+            "library_last_window_ci": list(self.last_window_ci) if self.last_window_ci is not None else None,
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "rung": float(self.rung),
+            "min_rung": float(self.min_rung),
+            "max_rung": float(self.max_rung),
+            "step_size": float(self.step_size),
+            "window_tables": int(self.window_tables),
+            "consecutive_windows": int(self.consecutive_windows),
+            "target_low": float(self.target_low),
+            "target_high": float(self.target_high),
+            "ci_alpha": float(self.ci_alpha),
+            "ci_n_boot": int(self.ci_n_boot),
+            "rng_seed": int(self.rng_seed),
+            "window_buffer": [float(x) for x in self.window_buffer],
+            "streak_dir": str(self.streak_dir),
+            "streak_count": int(self.streak_count),
+            "windows_completed": int(self.windows_completed),
+            "last_window_mean": self.last_window_mean,
+            "last_window_ci": list(self.last_window_ci) if self.last_window_ci is not None else None,
+        }
+
+    _REQUIRED_STATE_KEYS: tuple[str, ...] = (
+        "rung",
+        "window_buffer",
+        "streak_dir",
+        "streak_count",
+        "windows_completed",
+    )
+
+    def load_state_dict(self, state: Mapping[str, Any], *, strict: bool = False) -> None:
+        if not isinstance(state, Mapping):
+            raise TypeError(f"library_difficulty_state must be a mapping, got {type(state).__name__}")
+        if strict:
+            missing = [k for k in self._REQUIRED_STATE_KEYS if k not in state]
+            if missing:
+                raise ValueError(f"Incomplete library_difficulty_state: missing keys {missing}")
+            if not isinstance(state["window_buffer"], (list, tuple)):
+                raise ValueError("library_difficulty_state['window_buffer'] must be a list")
+            sd = str(state["streak_dir"])
+            if sd not in ("up", "down", "hold"):
+                raise ValueError(f"Invalid library_difficulty_state['streak_dir']: {sd!r}")
+            sc = state["streak_count"]
+            wc = state["windows_completed"]
+            if isinstance(sc, bool) or not isinstance(sc, int) or sc < 0:
+                raise ValueError(f"Invalid library_difficulty_state['streak_count']: {sc!r}")
+            if isinstance(wc, bool) or not isinstance(wc, int) or wc < 0:
+                raise ValueError(f"Invalid library_difficulty_state['windows_completed']: {wc!r}")
+        rung_val = float(state["rung"])
+        min_r = float(state.get("min_rung", self.min_rung))
+        max_r = float(state.get("max_rung", self.max_rung))
+        if not math.isfinite(rung_val) or rung_val < min_r or rung_val > max_r:
+            raise ValueError(f"Invalid library_difficulty_state['rung']: {rung_val!r} outside [{min_r}, {max_r}]")
+        buf = [float(x) for x in state.get("window_buffer", ())]
+        if any(not math.isfinite(x) or x < 1.0 or x > 8.0 for x in buf):
+            raise ValueError("library_difficulty_state['window_buffer'] contains invalid placement value")
+        self.rung = rung_val
+        self.min_rung = min_r
+        self.max_rung = max_r
+        self.step_size = float(state.get("step_size", self.step_size))
+        self.window_tables = int(state.get("window_tables", self.window_tables))
+        self.consecutive_windows = int(state.get("consecutive_windows", self.consecutive_windows))
+        self.target_low = float(state.get("target_low", self.target_low))
+        self.target_high = float(state.get("target_high", self.target_high))
+        self.ci_alpha = float(state.get("ci_alpha", self.ci_alpha))
+        self.ci_n_boot = int(state.get("ci_n_boot", self.ci_n_boot))
+        self.rng_seed = int(state.get("rng_seed", self.rng_seed))
+        self.window_buffer = buf
+        self.streak_dir = str(state.get("streak_dir", "hold"))
+        self.streak_count = int(state.get("streak_count", 0))
+        self.windows_completed = int(state.get("windows_completed", 0))
+        lwm = state.get("last_window_mean")
+        self.last_window_mean = float(lwm) if lwm is not None else None
+        lwc = state.get("last_window_ci")
+        self.last_window_ci = [float(lwc[0]), float(lwc[1])] if isinstance(lwc, (list, tuple)) and len(lwc) == 2 else None
 
 
 def relative_ladder_curves(
