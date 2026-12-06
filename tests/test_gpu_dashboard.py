@@ -720,3 +720,326 @@ def test_receiver_gpu_page_live_injection_and_index(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Transient foreign-process overlap on own GPU, allocated_gpu_ids persistence,
+#    and live in-place refresh of under-reported embedded GPU sections
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("impl_name", ["dashboard", "receiver"])
+def test_select_task_gpu_ids_keeps_own_gpu_with_transient_foreign_process(impl_name):
+    receiver = _load_receiver_module()
+    selector = dashboard.select_task_gpu_ids if impl_name == "dashboard" else receiver.select_task_gpu_ids
+
+    # Case A: Pre-filtered 4-GPU telemetry where GPU 7 has transient foreign_pids=1 (clean on other samples)
+    base_samples = _make_8gpu_resource_samples(active_ids=(4, 5, 6, 7), foreign_ids=(), n_samples=6)
+    filtered_samples = []
+    for idx, s in enumerate(base_samples):
+        gpus = []
+        for g in s["gpus"]:
+            if g["id"] not in (4, 5, 6, 7):
+                continue
+            g2 = dict(g)
+            if g2["id"] == 7 and idx in (2, 3):
+                g2["foreign_pids"] = 1
+                g2["mem_used_mb"] = 12693.0
+            gpus.append(g2)
+        filtered_samples.append({**s, "gpus": gpus})
+
+    assert selector([], filtered_samples, world_size=4, status_reason="iter 45/800 | place=3.52") == [4, 5, 6, 7]
+
+    # Case A2 (Codex P1 #1): Partial host telemetry with observed <= world_size where GPU 0 is purely
+    # foreign on every sample MUST NOT be attributed without confirmed allocation; confirmed explicit_gpu_ids
+    # DOES keep an own card even if a labmate stayed on it for every sample.
+    partial_two = [
+        {
+            **s,
+            "gpus": [
+                {**g, "foreign_pids": 1} if g["id"] == 7 else dict(g)
+                for g in s["gpus"]
+                if g["id"] in (4, 7)
+            ],
+        }
+        for s in filtered_samples
+    ]
+    assert selector([], partial_two, world_size=4, status_reason="iter 50/800 | place=3.50") == [4]
+    assert selector([], partial_two, world_size=4, status_reason="", explicit_gpu_ids=[4, 7]) == [4, 7]
+
+    # Case B: Unfiltered 8-GPU telemetry. Own GPU 7 had foreign_pids=0 on 4 samples and foreign_pids=1 on 2 samples.
+    # Pure foreign GPUs 0 & 1 had foreign_pids=1 on every active sample (plus 1 idle sample with foreign_pids=0,
+    # and 1 active sample with missing / NaN / negative foreign_pids -> MUST NOT count as has_own_active, Codex P1 #2).
+    unfiltered = _make_8gpu_resource_samples(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1), n_samples=6)
+    for idx, s in enumerate(unfiltered):
+        for g in s["gpus"]:
+            if g["id"] == 7 and idx in (2, 3):
+                g["foreign_pids"] = 1
+                g["mem_used_mb"] = 12693.0
+            if g["id"] == 0 and idx == 0:
+                g["foreign_pids"] = 0
+                g["mem_used_mb"] = 512.0
+                g["util"] = 0.0
+            if g["id"] == 0 and idx == 1:
+                g.pop("foreign_pids", None)  # missing foreign_pids on active sample -> unknown, NOT 0
+            if g["id"] == 1 and idx == 1:
+                g["foreign_pids"] = -1  # negative malformed foreign_pids -> NOT 0
+            if g["id"] == 1 and idx == 2:
+                g["foreign_pids"] = float("nan")
+
+    assert selector([], unfiltered, world_size=4, status_reason="iter 45/800 | place=3.52") == [4, 5, 6, 7]
+    assert selector([], unfiltered, world_size=None, status_reason="") == [4, 5, 6, 7]
+
+    # Case C (Codex P2): Metrics-only foreign_pids_max path with transient overlap on GPU 7 and missing/negative on GPU 0/1
+    met_rows = _make_8gpu_metrics_rows(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1), n_iters=4, world_size=4)
+    for idx, r in enumerate(met_rows):
+        for g in r["resources"]["gpus"]:
+            if g["id"] == 7 and idx == 2:
+                g["foreign_pids_max"] = 1.0
+            if g["id"] == 0 and idx == 1:
+                g.pop("foreign_pids_max", None)
+            if g["id"] == 1 and idx == 1:
+                g["foreign_pids_max"] = -2.0
+    assert selector(met_rows, [], world_size=4, status_reason="iter 4/800") == [4, 5, 6, 7]
+
+    # Case D (Codex Round 2 #2): Active card whose ONLY foreign_pids values are negative or NaN MUST NOT pass strict_own
+    bad_fp_samples = [
+        {
+            "t": 1796565000.0,
+            "gpus": [
+                {"id": 4, "util": 80.0, "mem_used_mb": 8500.0, "foreign_pids": 0},
+                {"id": 0, "util": 95.0, "mem_used_mb": 20000.0, "foreign_pids": -1},
+                {"id": 1, "util": 95.0, "mem_used_mb": 20000.0, "foreign_pids": float("nan")},
+            ],
+        }
+    ]
+    assert selector([], bad_fp_samples, world_size=4, status_reason="") == [4]
+
+
+def test_write_run_status_persists_allocated_gpu_ids_and_clears_on_wait(tmp_path):
+    run_dir = tmp_path / "runs" / "stage2c_alloc_persist"
+    run_dir.mkdir(parents=True)
+
+    # 1. lab_guard writes initial GPU allocation
+    st1 = dashboard.write_run_status(run_dir, "running", reason="已分配 GPU [4, 5, 6, 7]，训练运行中")
+    assert st1["allocated_gpu_ids"] == [4, 5, 6, 7]
+
+    # 2. ppo_train later overwrites status_reason with iter progress -> allocated_gpu_ids MUST persist
+    st2 = dashboard.write_run_status(run_dir, "running", reason="iter 45/800 | place=3.52")
+    assert st2["allocated_gpu_ids"] == [4, 5, 6, 7]
+
+    # 3. build_summary uses persisted allocated_gpu_ids even with unfiltered 8-GPU telemetry & foreign intrusion on GPU 7
+    samples = _make_8gpu_resource_samples(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1, 7), n_samples=4)
+    metrics = _make_8gpu_metrics_rows(active_ids=(4, 5, 6, 7), foreign_ids=(0, 1, 7), n_iters=2, world_size=4)
+    (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in metrics) + "\n", encoding="utf-8")
+    (run_dir / "resources.jsonl").write_text("\n".join(json.dumps(s) for s in samples) + "\n", encoding="utf-8")
+    _, doc, summary = dashboard.write_dashboard(run_dir)
+    assert summary["allocated_gpu_ids"] == [4, 5, 6, 7]
+    assert summary["gpu_ids"] == [4, 5, 6, 7]
+    for gid in (4, 5, 6, 7):
+        assert f'data-gpu-id="{gid}"' in doc
+    assert "外来进程 1" in doc
+
+    # 4. waiting_gpu clears allocated_gpu_ids EVEN IF reason mentions GPU IDs (Codex P1 #3)
+    st3 = dashboard.write_run_status(run_dir, "waiting_gpu", reason="释放 GPU [4, 5, 6, 7]，等待空卡")
+    assert st3["allocated_gpu_ids"] is None
+    _, _, summary_wait = dashboard.write_dashboard(run_dir)
+    assert summary_wait["allocated_gpu_ids"] is None
+
+    # 4b. Subsequent running update without GPU list MUST NOT resurrect GPUs from prior waiting_gpu reason (Codex Round 2 #3)
+    st3b = dashboard.write_run_status(run_dir, "running", reason="iter 1/100 | place=4.00")
+    assert st3b["allocated_gpu_ids"] is None
+
+    # 5. Legacy status.json with stale allocated_gpu_ids=[0, 1] and newer reason=[2, 3] prioritizes reason (Codex P1 #4)
+    (run_dir / "status.json").write_text(
+        json.dumps(
+            {
+                "status": "running",
+                "reason": "已分配 GPU [2, 3]，训练运行中",
+                "allocated_gpu_ids": [0, 1],
+                "health": "HEALTHY",
+            }
+        ),
+        encoding="utf-8",
+    )
+    st4 = dashboard.write_run_status(run_dir, "running", reason="iter 5/100 | place=3.60")
+    assert st4["allocated_gpu_ids"] == [2, 3]
+
+
+def test_receiver_refreshes_under_reported_embedded_gpu_section_and_index(tmp_path):
+    receiver = _load_receiver_module()
+    data_dir = tmp_path / "vps_refresh"
+    data_dir.mkdir()
+
+    run_name = "stage2c_live_4gpu"
+    # Pre-filtered 4-GPU resources where GPU 7 had brief foreign_pids=1 earlier, now clean
+    base_samples = _make_8gpu_resource_samples(active_ids=(4, 5, 6, 7), foreign_ids=(), n_samples=6)
+    samples_4 = []
+    for idx, s in enumerate(base_samples):
+        gpus = [dict(g) for g in s["gpus"] if g["id"] in (4, 5, 6, 7)]
+        if idx == 1:
+            for g in gpus:
+                if g["id"] == 7:
+                    g["foreign_pids"] = 1
+        samples_4.append({**s, "gpus": gpus})
+
+    res_dir = data_dir / "files" / run_name / "resources"
+    res_dir.mkdir(parents=True)
+    (res_dir / "resources.jsonl").write_text(
+        "\n".join(json.dumps(s) for s in samples_4) + "\n", encoding="utf-8"
+    )
+
+    # Simulate an older node01 push that dropped GPU #7 (3 GPUs in summary & embedded HTML, world_size=4)
+    (data_dir / f"{run_name}.json").write_text(
+        json.dumps(
+            {
+                "run_name": run_name,
+                "status": "running",
+                "status_reason": "iter 45/800 | place=3.52",
+                "health": "HEALTHY",
+                "iteration": 45,
+                "world_size": 4,
+                "gpu_ids": [4, 5, 6],
+                "gpu_util_mean": 55.0,
+                "received_at": 1796565000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    embedded_3gpu_html = (
+        "<!doctype html><html><head><style>.gpu-section{padding:10px;}</style></head><body>"
+        '<section id="gpu-monitor-section" class="gpu-section">'
+        '<div class="gpu-cards">'
+        '<div class="gpu-card" data-gpu-id="4">GPU 4</div>'
+        '<div class="gpu-card" data-gpu-id="5">GPU 5</div>'
+        '<div class="gpu-card" data-gpu-id="6">GPU 6</div>'
+        "</div></section>"
+        '<section class="grid"></section></body></html>'
+    )
+    (data_dir / f"{run_name}.html").write_text(embedded_3gpu_html, encoding="utf-8")
+
+    # 1. Live refresh replaces 3-GPU embedded section in-place with all 4 GPUs (no duplication)
+    refreshed = receiver._inject_gpu_into_legacy_html(embedded_3gpu_html, data_dir, run_name, "?key=vk")
+    assert refreshed.count('id="gpu-monitor-section"') == 1
+    assert "4 GPUs: #4, #5, #6, #7" in refreshed
+    for gid in (4, 5, 6, 7):
+        assert f'data-gpu-id="{gid}"' in refreshed
+
+    # 2. Index upgrades GPU 3x -> GPU 4x via tail probe when len(gpu_ids) < world_size
+    idx_html = receiver._render_index(data_dir, "?key=vk").decode("utf-8")
+    assert "GPU <b>4x" in idx_html
+    assert "GPU <b>3x" not in idx_html
+
+    # 3. Equal-count GPU swap ([4,5,6] -> [4,5,7]) and shrink ([4,5,6] -> [4,5]) with newer status_reason
+    # overriding stale allocated_gpu_ids MUST refresh both embedded HTML and index utilization (Codex P1 #4 & #5)
+    run_swap = "swap_gpu_run"
+    swap_samples = []
+    for k in range(4):
+        swap_samples.append(
+            {
+                "t": 1796565100.0 + k * 10.0,
+                "gpus": [
+                    {"id": 4, "util": 90.0, "mem_used_mb": 8500.0, "mem_total_mb": 49140.0, "power_w": 300.0, "temp_c": 60.0, "foreign_pids": 0},
+                    {"id": 5, "util": 90.0, "mem_used_mb": 8500.0, "mem_total_mb": 49140.0, "power_w": 300.0, "temp_c": 60.0, "foreign_pids": 0},
+                    {"id": 6, "util": 10.0, "mem_used_mb": 8500.0, "mem_total_mb": 49140.0, "power_w": 100.0, "temp_c": 45.0, "foreign_pids": 0},
+                    {"id": 7, "util": 90.0, "mem_used_mb": 8500.0, "mem_total_mb": 49140.0, "power_w": 300.0, "temp_c": 60.0, "foreign_pids": 0},
+                ],
+            }
+        )
+    swap_res_dir = data_dir / "files" / run_swap / "resources"
+    swap_res_dir.mkdir(parents=True)
+    (swap_res_dir / "resources.jsonl").write_text("\n".join(json.dumps(s) for s in swap_samples) + "\n", encoding="utf-8")
+    (data_dir / f"{run_swap}.json").write_text(
+        json.dumps(
+            {
+                "run_name": run_swap,
+                "status": "running",
+                "status_reason": "已分配 GPU [4, 5, 7]，训练运行中",
+                "allocated_gpu_ids": [4, 5, 6],  # stale!
+                "world_size": 3,
+                "gpu_ids": [4, 5, 6],
+                "gpu_util_mean": 12.3,  # stale util for old card set
+                "received_at": 1796565200.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    swapped_html = receiver._inject_gpu_into_legacy_html(embedded_3gpu_html, data_dir, run_swap, "?key=vk")
+    assert 'data-gpu-id="7"' in swapped_html
+    assert 'data-gpu-id="6"' not in swapped_html
+    idx_swap = receiver._render_index(data_dir, "?key=vk").decode("utf-8")
+    assert "GPU <b>3x (90.0%)</b>" in idx_swap
+    assert "12.3%" not in idx_swap
+
+    # Shrunk allocation ([4,5,6] -> [4,5])
+    (data_dir / f"{run_swap}.json").write_text(
+        json.dumps(
+            {
+                "run_name": run_swap,
+                "status": "running",
+                "status_reason": "已分配 GPU [4, 5]，训练运行中",
+                "world_size": 2,
+                "gpu_ids": [4, 5, 6],
+                "gpu_util_mean": 12.3,
+                "received_at": 1796565210.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    shrunk_html = receiver._inject_gpu_into_legacy_html(embedded_3gpu_html, data_dir, run_swap, "?key=vk")
+    assert 'data-gpu-id="4"' in shrunk_html and 'data-gpu-id="5"' in shrunk_html
+    assert 'data-gpu-id="6"' not in shrunk_html
+
+    # 4. POST /upload preserves allocated_gpu_ids across status_reason overwrite & clears on waiting_gpu
+    # EVEN IF the waiting_gpu summary carries stale allocated_gpu_ids or GPU IDs in status_reason (Codex P1 #3)
+    srv = receiver.create_server("127.0.0.1", 0, data_dir, upload_token="up-tok", view_token="vk")
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _post_upload(summary_obj: dict) -> None:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/upload",
+            data=json.dumps({"run_name": "upload_alloc_test", "html": "<html></html>", "summary": summary_obj}).encode(
+                "utf-8"
+            ),
+            headers={"Content-Type": "application/json", "X-Auth-Token": "up-tok"},
+            method="POST",
+        )
+        with direct.open(req) as resp:
+            assert resp.status == 200
+
+    try:
+        _post_upload({"status": "running", "status_reason": "已分配 GPU [4, 5, 6, 7]，训练运行中", "world_size": 4})
+        m1 = json.loads((data_dir / "upload_alloc_test.json").read_text(encoding="utf-8"))
+        assert m1["allocated_gpu_ids"] == [4, 5, 6, 7]
+
+        _post_upload({"status": "running", "status_reason": "iter 10/800 | place=3.55", "world_size": 4})
+        m2 = json.loads((data_dir / "upload_alloc_test.json").read_text(encoding="utf-8"))
+        assert m2["allocated_gpu_ids"] == [4, 5, 6, 7]
+
+        _post_upload(
+            {
+                "status": "running",
+                "status_reason": "collision recovery GPU [0, 1] running",
+                "allocated_gpu_ids": [4, 5, 6, 7],
+                "world_size": 2,
+            }
+        )
+        m3 = json.loads((data_dir / "upload_alloc_test.json").read_text(encoding="utf-8"))
+        assert m3["allocated_gpu_ids"] == [0, 1]
+
+        _post_upload(
+            {
+                "status": "waiting_gpu",
+                "status_reason": "释放 GPU [0, 1]，等待空卡",
+                "allocated_gpu_ids": [0, 1],
+                "world_size": 2,
+            }
+        )
+        m4 = json.loads((data_dir / "upload_alloc_test.json").read_text(encoding="utf-8"))
+        assert m4["allocated_gpu_ids"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()

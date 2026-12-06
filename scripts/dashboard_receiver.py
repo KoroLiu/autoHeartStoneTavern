@@ -994,6 +994,33 @@ def _run_exists(data_dir: Path, run_name: str) -> bool:
     return False
 
 
+_EMBEDDED_GPU_ID_RE = re.compile(r'data-gpu-id="(\d+)"')
+
+
+def _parse_status_reason_gpu_ids(status_reason: str) -> list[int]:
+    if not status_reason:
+        return []
+    m = _STATUS_GPU_RE.search(status_reason)
+    if not m:
+        return []
+    return sorted({int(tok.strip()) for tok in m.group(1).split(",") if tok.strip().isdigit()})
+
+
+def _confirmed_gpu_ids_from_meta(meta: dict[str, Any]) -> list[int] | None:
+    """Resolve confirmed GPU allocation with waiting_gpu clearing first and newer status_reason first."""
+    if str(meta.get("status") or "").lower() == "waiting_gpu":
+        return None
+    reason_ids = _parse_status_reason_gpu_ids(str(meta.get("status_reason") or ""))
+    if reason_ids:
+        return reason_ids
+    raw_alloc = meta.get("allocated_gpu_ids")
+    if isinstance(raw_alloc, list):
+        cleaned = sorted({gid for x in raw_alloc if (gid := _as_gpu_id(x)) is not None})
+        if cleaned:
+            return cleaned
+    return None
+
+
 def select_task_gpu_ids(
     metrics_rows: Sequence[dict[str, Any]] | None = None,
     resource_samples: Sequence[dict[str, Any]] | None = None,
@@ -1014,6 +1041,8 @@ def select_task_gpu_ids(
                 "max_foreign_pids": 0.0,
                 "max_mem_used_mb": 0.0,
                 "max_util": 0.0,
+                "has_own_active": False,
+                "has_invalid_foreign": False,
                 "res_mem": [],
                 "res_util": [],
                 "met_mem": [],
@@ -1027,16 +1056,24 @@ def select_task_gpu_ids(
             if gid is None:
                 continue
             st = _slot(gid)
-            if _is_finite(g.get("foreign_pids")):
-                st["max_foreign_pids"] = max(st["max_foreign_pids"], float(g["foreign_pids"]))
+            raw_fp = g.get("foreign_pids")
+            fp = float(raw_fp) if _is_finite(raw_fp) else None
+            if fp is not None and fp >= 0.0:
+                st["max_foreign_pids"] = max(st["max_foreign_pids"], fp)
+            elif "foreign_pids" in g and raw_fp is not None:
+                st["has_invalid_foreign"] = True
+            mv_s: float | None = None
+            uv_s: float | None = None
             if _is_finite(g.get("mem_used_mb")):
-                mv = float(g["mem_used_mb"])
-                st["max_mem_used_mb"] = max(st["max_mem_used_mb"], mv)
-                st["res_mem"].append(mv)
+                mv_s = float(g["mem_used_mb"])
+                st["max_mem_used_mb"] = max(st["max_mem_used_mb"], mv_s)
+                st["res_mem"].append(mv_s)
             if _is_finite(g.get("util")):
-                uv = float(g["util"])
-                st["max_util"] = max(st["max_util"], uv)
-                st["res_util"].append(uv)
+                uv_s = float(g["util"])
+                st["max_util"] = max(st["max_util"], uv_s)
+                st["res_util"].append(uv_s)
+            if fp == 0.0 and ((mv_s is not None and mv_s >= 1024.0) or (uv_s is not None and uv_s > 1.0)):
+                st["has_own_active"] = True
 
     for r in m_rows:
         if not isinstance(r, dict):
@@ -1046,18 +1083,30 @@ def select_task_gpu_ids(
             if gid is None:
                 continue
             st = _slot(gid)
-            if _is_finite(g.get("foreign_pids_max")):
-                st["max_foreign_pids"] = max(st["max_foreign_pids"], float(g["foreign_pids_max"]))
+            raw_fp_m = g.get("foreign_pids_max")
+            fp_m = float(raw_fp_m) if _is_finite(raw_fp_m) else None
+            if fp_m is not None and fp_m >= 0.0:
+                st["max_foreign_pids"] = max(st["max_foreign_pids"], fp_m)
+            elif "foreign_pids_max" in g and raw_fp_m is not None:
+                st["has_invalid_foreign"] = True
+            row_mem_max = 0.0
             for mk in ("mem_used_mb_max", "mem_used_mb_mean"):
                 if _is_finite(g.get(mk)):
-                    st["max_mem_used_mb"] = max(st["max_mem_used_mb"], float(g[mk]))
+                    mv = float(g[mk])
+                    row_mem_max = max(row_mem_max, mv)
+                    st["max_mem_used_mb"] = max(st["max_mem_used_mb"], mv)
             if _is_finite(g.get("mem_used_mb_mean")):
                 st["met_mem"].append(float(g["mem_used_mb_mean"]))
+            row_util_max = 0.0
             for uk in ("util_max", "util_mean"):
                 if _is_finite(g.get(uk)):
-                    st["max_util"] = max(st["max_util"], float(g[uk]))
+                    uv = float(g[uk])
+                    row_util_max = max(row_util_max, uv)
+                    st["max_util"] = max(st["max_util"], uv)
             if _is_finite(g.get("util_mean")):
                 st["met_util"].append(float(g["util_mean"]))
+            if fp_m == 0.0 and (row_mem_max >= 1024.0 or row_util_max > 1.0):
+                st["has_own_active"] = True
 
     observed = set(stats.keys())
     if not observed:
@@ -1068,16 +1117,9 @@ def select_task_gpu_ids(
         if matched:
             return matched
 
-    if status_reason:
-        m = _STATUS_GPU_RE.search(status_reason)
-        if m:
-            parsed = [
-                gid
-                for tok in m.group(1).split(",")
-                if tok.strip().isdigit() and (gid := int(tok.strip())) in observed
-            ]
-            if parsed:
-                return sorted(set(parsed))
+    parsed_reason = [gid for gid in _parse_status_reason_gpu_ids(status_reason) if gid in observed]
+    if parsed_reason:
+        return parsed_reason
 
     eff_ws: int | None = None
     if _is_finite(world_size):
@@ -1096,12 +1138,6 @@ def select_task_gpu_ids(
         st = stats[gid]
         return st["max_mem_used_mb"] >= 1024.0 or st["max_util"] > 1.0
 
-    eligible = [g for g in observed if stats[g]["max_foreign_pids"] == 0.0 and _is_active(g)]
-    if not eligible:
-        return []
-    if eff_ws is not None and len(eligible) <= eff_ws:
-        return sorted(eligible)
-
     def _gpu_score(gid: int) -> tuple[bool, float, int]:
         st = stats[gid]
         mem_vals = st["res_mem"] or st["met_mem"]
@@ -1114,10 +1150,29 @@ def select_task_gpu_ids(
             -gid,
         )
 
-    ranked = sorted(eligible, key=_gpu_score, reverse=True)
+    # Heuristic fallback: prefer active GPUs with zero foreign PIDs; fill remaining slots from
+    # cards that were active with explicit foreign_pids == 0 on other samples (transient overlap).
+    strict_own = [
+        g
+        for g in observed
+        if stats[g]["max_foreign_pids"] == 0.0 and not stats[g]["has_invalid_foreign"] and _is_active(g)
+    ]
+    shared_own = [
+        g
+        for g in observed
+        if (stats[g]["max_foreign_pids"] > 0.0 or stats[g]["has_invalid_foreign"]) and stats[g]["has_own_active"]
+    ]
+    if not strict_own and not shared_own:
+        return []
+
+    ranked_strict = sorted(strict_own, key=_gpu_score, reverse=True)
+    ranked_shared = sorted(shared_own, key=_gpu_score, reverse=True)
     if eff_ws is not None:
-        return sorted(ranked[:eff_ws])
-    return sorted(ranked)
+        chosen = ranked_strict[:eff_ws]
+        if len(chosen) < eff_ws:
+            chosen.extend(ranked_shared[: eff_ws - len(chosen)])
+        return sorted(chosen)
+    return sorted(ranked_strict + ranked_shared)
 
 
 def _compute_gpu_summary(
@@ -1733,23 +1788,43 @@ def _inject_gpu_into_legacy_html(
     run_name: str,
     view_qs: str = "",
 ) -> str:
-    """Dynamically inject occupied-GPU visualization into legacy `<run>.html` without duplicating."""
-    if 'id="gpu-monitor-section"' in html_text:
-        return html_text
+    """Dynamically inject or upgrade occupied-GPU visualization in `<run>.html` without duplicating."""
+    has_existing = 'id="gpu-monitor-section"' in html_text
+    embedded_gpu_ids: set[int] = set()
+    if has_existing:
+        marker = 'id="gpu-monitor-section"'
+        id_pos = html_text.find(marker)
+        sec_start = html_text.rfind("<section", 0, id_pos)
+        open_end = html_text.find(">", sec_start) if sec_start != -1 else -1
+        sec_end = html_text.find("</section>", id_pos)
+        if sec_start == -1 or open_end == -1 or id_pos > open_end or sec_end == -1:
+            return html_text
+        existing_block = html_text[sec_start : sec_end + len("</section>")]
+        embedded_gpu_ids = {int(m.group(1)) for m in _EMBEDDED_GPU_ID_RE.finditer(existing_block)}
+        if not embedded_gpu_ids:
+            # Custom/stubbed section without data-gpu-id cards; leave untouched
+            return html_text
     try:
         meta = _read_json(data_dir / f"{run_name}.json") or {}
         metrics_rows = _load_run_metrics(data_dir, run_name)
         resource_samples = _load_run_resources(data_dir, run_name)
-        allocated_ids = meta.get("allocated_gpu_ids") if isinstance(meta.get("allocated_gpu_ids"), list) else None
+        is_waiting = str(meta.get("status") or "").lower() == "waiting_gpu"
+        confirmed_ids = _confirmed_gpu_ids_from_meta(meta)
+        selector_reason = "" if is_waiting else str(meta.get("status_reason") or "")
         task_gpu_ids = select_task_gpu_ids(
             metrics_rows,
             resource_samples,
             world_size=meta.get("world_size"),
-            status_reason=str(meta.get("status_reason") or ""),
-            explicit_gpu_ids=allocated_ids,
+            status_reason=selector_reason,
+            explicit_gpu_ids=confirmed_ids,
         )
         if not task_gpu_ids:
             return html_text
+        if has_existing:
+            confirmed_changed = confirmed_ids is not None and set(task_gpu_ids) != embedded_gpu_ids
+            recovered_missing = len(task_gpu_ids) > len(embedded_gpu_ids)
+            if not confirmed_changed and not recovered_missing:
+                return html_text
 
         section_html = _render_gpu_monitor_section(
             run_name,
@@ -1764,12 +1839,25 @@ def _inject_gpu_into_legacy_html(
         print(f"[dashboard_receiver] GPU injection skipped for {run_name} (non-fatal): {exc}", flush=True)
         return html_text
 
-    style_tag = f'<style id="gpu-monitor-style">{_GPU_MONITOR_CSS}</style>'
+    if has_existing:
+        replaced = _replace_section_by_id(html_text, "gpu-monitor-section", section_html)
+        if replaced is None:
+            return html_text
+        if ".gpu-section" not in replaced and 'id="gpu-monitor-style"' not in replaced:
+            style_tag = f'<style id="gpu-monitor-style">{_GPU_MONITOR_CSS}</style>'
+            if "</head>" in replaced:
+                replaced = replaced.replace("</head>", f"{style_tag}\n</head>", 1)
+            else:
+                replaced = style_tag + replaced
+        return replaced
+
     out = html_text
-    if "</head>" in out:
-        out = out.replace("</head>", f"{style_tag}\n</head>", 1)
-    else:
-        section_html = style_tag + section_html
+    if 'id="gpu-monitor-style"' not in out:
+        style_tag = f'<style id="gpu-monitor-style">{_GPU_MONITOR_CSS}</style>'
+        if "</head>" in out:
+            out = out.replace("</head>", f"{style_tag}\n</head>", 1)
+        else:
+            section_html = style_tag + section_html
 
     gpu_href = _gpu_page_href(run_name, view_qs, data_dir=data_dir)
     quoted_run = urllib.parse.quote(run_name, safe="")
@@ -1799,13 +1887,15 @@ def render_gpu_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> by
     meta = _read_json(data_dir / f"{run_name}.json") or {}
     metrics_rows = _load_run_metrics(data_dir, run_name)
     resource_samples = _load_run_resources(data_dir, run_name)
-    allocated_ids = meta.get("allocated_gpu_ids") if isinstance(meta.get("allocated_gpu_ids"), list) else None
+    is_waiting = str(meta.get("status") or "").lower() == "waiting_gpu"
+    confirmed_ids = _confirmed_gpu_ids_from_meta(meta)
+    selector_reason = "" if is_waiting else str(meta.get("status_reason") or "")
     task_gpu_ids = select_task_gpu_ids(
         metrics_rows,
         resource_samples,
         world_size=meta.get("world_size"),
-        status_reason=str(meta.get("status_reason") or ""),
-        explicit_gpu_ids=allocated_ids,
+        status_reason=selector_reason,
+        explicit_gpu_ids=confirmed_ids,
     )
 
     latest_ts: float | None = None
@@ -3482,10 +3572,25 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
         reason = str(r.get("status_reason") or "")
         reason_html = f'<div class="reason">{html.escape(reason)}</div>' if reason else ""
 
-        gpu_ids_val = r.get("gpu_ids") if isinstance(r.get("gpu_ids"), list) else None
+        raw_gpu_ids = r.get("gpu_ids") if isinstance(r.get("gpu_ids"), list) else None
+        gpu_ids_val = (
+            sorted({gid for x in raw_gpu_ids if (gid := _as_gpu_id(x)) is not None})
+            if raw_gpu_ids is not None
+            else None
+        )
+        if gpu_ids_val == []:
+            gpu_ids_val = None
         gpu_util_val = float(r["gpu_util_mean"]) if _is_finite(r.get("gpu_util_mean")) else None
-        if not gpu_ids_val:
-            # Lightweight tail probe for already-running / legacy runs whose <run>.json predates gpu_ids
+        is_waiting = status == "WAITING_GPU"
+        confirmed_ids = _confirmed_gpu_ids_from_meta(r)
+        ws_expected = _safe_int(r.get("world_size"), 0) if _is_finite(r.get("world_size")) else 0
+        need_gpu_probe = (
+            (not gpu_ids_val)
+            or (ws_expected > 0 and len(gpu_ids_val) < ws_expected)
+            or (confirmed_ids is not None and set(confirmed_ids) != set(gpu_ids_val))
+        )
+        if need_gpu_probe:
+            # Lightweight tail probe for legacy runs, under-reported gpu_ids, or changed confirmed allocation
             probe_res = _load_run_resources(data_dir, name, max_samples=12, max_read_bytes=128 * 1024)
             probe_met = (
                 []
@@ -3493,15 +3598,19 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
                 else _load_run_metrics(data_dir, name, max_lines=4, max_read_bytes=256 * 1024)
             )
             if probe_res or probe_met:
-                allocated_ids = r.get("allocated_gpu_ids") if isinstance(r.get("allocated_gpu_ids"), list) else None
                 probe_ids = select_task_gpu_ids(
                     probe_met,
                     probe_res,
                     world_size=r.get("world_size"),
-                    status_reason=reason,
-                    explicit_gpu_ids=allocated_ids,
+                    status_reason="" if is_waiting else reason,
+                    explicit_gpu_ids=confirmed_ids,
                 )
-                if probe_ids:
+                should_adopt = bool(probe_ids) and (
+                    (not gpu_ids_val)
+                    or (confirmed_ids is not None and set(probe_ids) != set(gpu_ids_val))
+                    or (len(probe_ids) > len(gpu_ids_val))
+                )
+                if should_adopt:
                     gpu_ids_val = probe_ids
                     gpu_util_val = _compute_gpu_summary(probe_ids, probe_met, probe_res).get("gpu_util_mean")
 
@@ -4189,16 +4298,40 @@ def make_handler(
                     return
 
             meta_path = data_dir / f"{run_name}.json"
+            prev: dict[str, Any] = {}
             was_alerted = False
             with lock:
                 if meta_path.exists():
                     try:
-                        prev = json.loads(meta_path.read_text(encoding="utf-8"))
-                        was_alerted = bool(prev.get("deadman_alerted"))
+                        loaded_prev = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded_prev, dict):
+                            prev = loaded_prev
+                            was_alerted = bool(prev.get("deadman_alerted"))
                     except Exception:
+                        prev = {}
                         was_alerted = False
 
                 meta = dict(summary)
+                status_lower = str(meta.get("status", "running")).lower()
+                if status_lower == "waiting_gpu":
+                    meta["allocated_gpu_ids"] = None
+                else:
+                    incoming_reason_ids = _parse_status_reason_gpu_ids(str(meta.get("status_reason") or ""))
+                    incoming_alloc_raw = meta.get("allocated_gpu_ids")
+                    incoming_alloc = (
+                        sorted({gid for x in incoming_alloc_raw if (gid := _as_gpu_id(x)) is not None})
+                        if isinstance(incoming_alloc_raw, list)
+                        else []
+                    )
+                    if incoming_reason_ids:
+                        meta["allocated_gpu_ids"] = incoming_reason_ids
+                    elif incoming_alloc:
+                        meta["allocated_gpu_ids"] = incoming_alloc
+                    else:
+                        prev_confirmed = _confirmed_gpu_ids_from_meta(prev)
+                        if prev_confirmed:
+                            meta["allocated_gpu_ids"] = prev_confirmed
+
                 meta["run_name"] = run_name
                 meta["received_at"] = time.time()
                 meta["deadman_alerted"] = False
