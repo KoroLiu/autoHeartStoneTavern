@@ -40,3 +40,7 @@
 - **[P2] 首页 `_render_index` 仍会扫描各 run 的单项 `r1/r2/r3` JSON**：`scripts/dashboard_receiver.py` `_load_run_evals`。当 `summary.json` 已包含 `t3_s` 与 `r3_vs_l575` 时，首页快速摘要可增加 `summaries_only=True` 模式跳过单项文件读取以降低大量 run 时的 I/O。
 - **[P2] PFSP 锚点图例默认标注 `vs init (L-600)`**：`src/autotavern_rl/dashboard.py` 与 `scripts/dashboard_receiver.py`。Stage 2B 锚点固定为 `L-600`；未来若用于不同初始权重（如 Stage 2C），可从 `manifest.json` 读取初始权重名，缺省退回 `vs init`。
 - **[P2] 跨 worker 中途断点续跑测试覆盖**：`tests/test_eval_suite.py`。当前已验证已完成 checkpoint 在分片与单 worker 间配置兼容且不重跑；后续可补一条单 checkpoint 中途 SIGTERM 后由单 worker 接手续跑的用例。
+
+## Side-Worker 队列实时看板（Codex 审阅 2026-12-06，`docs/audits/2026-12-06_codex_side_worker_dashboard.md`）
+
+- **[P2] 复用同名 worker 时的并发事件顺序保护**：`scripts/dashboard_receiver.py` `POST /upload_worker`。当前在 `with lock:` 内记录 `received_at` 并原子写盘；若将来支持同会话名并发多实例或乱序重试，可引入 `(instance_id, seq)` 单调序号拒绝旧事件覆盖新状态。
