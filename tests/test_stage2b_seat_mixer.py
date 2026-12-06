@@ -171,11 +171,11 @@ def test_mixed_rollout_trains_end_to_end_with_init_from_and_kl_anchor(tmp_path: 
     assert "step_000002" in rows_after[2]["pfsp_win_rates"]
 
 
-def test_library_seats_in_stage2b_raise_not_implemented(tmp_path: Path, tiny_model_cfg):
+def test_library_seats_require_library_and_curves_paths(tmp_path: Path, tiny_model_cfg):
     cfg = TrainConfig(
         opponent_mix={"learners": 2, "snapshots": 2, "bots": 1, "library": 3},
     )
-    with pytest.raises(NotImplementedError, match="Stage 2C"):
+    with pytest.raises(ValueError, match="library_path"):
         run_training(tiny_model_cfg, cfg, tmp_path / "runs" / "lib_2c", device_override="cpu")
 
 

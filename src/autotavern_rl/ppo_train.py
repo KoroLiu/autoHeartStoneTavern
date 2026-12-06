@@ -26,6 +26,7 @@ import taverngym
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from autotavern_rl import artifact_sync
+from autotavern_rl.arena import HELD_OUT, HELD_OUT_SHA256
 from autotavern_rl.card_text_emb import load_or_build_card_tables
 from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError, _sha256_file
 from autotavern_rl.dashboard import (
@@ -47,6 +48,15 @@ from autotavern_rl.episode_buffer import (
 from autotavern_rl.eval_bench import evaluate_tavernbench, evaluate_vs_bots
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
+from autotavern_rl.opponent_library import (
+    AdaptiveLibraryDifficulty,
+    LibrarySeatController,
+    LibraryTurnIndex,
+    group_by_turn,
+    interpolate_tier_curve,
+    load_library,
+    load_tier_curves,
+)
 from autotavern_rl.opponent_pool import OpponentPool, OpponentSeatMixer
 from autotavern_rl.provenance import build_manifest, write_manifest
 from autotavern_rl.resource_monitor import ResourceMonitor, aggregate_rank_gpu_ids, resolve_rank_gpu_id
@@ -94,6 +104,8 @@ class TrainConfig:
     lr: float = 3.0e-4
     lr_warmup_iters: int = 0
     lr_warmup_start: float | None = None
+    lr_decay_start_iter: int | None = None
+    lr_min: float | None = None
     grad_norm_clip: float = 1.0
     minibatch_size: int = 8192
     micro_batch_size: int = 512
@@ -124,7 +136,7 @@ class TrainConfig:
     keep_slim: int = 4  # newest slim checkpoints always kept; older ones pruned only once uploaded
     timing_breakdown: bool = True  # CUDA-synchronised backward/optimizer timers
 
-    # Stage 2B features: init_from, kl_anchor, and opponent_mix (library=0) are active; library>0 is Stage 2C.
+    # Stage 2B/2C features: init_from, kl_anchor, and opponent_mix (library=0 in 2B; library>0 adaptive in 2C).
     opponent_mix: dict | None = None
     kl_anchor: dict | None = None
     init_from: str | None = None
@@ -279,7 +291,14 @@ UPDATE_AVG_KEYS: tuple[str, ...] = (
     "kl_anchor_target",
 )
 UPDATE_TIMING_KEYS: tuple[str, ...] = ("t_backward", "t_optimizer", "t_ddp_sync")
-ROLLOUT_TIMING_KEYS: tuple[str, ...] = ("env_step", "obs_encode", "inference", "snapshot_infer", "rollout_other")
+ROLLOUT_TIMING_KEYS: tuple[str, ...] = (
+    "env_step",
+    "obs_encode",
+    "inference",
+    "snapshot_infer",
+    "library_inject",
+    "rollout_other",
+)
 
 
 def _maybe_cuda_sync(device: torch.device, enabled: bool) -> None:
@@ -944,20 +963,55 @@ def _run_periodic_eval_rank0(
 
 
 def _scheduled_lr(it: int, cfg: TrainConfig) -> float:
-    """Linear LR warmup from `lr_warmup_start` (default 0.2 * lr) at it=1 to `cfg.lr` at it=lr_warmup_iters."""
+    """Linear LR warmup followed by constant LR or optional cosine decay from `lr_decay_start_iter` to `total_iterations`."""
     warmup_iters = int(cfg.lr_warmup_iters)
     if warmup_iters < 0:
         raise ValueError(f"lr_warmup_iters must be >= 0, got {warmup_iters}")
     target_lr = float(cfg.lr)
-    if cfg.lr_warmup_start is not None and float(cfg.lr_warmup_start) < 0.0:
-        raise ValueError(f"lr_warmup_start must be >= 0, got {cfg.lr_warmup_start}")
-    if warmup_iters == 0 or int(it) > warmup_iters:
+    if not math.isfinite(target_lr) or target_lr < 0.0:
+        raise ValueError(f"lr must be finite and >= 0, got {cfg.lr}")
+    if cfg.lr_warmup_start is not None:
+        ws = float(cfg.lr_warmup_start)
+        if not math.isfinite(ws) or ws < 0.0:
+            raise ValueError(f"lr_warmup_start must be finite and >= 0, got {cfg.lr_warmup_start}")
+    if cfg.lr_min is not None:
+        lmin = float(cfg.lr_min)
+        if not math.isfinite(lmin) or lmin < 0.0 or lmin > target_lr:
+            raise ValueError(f"lr_min must be finite and in [0, lr], got {cfg.lr_min} (lr={target_lr})")
+    decay_start: int | None = None
+    if cfg.lr_decay_start_iter is not None:
+        if isinstance(cfg.lr_decay_start_iter, bool) or not isinstance(cfg.lr_decay_start_iter, int):
+            raise ValueError(f"lr_decay_start_iter must be an int or None, got {cfg.lr_decay_start_iter!r}")
+        decay_start = int(cfg.lr_decay_start_iter)
+        if decay_start < 1:
+            raise ValueError(f"lr_decay_start_iter must be >= 1, got {decay_start}")
+        if warmup_iters > 0 and decay_start < warmup_iters:
+            raise ValueError(
+                f"lr_decay_start_iter ({decay_start}) must be >= lr_warmup_iters ({warmup_iters})"
+            )
+        if decay_start >= int(cfg.total_iterations):
+            raise ValueError(
+                f"lr_decay_start_iter ({decay_start}) must be < total_iterations ({int(cfg.total_iterations)})"
+            )
+
+    cur_it = int(it)
+    if warmup_iters > 0 and cur_it <= warmup_iters:
+        if warmup_iters == 1:
+            return target_lr
+        start_lr = float(cfg.lr_warmup_start) if cfg.lr_warmup_start is not None else float(0.2 * target_lr)
+        frac = max(0.0, min(1.0, (cur_it - 1) / float(warmup_iters - 1)))
+        return float(start_lr + frac * (target_lr - start_lr))
+
+    if decay_start is None or cur_it <= decay_start:
         return target_lr
-    if warmup_iters == 1:
-        return target_lr
-    start_lr = float(cfg.lr_warmup_start) if cfg.lr_warmup_start is not None else float(0.2 * target_lr)
-    frac = max(0.0, min(1.0, (int(it) - 1) / float(warmup_iters - 1)))
-    return float(start_lr + frac * (target_lr - start_lr))
+
+    min_lr = float(cfg.lr_min) if cfg.lr_min is not None else 0.0
+    decay_end = int(cfg.total_iterations)
+    if decay_end <= decay_start or cur_it >= decay_end:
+        return min_lr
+    progress = float(cur_it - decay_start) / float(decay_end - decay_start)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return float(min_lr + (target_lr - min_lr) * cosine)
 
 
 _INIT_FROM_COMPAT_KEYS: tuple[str, ...] = (
@@ -1076,8 +1130,146 @@ _OPPONENT_MIX_KEYS: frozenset[str] = frozenset(
         "blocked_sha256",
         "wave_max_snapshots",
         "snapshot_precision",
+        "library_path",
+        "curves_path",
+        "library_initial_rung",
+        "library_min_rung",
+        "library_max_rung",
+        "library_step_size",
+        "library_window_tables",
+        "library_consecutive_windows",
+        "library_target_low",
+        "library_target_high",
+        "library_sigma",
+        "library_k_nearest",
+        "library_copy_stats",
+        "library_reset_host_stats",
+        "library_max_stall_steps",
     }
 )
+
+
+def _require_int_not_bool(name: str, val: Any, *, min_val: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+        raise ValueError(f"{name} must be an int >= {min_val}, got {val!r}")
+    return int(val)
+
+
+def _require_finite_float(name: str, val: Any, *, min_val: float | None = None, max_val: float | None = None) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    if min_val is not None and f < min_val:
+        raise ValueError(f"{name} must be >= {min_val}, got {f}")
+    if max_val is not None and f > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {f}")
+    return f
+
+
+_PURE_BOT_LIBRARY_SOURCES: frozenset[str] = frozenset({"engine_bots", "engine_bot"})
+
+
+def _is_valid_sha256_hex(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = val.strip().lower()
+    return len(s) == 64 and all(c in "0123456789abcdef" for c in s)
+
+
+def _validate_training_library_meta(
+    lib_path: Path,
+    lib_meta: Any,
+    blocked_sha256: list[str] | tuple[str, ...],
+    *,
+    entries: list[Any] | tuple[Any, ...] | None = None,
+) -> None:
+    """Enforce Stage 2C leak guard: training library MUST have split='train' and complete non-HELD_OUT provenance."""
+    if not isinstance(lib_meta, dict) or str(lib_meta.get("split", "")).strip().lower() != "train":
+        got_split = lib_meta.get("split") if isinstance(lib_meta, dict) else None
+        raise ValueError(
+            f"Stage 2C training library must have meta split='train' (never 'exam'), "
+            f"got split={got_split!r} ({lib_path.name})"
+        )
+    held_names_lower = {n.lower() for n in HELD_OUT}
+    blocked_shas = {s.lower() for s in HELD_OUT_SHA256} | {
+        str(s).strip().lower() for s in blocked_sha256 if str(s).strip()
+    }
+    name_l = lib_path.name.lower()
+    if any(h in name_l for h in held_names_lower):
+        raise ValueError(f"Training library filename matches held-out examiner: {lib_path.name}")
+
+    source = str(lib_meta.get("source", "")).strip().lower()
+    src_ckpts = lib_meta.get("source_ckpts")
+    src_shas = lib_meta.get("source_ckpt_sha256")
+    is_pure_bot = source in _PURE_BOT_LIBRARY_SOURCES
+
+    if is_pure_bot and entries is not None:
+        non_bot_kinds = sorted(
+            {
+                str(e.get("source_kind"))
+                for e in entries
+                if isinstance(e, dict)
+                and e.get("source_kind") is not None
+                and str(e.get("source_kind")).strip().lower() not in _PURE_BOT_LIBRARY_SOURCES
+            }
+        )
+        if non_bot_kinds:
+            raise ValueError(
+                f"Training library claims pure-bot source={lib_meta.get('source')!r} but contains "
+                f"non-bot entries with source_kind={non_bot_kinds!r} ({lib_path.name})"
+            )
+
+    if src_ckpts is not None and not isinstance(src_ckpts, list):
+        raise ValueError(f"Training library 'source_ckpts' must be a list ({lib_path.name})")
+
+    has_listed_ckpts = isinstance(src_ckpts, list) and len(src_ckpts) > 0
+    if (not is_pure_bot) or has_listed_ckpts:
+        if not has_listed_ckpts:
+            raise ValueError(
+                f"Training library with source={lib_meta.get('source')!r} must declare non-empty "
+                f"'source_ckpts' for HELD_OUT verification ({lib_path.name})"
+            )
+        if not isinstance(src_shas, dict) or not src_shas:
+            raise ValueError(
+                f"Training library listing source_ckpts must declare non-empty 'source_ckpt_sha256' "
+                f"mapping every checkpoint name to a 64-hex sha256 ({lib_path.name})"
+            )
+        missing = [str(c) for c in src_ckpts if str(c) not in src_shas]
+        if missing:
+            raise ValueError(
+                f"Training library missing sha256 entries for source_ckpts {missing!r} ({lib_path.name})"
+            )
+
+    if src_ckpts is not None:
+        for item in src_ckpts:
+            s = str(item).lower()
+            if Path(s).stem in held_names_lower or any(h in s for h in held_names_lower):
+                raise ValueError(f"Training library contains held-out source checkpoint: {item!r}")
+
+    if src_shas is not None:
+        if isinstance(src_shas, dict):
+            for k, v in src_shas.items():
+                kl = str(k).lower()
+                if Path(kl).stem in held_names_lower or any(h in kl for h in held_names_lower):
+                    raise ValueError(f"Training library contains held-out source checkpoint: {k!r}")
+                if not _is_valid_sha256_hex(v):
+                    raise ValueError(f"Training library has invalid sha256 for {k!r}: {v!r}")
+                if str(v).strip().lower() in blocked_shas:
+                    raise ValueError(f"Training library contains blocked/held-out sha256: {str(v)[:12]}")
+        elif isinstance(src_shas, list):
+            if (not is_pure_bot) or has_listed_ckpts:
+                raise ValueError(
+                    f"Training library 'source_ckpt_sha256' must be a dict mapping name->sha256 ({lib_path.name})"
+                )
+            for v in src_shas:
+                if not _is_valid_sha256_hex(v):
+                    raise ValueError(f"Training library has invalid sha256 entry: {v!r}")
+                if str(v).strip().lower() in blocked_shas:
+                    raise ValueError(f"Training library contains blocked/held-out sha256: {str(v)[:12]}")
+        else:
+            raise ValueError(f"Training library 'source_ckpt_sha256' must be a dict ({lib_path.name})")
 
 
 def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
@@ -1088,30 +1280,23 @@ def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
     unknown = sorted(set(opponent_mix) - _OPPONENT_MIX_KEYS)
     if unknown:
         raise ValueError(f"Unknown opponent_mix keys: {unknown}")
-    library = int(opponent_mix.get("library", 0))
-    if library > 0:
-        raise NotImplementedError("Stage 2C: opponent_mix['library'] > 0 is not implemented in Stage 2B")
-    learners = int(opponent_mix.get("learners", 2))
-    snapshots = int(opponent_mix.get("snapshots", 4))
-    bots = int(opponent_mix.get("bots", 2))
-    if learners < 1 or snapshots < 0 or bots < 0 or library < 0:
-        raise ValueError(
-            f"Invalid opponent_mix seat counts: learners={learners}, snapshots={snapshots}, bots={bots}, library={library}"
-        )
+    learners = _require_int_not_bool("opponent_mix.learners", opponent_mix.get("learners", 2), min_val=1)
+    snapshots = _require_int_not_bool("opponent_mix.snapshots", opponent_mix.get("snapshots", 4), min_val=0)
+    bots = _require_int_not_bool("opponent_mix.bots", opponent_mix.get("bots", 2), min_val=0)
+    library = _require_int_not_bool("opponent_mix.library", opponent_mix.get("library", 0), min_val=0)
     if learners + snapshots + bots + library != 8:
         raise ValueError(
             f"opponent_mix seats must sum to 8, got learners={learners}, snapshots={snapshots}, bots={bots}, library={library}"
         )
-    register_every = int(opponent_mix.get("register_every_iters", 50))
-    if register_every < 0:
-        raise ValueError(f"opponent_mix.register_every_iters must be >= 0, got {register_every}")
-    max_copies = int(opponent_mix.get("max_copies_per_table", 2))
-    if max_copies < 1:
-        raise ValueError(f"opponent_mix.max_copies_per_table must be >= 1, got {max_copies}")
-    raw_wms = opponent_mix.get("wave_max_snapshots", 0)
-    if isinstance(raw_wms, bool) or not isinstance(raw_wms, int) or raw_wms < 0:
-        raise ValueError(f"opponent_mix.wave_max_snapshots must be an int >= 0, got {raw_wms!r}")
-    wave_max_snapshots = int(raw_wms)
+    register_every = _require_int_not_bool(
+        "opponent_mix.register_every_iters", opponent_mix.get("register_every_iters", 50), min_val=0
+    )
+    max_copies = _require_int_not_bool(
+        "opponent_mix.max_copies_per_table", opponent_mix.get("max_copies_per_table", 2), min_val=1
+    )
+    wave_max_snapshots = _require_int_not_bool(
+        "opponent_mix.wave_max_snapshots", opponent_mix.get("wave_max_snapshots", 0), min_val=0
+    )
     if wave_max_snapshots > 0 and snapshots > 0:
         min_needed = math.ceil(snapshots / max_copies)
         if wave_max_snapshots < min_needed:
@@ -1125,6 +1310,59 @@ def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
             f"opponent_mix.snapshot_precision must be one of {OpponentSeatMixer.VALID_SNAPSHOT_PRECISIONS}, "
             f"got {snapshot_precision!r}"
         )
+
+    lib_path_raw = opponent_mix.get("library_path")
+    curves_path_raw = opponent_mix.get("curves_path")
+    if lib_path_raw is not None and not isinstance(lib_path_raw, str):
+        raise ValueError(f"opponent_mix.library_path must be a string or None, got {type(lib_path_raw).__name__}")
+    if curves_path_raw is not None and not isinstance(curves_path_raw, str):
+        raise ValueError(f"opponent_mix.curves_path must be a string or None, got {type(curves_path_raw).__name__}")
+
+    lib_min_rung = _require_finite_float(
+        "opponent_mix.library_min_rung", opponent_mix.get("library_min_rung", 1.0), min_val=1.0, max_val=4.0
+    )
+    lib_max_rung = _require_finite_float(
+        "opponent_mix.library_max_rung", opponent_mix.get("library_max_rung", 4.0), min_val=lib_min_rung, max_val=4.0
+    )
+    lib_initial_rung = _require_finite_float(
+        "opponent_mix.library_initial_rung",
+        opponent_mix.get("library_initial_rung", 2.0),
+        min_val=lib_min_rung,
+        max_val=lib_max_rung,
+    )
+    lib_step_size = _require_finite_float(
+        "opponent_mix.library_step_size", opponent_mix.get("library_step_size", 0.25), min_val=1e-6, max_val=3.0
+    )
+    lib_window_tables = _require_int_not_bool(
+        "opponent_mix.library_window_tables", opponent_mix.get("library_window_tables", 256), min_val=1
+    )
+    lib_consecutive_windows = _require_int_not_bool(
+        "opponent_mix.library_consecutive_windows",
+        opponent_mix.get("library_consecutive_windows", 2),
+        min_val=1,
+    )
+    lib_target_low = _require_finite_float(
+        "opponent_mix.library_target_low", opponent_mix.get("library_target_low", 3.5), min_val=1.0, max_val=8.0
+    )
+    lib_target_high = _require_finite_float(
+        "opponent_mix.library_target_high", opponent_mix.get("library_target_high", 5.0), min_val=1.0, max_val=8.0
+    )
+    if lib_target_high <= lib_target_low:
+        raise ValueError(
+            f"opponent_mix.library_target_high ({lib_target_high}) must be > library_target_low ({lib_target_low})"
+        )
+    lib_sigma = _require_finite_float(
+        "opponent_mix.library_sigma", opponent_mix.get("library_sigma", 0.25), min_val=0.0
+    )
+    lib_k_nearest = _require_int_not_bool(
+        "opponent_mix.library_k_nearest", opponent_mix.get("library_k_nearest", 32), min_val=1
+    )
+    lib_copy_stats = bool(opponent_mix.get("library_copy_stats", True))
+    lib_reset_host_stats = bool(opponent_mix.get("library_reset_host_stats", True))
+    lib_max_stall_steps = _require_int_not_bool(
+        "opponent_mix.library_max_stall_steps", opponent_mix.get("library_max_stall_steps", 200), min_val=0
+    )
+
     return {
         "learners": learners,
         "snapshots": snapshots,
@@ -1142,6 +1380,21 @@ def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
         "blocked_sha256": list(opponent_mix.get("blocked_sha256", ())),
         "wave_max_snapshots": wave_max_snapshots,
         "snapshot_precision": snapshot_precision,
+        "library_path": lib_path_raw,
+        "curves_path": curves_path_raw,
+        "library_initial_rung": lib_initial_rung,
+        "library_min_rung": lib_min_rung,
+        "library_max_rung": lib_max_rung,
+        "library_step_size": lib_step_size,
+        "library_window_tables": lib_window_tables,
+        "library_consecutive_windows": lib_consecutive_windows,
+        "library_target_low": lib_target_low,
+        "library_target_high": lib_target_high,
+        "library_sigma": lib_sigma,
+        "library_k_nearest": lib_k_nearest,
+        "library_copy_stats": lib_copy_stats,
+        "library_reset_host_stats": lib_reset_host_stats,
+        "library_max_stall_steps": lib_max_stall_steps,
     }
 
 
@@ -1336,6 +1589,8 @@ def run_training(
     text_emb_cache: Path | None = None,
     resume: bool = False,
     device_override: str | None = None,
+    library_path: Path | None = None,
+    curves_path: Path | None = None,
 ) -> Path:
     """Main single-process or torchrun DDP training loop with PPO watchdog and periodic eval."""
     train_cfg.check_reserved()
@@ -1422,6 +1677,10 @@ def run_training(
     resumed_from_ckpt = False
     resumed_pool_state: dict[str, Any] | None = None
     resumed_kl_ref_sha256: str | None = None
+    resumed_library_difficulty_state: dict[str, Any] | None = None
+    resumed_library_sha256: str | None = None
+    resumed_curves_sha256: str | None = None
+    resumed_ckpt_had_library = False
     manifest_extra: dict[str, Any] = {}
     if resume:
         ckpt = ckpt_mgr.load_latest(map_location=device)
@@ -1431,7 +1690,10 @@ def run_training(
             start_iter = int(ckpt["iteration"])
             total_decisions = int(ckpt["total_decisions"])
             elapsed_s = float(ckpt.get("elapsed_s", 0.0))
-            if "runner_waves" in ckpt:
+            waves_by_rank = ckpt.get("runner_waves_by_rank")
+            if isinstance(waves_by_rank, list) and rank < len(waves_by_rank):
+                runner.load_state_dict({"wave_counter": int(waves_by_rank[rank])})
+            elif "runner_waves" in ckpt:
                 runner.load_state_dict({"wave_counter": int(ckpt["runner_waves"])})
             if rank == 0 and "watchdog_state" in ckpt:
                 watchdog.load_state_dict(ckpt["watchdog_state"])
@@ -1439,6 +1701,20 @@ def run_training(
                 resumed_pool_state = ckpt["opponent_pool_state"]
             if isinstance(ckpt.get("kl_anchor_ref_sha256"), str) and ckpt["kl_anchor_ref_sha256"]:
                 resumed_kl_ref_sha256 = str(ckpt["kl_anchor_ref_sha256"]).lower()
+            if isinstance(ckpt.get("library_difficulty_state"), dict):
+                resumed_library_difficulty_state = ckpt["library_difficulty_state"]
+            if isinstance(ckpt.get("library_sha256"), str) and ckpt["library_sha256"]:
+                resumed_library_sha256 = str(ckpt["library_sha256"]).lower()
+            if isinstance(ckpt.get("curves_sha256"), str) and ckpt["curves_sha256"]:
+                resumed_curves_sha256 = str(ckpt["curves_sha256"]).lower()
+            ckpt_tcfg = ckpt.get("train_cfg") if isinstance(ckpt.get("train_cfg"), dict) else {}
+            ckpt_mix = ckpt_tcfg.get("opponent_mix") if isinstance(ckpt_tcfg.get("opponent_mix"), dict) else {}
+            resumed_ckpt_had_library = bool(
+                resumed_library_sha256 is not None
+                or resumed_curves_sha256 is not None
+                or resumed_library_difficulty_state is not None
+                or int(ckpt_mix.get("library", 0) or 0) > 0
+            )
             resumed_from_ckpt = True
             if rank == 0:
                 print(
@@ -1536,8 +1812,19 @@ def run_training(
             )
 
     opponent_mix_cfg = _validate_opponent_mix(train_cfg.opponent_mix)
+    cur_has_library = bool(opponent_mix_cfg is not None and opponent_mix_cfg["library"] > 0)
+    if resumed_from_ckpt and resumed_ckpt_had_library != cur_has_library:
+        raise ValueError(
+            f"Cannot switch Stage 2C library mode across --resume (checkpoint library={resumed_ckpt_had_library}, "
+            f"current config library={cur_has_library}); use --init-from to start a new stage"
+        )
     opponent_pool: OpponentPool | None = None
     opponent_mixer: OpponentSeatMixer | None = None
+    library_index: LibraryTurnIndex | None = None
+    library_curves: dict[str, dict[int, float]] | None = None
+    library_difficulty: AdaptiveLibraryDifficulty | None = None
+    library_sha256: str | None = resumed_library_sha256
+    curves_sha256: str | None = resumed_curves_sha256
     pool_dir = ckpt_mgr.ckpt_dir / "pool"
     if opponent_mix_cfg is not None:
         manifest_extra.update(
@@ -1552,6 +1839,86 @@ def run_training(
                 "mix_snapshot_precision": opponent_mix_cfg["snapshot_precision"],
             }
         )
+        if opponent_mix_cfg["library"] > 0:
+            eff_lib_path = (
+                Path(library_path)
+                if library_path is not None
+                else (Path(opponent_mix_cfg["library_path"]) if opponent_mix_cfg["library_path"] else None)
+            )
+            eff_curves_path = (
+                Path(curves_path)
+                if curves_path is not None
+                else (Path(opponent_mix_cfg["curves_path"]) if opponent_mix_cfg["curves_path"] else None)
+            )
+            if eff_lib_path is None or eff_curves_path is None:
+                raise ValueError(
+                    "opponent_mix['library'] > 0 requires both library_path (--library) and curves_path (--curves)"
+                )
+            if not eff_lib_path.is_file():
+                raise FileNotFoundError(f"Training opponent library not found: {eff_lib_path}")
+            if not eff_curves_path.is_file():
+                raise FileNotFoundError(f"Calibrated tier curves file not found: {eff_curves_path}")
+            library_sha256 = _sha256_file(eff_lib_path).lower()
+            curves_sha256 = _sha256_file(eff_curves_path).lower()
+            if resumed_from_ckpt:
+                if (
+                    resumed_library_sha256 is None
+                    or resumed_curves_sha256 is None
+                    or resumed_library_difficulty_state is None
+                ):
+                    raise ValueError(
+                        "Cannot --resume Stage 2C run: checkpoint is missing library_sha256, "
+                        "curves_sha256, or library_difficulty_state"
+                    )
+                if library_sha256 != resumed_library_sha256:
+                    raise ValueError(
+                        f"Resumed training library sha256 mismatch: checkpoint recorded "
+                        f"{resumed_library_sha256[:12]}, got {library_sha256[:12]} ({eff_lib_path.name})"
+                    )
+                if curves_sha256 != resumed_curves_sha256:
+                    raise ValueError(
+                        f"Resumed curves sha256 mismatch: checkpoint recorded "
+                        f"{resumed_curves_sha256[:12]}, got {curves_sha256[:12]} ({eff_curves_path.name})"
+                    )
+            lib_entries, lib_meta = load_library(eff_lib_path)
+            _validate_training_library_meta(
+                eff_lib_path, lib_meta, opponent_mix_cfg["blocked_sha256"], entries=lib_entries
+            )
+            if not lib_entries:
+                raise ValueError(f"Training opponent library is empty: {eff_lib_path.name}")
+            library_index = LibraryTurnIndex(group_by_turn(lib_entries))
+            library_curves, _ = load_tier_curves(eff_curves_path)
+            # Fail fast if curves cannot interpolate the configured initial rung
+            interpolate_tier_curve(library_curves, opponent_mix_cfg["library_initial_rung"])
+            library_difficulty = AdaptiveLibraryDifficulty(
+                initial_rung=opponent_mix_cfg["library_initial_rung"],
+                min_rung=opponent_mix_cfg["library_min_rung"],
+                max_rung=opponent_mix_cfg["library_max_rung"],
+                step_size=opponent_mix_cfg["library_step_size"],
+                window_tables=opponent_mix_cfg["library_window_tables"],
+                consecutive_windows=opponent_mix_cfg["library_consecutive_windows"],
+                target_low=opponent_mix_cfg["library_target_low"],
+                target_high=opponent_mix_cfg["library_target_high"],
+                rng_seed=int(train_cfg.seed) + 31_337,
+            )
+            if resumed_library_difficulty_state is not None:
+                library_difficulty.load_state_dict(resumed_library_difficulty_state, strict=True)
+            manifest_extra.update(
+                {
+                    "library_name": eff_lib_path.name,
+                    "library_sha256": library_sha256,
+                    "curves_name": eff_curves_path.name,
+                    "curves_sha256": curves_sha256,
+                    "mix_library_initial_rung": opponent_mix_cfg["library_initial_rung"],
+                    "mix_library_step_size": opponent_mix_cfg["library_step_size"],
+                    "mix_library_window_tables": opponent_mix_cfg["library_window_tables"],
+                    "mix_library_consecutive_windows": opponent_mix_cfg["library_consecutive_windows"],
+                    "mix_library_target_low": opponent_mix_cfg["library_target_low"],
+                    "mix_library_target_high": opponent_mix_cfg["library_target_high"],
+                    "mix_library_k_nearest": opponent_mix_cfg["library_k_nearest"],
+                    "mix_library_sigma": opponent_mix_cfg["library_sigma"],
+                }
+            )
         opponent_pool = OpponentPool(
             max_active=opponent_mix_cfg["max_active"],
             window_tables=opponent_mix_cfg["window_tables"],
@@ -1607,6 +1974,7 @@ def run_training(
             n_learners=opponent_mix_cfg["learners"],
             n_snapshots=opponent_mix_cfg["snapshots"],
             n_bots=opponent_mix_cfg["bots"],
+            n_library=opponent_mix_cfg["library"],
             device=device,
             seed=train_cfg.seed + rank * 100_003,
             pool_dir=pool_dir,
@@ -1614,13 +1982,18 @@ def run_training(
             snapshot_precision=opponent_mix_cfg["snapshot_precision"],
         )
         if rank == 0:
+            lib_note = (
+                f", lib_rung={library_difficulty.rung:.2f}, lib_k={opponent_mix_cfg['library_k_nearest']}"
+                if library_difficulty is not None
+                else ""
+            )
             print(
                 f"[ppo_train] Enabled opponent_mix {opponent_mix_cfg['learners']}/"
-                f"{opponent_mix_cfg['snapshots']}/{opponent_mix_cfg['bots']}/0 "
+                f"{opponent_mix_cfg['snapshots']}/{opponent_mix_cfg['bots']}/{opponent_mix_cfg['library']} "
                 f"(pool active={len(opponent_pool.active_names())}, "
                 f"register_every={opponent_mix_cfg['register_every_iters']}, "
                 f"wave_max_snapshots={opponent_mix_cfg['wave_max_snapshots']}, "
-                f"snapshot_precision={opponent_mix_cfg['snapshot_precision']})",
+                f"snapshot_precision={opponent_mix_cfg['snapshot_precision']}{lib_note})",
                 flush=True,
             )
 
@@ -1677,6 +2050,12 @@ def run_training(
     # next successful save: a full runs/ quota could otherwise block that save forever.
     _submit_slim_sync()
 
+    def _gather_runner_waves() -> list[int]:
+        rows = _gather_per_rank([float(runner.state_dict()["wave_counter"])], device, world_size)
+        return [int(round(r[0])) for r in rows]
+
+    last_runner_waves_by_rank: list[int] = [int(runner.state_dict()["wave_counter"])] * max(1, world_size)
+
     def _safe_save_rank0(step_iter: int) -> None:
         if rank != 0:
             return
@@ -1689,9 +2068,13 @@ def run_training(
                     "elapsed_s": elapsed_s,
                     "model": base_model.state_dict(),
                     "optimizer": optimizer.state_dict(),
-                    "runner_waves": runner.state_dict()["wave_counter"],
+                    "runner_waves": int(last_runner_waves_by_rank[0]),
+                    "runner_waves_by_rank": list(last_runner_waves_by_rank),
                     "watchdog_state": watchdog.state_dict(),
                     "opponent_pool_state": opponent_pool.state_dict() if opponent_pool is not None else None,
+                    "library_difficulty_state": library_difficulty.state_dict() if library_difficulty is not None else None,
+                    "library_sha256": library_sha256,
+                    "curves_sha256": curves_sha256,
                     "kl_anchor_ref_sha256": kl_anchor_ref_sha256,
                     "model_cfg": asdict(model_cfg),
                     "train_cfg": asdict(train_cfg),
@@ -1794,6 +2177,36 @@ def run_training(
                     dump_armed = True
                 except (AttributeError, OSError, io.UnsupportedOperation):
                     dump_armed = False
+            iter_lib_factory: Callable[[int, int], LibrarySeatController] | None = None
+            rung_used: float | None = None
+            if (
+                library_difficulty is not None
+                and library_index is not None
+                and library_curves is not None
+                and opponent_mix_cfg is not None
+            ):
+                rung_used = float(library_difficulty.rung)
+                iter_lib_curve = interpolate_tier_curve(library_curves, rung_used)
+                _lib_sigma = float(opponent_mix_cfg["library_sigma"])
+                _lib_k = int(opponent_mix_cfg["library_k_nearest"])
+                _lib_copy_stats = bool(opponent_mix_cfg["library_copy_stats"])
+                _lib_reset_host_stats = bool(opponent_mix_cfg["library_reset_host_stats"])
+                _lib_max_stall = int(opponent_mix_cfg["library_max_stall_steps"])
+                _lib_index = library_index
+
+                def iter_lib_factory(wave_idx: int, game_i: int) -> LibrarySeatController:
+                    return LibrarySeatController(
+                        None,
+                        curve=iter_lib_curve,
+                        sigma=_lib_sigma,
+                        seed=int(train_cfg.seed) + rank * 100_003 + int(wave_idx) * 10_007 + int(game_i),
+                        k_nearest=_lib_k,
+                        copy_stats=_lib_copy_stats,
+                        reset_host_stats=_lib_reset_host_stats,
+                        max_stall_steps=_lib_max_stall,
+                        turn_index=_lib_index,
+                    )
+
             try:
                 batch = collect_complete_episodes(
                     runner=runner,
@@ -1811,6 +2224,7 @@ def run_training(
                     diag_rng_seed=train_cfg.seed + rank * 1_000_003 + it * 7919,
                     calib=(it % 10 == 0),
                     opponent_mixer=opponent_mixer,
+                    library_factory=iter_lib_factory,
                 )
             finally:
                 if dump_armed:
@@ -1820,6 +2234,7 @@ def run_training(
             # Lockstep check before update (also handles mid-rollout stop returning batch=None)
             if _sync_stop_flag(lambda: stop_requested["flag"] or (batch is None), device, world_size):
                 stopped_by_signal = True
+                last_runner_waves_by_rank = _gather_runner_waves()
                 _safe_save_rank0(it - 1)
                 _refresh_dashboard_rank0()
                 break
@@ -1853,6 +2268,7 @@ def run_training(
             # iteration, as is a NaN-guarded one.)
             if upd["opt_steps"] == 0.0 and upd["stopped_early"] > 0.5:
                 stopped_by_signal = True
+                last_runner_waves_by_rank = _gather_runner_waves()
                 _safe_save_rank0(it - 1)
                 _refresh_dashboard_rank0()
                 break
@@ -1889,6 +2305,10 @@ def run_training(
                     float(batch.stats.get("truncated_bootstrap_zero", 0.0)),
                     float(batch.stats.get("truncated_bootstrap_last_value", 0.0)),
                     float(batch.stats.get("completed_tables", 0.0)),
+                    float(batch.stats.get("library_inject_calls", 0.0)),
+                    float(batch.stats.get("library_inject_fail", 0.0)),
+                    float(batch.stats.get("library_scale_n", 0.0)),
+                    float(batch.stats.get("library_scale_in_half_to_two", 0.0)),
                 ],
                 dtype=torch.float64,
                 device=device,
@@ -1899,17 +2319,24 @@ def run_training(
             if _is_distributed(world_size):
                 dist.all_reduce(roll_vec, op=dist.ReduceOp.SUM)
                 dist.all_reduce(act_counts_t, op=dist.ReduceOp.SUM)
+            last_runner_waves_by_rank = _gather_runner_waves()
             g_games = max(1.0, roll_vec[0].item())
             g_valid = roll_vec[1].item()
             g_raw_dec = roll_vec[6].item()
             g_tables = float(roll_vec[12].item())
+            g_lib_inject_calls = float(roll_vec[13].item())
+            g_lib_inject_fail = float(roll_vec[14].item())
+            g_lib_scale_n = float(roll_vec[15].item())
+            g_lib_scale_in = float(roll_vec[16].item())
             dec_per_game = g_raw_dec / g_games
             action_fracs = action_counts_to_fracs(act_counts_t.cpu().numpy())
             roll_tel = _aggregate_rollout_telemetry(batch, upd, roll_vec, it, train_cfg, device, world_size)
 
-            # Gather opponent exposure & table outcomes across ranks; update PFSP pool on rank 0
+            # Gather opponent exposure & table outcomes across ranks; update PFSP pool & adaptive library on rank 0
             agg_exposure: dict[str, int] = {}
             pfsp_win_rates: dict[str, float] = {}
+            lib_events: list[dict[str, Any]] = []
+            lib_summary: dict[str, Any] | None = None
             if opponent_pool is not None:
                 local_outcomes = batch.stats.get("table_outcomes") or []
                 local_exp = batch.stats.get("opponent_exposure") or {}
@@ -1925,10 +2352,16 @@ def run_training(
                     for k_name, cnt in (exp_d or {}).items():
                         agg_exposure[str(k_name)] = agg_exposure.get(str(k_name), 0) + int(cnt)
                 if rank == 0:
+                    tbl_learner_means: list[float] = []
                     for out_list in gathered_outcomes:
                         for tbl in out_list or ():
                             opponent_pool.record_table(tbl["learner_placements"], tbl["opp_placements"])
+                            if library_difficulty is not None and tbl.get("learner_placements"):
+                                tbl_learner_means.append(float(np.mean(tbl["learner_placements"])))
                     pfsp_win_rates = opponent_pool.win_rates()
+                    if library_difficulty is not None:
+                        lib_events = library_difficulty.record_tables(tbl_learner_means, rung_used=rung_used)
+                        lib_summary = library_difficulty.summary()
 
             # Watchdog evaluation on rank 0, then broadcast halt flag to all ranks in lockstep
             rec: dict[str, Any] = {}
@@ -1966,6 +2399,23 @@ def run_training(
                     **upd,
                     **roll_tel,
                 }
+                if library_difficulty is not None and lib_summary is not None:
+                    rec.update(lib_summary)
+                    rec.update(
+                        {
+                            "library_rung_used": (
+                                float(rung_used) if rung_used is not None else float(library_difficulty.rung)
+                            ),
+                            "library_window_tables": int(library_difficulty.window_tables),
+                            "library_window_events": lib_events,
+                            "library_inject_calls": g_lib_inject_calls,
+                            "library_inject_fail": g_lib_inject_fail,
+                            "library_scale_n": g_lib_scale_n,
+                            "library_scale_in_half_to_two_rate": (
+                                g_lib_scale_in / g_lib_scale_n if g_lib_scale_n > 0.0 else 0.0
+                            ),
+                        }
+                    )
                 if res_monitor is not None:
                     rec["resources"] = res_monitor.window_summary()
                 if train_cfg.watchdog_enabled:
@@ -2129,13 +2579,19 @@ def run_training(
                 stopped_by_signal = True
                 break
 
-            # Broadcast updated PFSP pool state (or fatal registration error) from rank 0 to all ranks
+            # Broadcast updated PFSP pool & adaptive library difficulty state from rank 0 to all ranks
             if opponent_pool is not None and opponent_mix_cfg is not None:
                 if rank == 0:
                     sync_payload: dict[str, Any] = (
                         {"ok": False, **periodic_pool_err}
                         if periodic_pool_err is not None
-                        else {"ok": True, "state": opponent_pool.state_dict()}
+                        else {
+                            "ok": True,
+                            "state": opponent_pool.state_dict(),
+                            "library_difficulty_state": (
+                                library_difficulty.state_dict() if library_difficulty is not None else None
+                            ),
+                        }
                     )
                 else:
                     sync_payload = {"ok": True}
@@ -2150,6 +2606,11 @@ def run_training(
                     )
                 if rank != 0:
                     opponent_pool.load_state_dict(sync_payload["state"])
+                    if (
+                        library_difficulty is not None
+                        and isinstance(sync_payload.get("library_difficulty_state"), dict)
+                    ):
+                        library_difficulty.load_state_dict(sync_payload["library_difficulty_state"], strict=True)
                 if opponent_mixer is not None:
                     opponent_mixer.sync_cache()
 
@@ -2211,6 +2672,8 @@ def main() -> None:
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--text-emb-cache", default=None)
     ap.add_argument("--init-from", default=None)
+    ap.add_argument("--library", default=None, help="Stage 2C training opponent library (.jsonl.gz, split=train)")
+    ap.add_argument("--curves", default=None, help="Stage 2C calibrated tier curves (.json)")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
@@ -2226,6 +2689,8 @@ def main() -> None:
         text_emb_cache=Path(args.text_emb_cache) if args.text_emb_cache else None,
         resume=args.resume,
         device_override=args.device,
+        library_path=Path(args.library) if args.library else None,
+        curves_path=Path(args.curves) if args.curves else None,
     )
     rank = int(os.environ.get("RANK", "0"))
     if rank == 0 and read_run_status(run_dir).get("status") == "halted_anomaly":

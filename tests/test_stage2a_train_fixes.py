@@ -341,9 +341,9 @@ def test_action_filter_counts_cap_hits():
     assert af.cap_hits == 3
 
 
-def test_reserved_stage2c_library_field_raises(tmp_path, tiny_model_cfg):
+def test_stage2c_library_field_requires_library_and_curves(tmp_path, tiny_model_cfg):
     cfg = TrainConfig(opponent_mix={"learners": 2, "snapshots": 2, "bots": 1, "library": 3})
-    with pytest.raises(NotImplementedError, match="Stage 2C"):
+    with pytest.raises(ValueError, match="library_path"):
         run_training(
             model_cfg=tiny_model_cfg,
             train_cfg=cfg,

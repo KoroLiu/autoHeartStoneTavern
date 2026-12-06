@@ -243,6 +243,8 @@ def profile_iterations(
     Returns the summary dict on rank 0 (and None on non-zero DDP ranks).
     """
     train_cfg.check_reserved()
+    if train_cfg.opponent_mix and int(train_cfg.opponent_mix.get("library", 0)) > 0:
+        raise NotImplementedError("Stage 2C: profile_iter.py does not yet support opponent_mix['library'] > 0")
     if int(iters) < 1:
         raise ValueError(f"iters must be >= 1, got {iters}")
 

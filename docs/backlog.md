@@ -44,3 +44,7 @@
 ## Side-Worker 队列实时看板（Codex 审阅 2026-12-06，`docs/audits/2026-12-06_codex_side_worker_dashboard.md`）
 
 - **[P2] 复用同名 worker 时的并发事件顺序保护**：`scripts/dashboard_receiver.py` `POST /upload_worker`。当前在 `with lock:` 内记录 `received_at` 并原子写盘；若将来支持同会话名并发多实例或乱序重试，可引入 `(instance_id, seq)` 单调序号拒绝旧事件覆盖新状态。
+
+## Stage 2C 自适应标定库与 2/2/1/3 训练（Codex 审阅 2026-12-06，`docs/audits/2026-12-06_codex_stage2c_adaptive_library.md`）
+
+- **[P2] 外发产物中的来源文件名字段可能携带用户自命名标记**：`scripts/build_stage2c_library.py`（`source_ckpts`、`curve_anchor`）与 `src/autotavern_rl/ppo_train.py`（`library_name`、`curves_name`）。当前沿用全仓 `provenance.py`（`init_from_name` / `kl_anchor_ref_name`）的「仅保留 basename + SHA-256、绝不记录目录路径」规范；若未来向外部公开原始运行 manifest 且输入文件名可能含敏感词，可改为固定逻辑名 + SHA-256。

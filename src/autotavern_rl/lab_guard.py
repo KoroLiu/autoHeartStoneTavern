@@ -257,6 +257,8 @@ def launch_guarded_stage(
     resume: bool = False,
     text_emb_cache: str | None = None,
     init_from: str | None = None,
+    library_path: str | None = None,
+    curves_path: str | None = None,
     wait_idle: bool = False,
     wait_poll_s: float | None = None,
     wait_confirm_polls: int | None = None,
@@ -361,6 +363,10 @@ def launch_guarded_stage(
             torchrun_cmd.extend(["--text-emb-cache", text_emb_cache])
         if init_from:
             torchrun_cmd.extend(["--init-from", str(init_from)])
+        if library_path:
+            torchrun_cmd.extend(["--library", str(library_path)])
+        if curves_path:
+            torchrun_cmd.extend(["--curves", str(curves_path)])
 
         if shutil.which("taskset"):
             affinity = build_cpu_affinity_range(n_gpus, threads_per_gpu)
@@ -1067,6 +1073,8 @@ def main() -> None:
     ap.add_argument("--guard-cfg", default="configs/lab_guard.yaml")
     ap.add_argument("--text-emb-cache", default=None)
     ap.add_argument("--init-from", default=None, help="Main training: initialize weights from checkpoint (passed through to ppo_train.py)")
+    ap.add_argument("--library", default=None, help="Main training (Stage 2C): training opponent library .jsonl.gz (passed through to ppo_train.py)")
+    ap.add_argument("--curves", default=None, help="Main training (Stage 2C): calibrated tier curves .json (passed through to ppo_train.py)")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--wait-idle", action="store_true", help="Wait politely until enough GPUs are idle, and auto-resume after collision yields")
     ap.add_argument("--wait-poll-s", type=float, default=None, help="Default: idle_poll_s in lab_guard.yaml (30)")
@@ -1144,6 +1152,8 @@ def main() -> None:
         resume=args.resume,
         text_emb_cache=args.text_emb_cache,
         init_from=args.init_from,
+        library_path=args.library,
+        curves_path=args.curves,
         wait_idle=args.wait_idle,
         wait_poll_s=args.wait_poll_s,
         wait_confirm_polls=args.wait_confirm_polls,

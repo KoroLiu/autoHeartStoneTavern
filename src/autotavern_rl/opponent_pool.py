@@ -421,10 +421,12 @@ class WaveSeatPlan:
     is_learner_slot: np.ndarray  # bool [n_slots]
     slot_opp_name: list[str | None]  # len n_slots
     slot_opp_sha: list[str | None]  # len n_slots
+    is_library_slot: np.ndarray | None = None  # bool [n_slots] (Stage 2C)
+    game_library_seats: list[tuple[int, ...]] | None = None  # len n_games: physical seat indices 0..7
 
 
 class OpponentSeatMixer:
-    """Plans rotated multi-role waves (learners + frozen snapshots + engine bots) and caches snapshot weights by sha256."""
+    """Plans rotated multi-role waves (learners + frozen snapshots + library + engine bots) and caches snapshot weights by sha256."""
 
     VALID_SNAPSHOT_PRECISIONS: tuple[str, ...] = ("match", "fp32", "bf16")
 
@@ -440,12 +442,17 @@ class OpponentSeatMixer:
         pool_dir: Path | str | None = None,
         wave_max_snapshots: int = 0,
         snapshot_precision: str = "match",
+        n_library: int = 0,
     ) -> None:
-        if int(n_learners) < 1 or int(n_snapshots) < 0 or int(n_bots) < 0:
-            raise ValueError(f"Invalid seat counts: learners={n_learners}, snapshots={n_snapshots}, bots={n_bots}")
-        if int(n_learners) + int(n_snapshots) + int(n_bots) != N_SEATS:
+        if int(n_learners) < 1 or int(n_snapshots) < 0 or int(n_bots) < 0 or int(n_library) < 0:
             raise ValueError(
-                f"learners ({n_learners}) + snapshots ({n_snapshots}) + bots ({n_bots}) must equal {N_SEATS}"
+                f"Invalid seat counts: learners={n_learners}, snapshots={n_snapshots}, "
+                f"bots={n_bots}, library={n_library}"
+            )
+        if int(n_learners) + int(n_snapshots) + int(n_bots) + int(n_library) != N_SEATS:
+            raise ValueError(
+                f"learners ({n_learners}) + snapshots ({n_snapshots}) + bots ({n_bots}) + library ({n_library}) "
+                f"must equal {N_SEATS}"
             )
         if isinstance(wave_max_snapshots, bool) or not isinstance(wave_max_snapshots, int) or wave_max_snapshots < 0:
             raise ValueError(f"wave_max_snapshots must be an int >= 0, got {wave_max_snapshots!r}")
@@ -465,6 +472,7 @@ class OpponentSeatMixer:
         self.n_learners = int(n_learners)
         self.n_snapshots = int(n_snapshots)
         self.n_bots = int(n_bots)
+        self.n_library = int(n_library)
         self.device = device
         self.seed = int(seed)
         self.pool_dir = Path(pool_dir) if pool_dir is not None else None
@@ -519,22 +527,28 @@ class OpponentSeatMixer:
         return model
 
     def plan_wave(self, n_games: int, wave_idx: int) -> WaveSeatPlan:
-        """Rotate 8-seat role assignment by `wave_idx % 8` and sample PFSP snapshot seats per table."""
+        """Rotate 8-seat role assignment by `wave_idx % 8`, sample PFSP snapshot seats, and assign library seats."""
         offset = int(wave_idx) % N_SEATS
         rotated = [(s + offset) % N_SEATS for s in range(N_SEATS)]
         learner_set = set(rotated[: self.n_learners])
         snap_set = set(rotated[self.n_learners : self.n_learners + self.n_snapshots])
-        controlled = tuple(sorted(learner_set | snap_set))
+        lib_set = set(
+            rotated[self.n_learners + self.n_snapshots : self.n_learners + self.n_snapshots + self.n_library]
+        )
+        controlled = tuple(sorted(learner_set | snap_set | lib_set))
         n_ctrl = len(controlled)
         n_slots = int(n_games) * n_ctrl
 
         is_learner = np.zeros(n_slots, dtype=bool)
+        is_library = np.zeros(n_slots, dtype=bool)
         slot_opp_name: list[str | None] = [None] * n_slots
         slot_opp_sha: list[str | None] = [None] * n_slots
 
         rng = np.random.default_rng(self.seed + int(wave_idx) * 9973 + 17)
         snap_ctrl_positions = [i for i, seat in enumerate(controlled) if seat in snap_set]
         learner_ctrl_positions = [i for i, seat in enumerate(controlled) if seat in learner_set]
+        lib_ctrl_positions = [i for i, seat in enumerate(controlled) if seat in lib_set]
+        lib_seats_sorted = tuple(sorted(lib_set))
         wave_allowed = (
             self.pool.sample_wave_subset(self.wave_max_snapshots, rng)
             if (self.n_snapshots > 0 and self.wave_max_snapshots > 0)
@@ -545,6 +559,8 @@ class OpponentSeatMixer:
             base = g * n_ctrl
             for pos in learner_ctrl_positions:
                 is_learner[base + pos] = True
+            for pos in lib_ctrl_positions:
+                is_library[base + pos] = True
             if self.n_snapshots > 0:
                 picks = self.pool.sample_seats(self.n_snapshots, rng, allowed_names=wave_allowed)
                 for pos, name in zip(snap_ctrl_positions, picks):
@@ -561,4 +577,6 @@ class OpponentSeatMixer:
             is_learner_slot=is_learner,
             slot_opp_name=slot_opp_name,
             slot_opp_sha=slot_opp_sha,
+            is_library_slot=is_library,
+            game_library_seats=[lib_seats_sorted for _ in range(int(n_games))] if self.n_library > 0 else None,
         )

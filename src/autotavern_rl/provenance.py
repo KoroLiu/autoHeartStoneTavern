@@ -61,6 +61,8 @@ TRAIN_CFG_ALLOWLIST: frozenset[str] = frozenset(
         "lr",
         "lr_warmup_iters",
         "lr_warmup_start",
+        "lr_decay_start_iter",
+        "lr_min",
         "grad_norm_clip",
         "minibatch_size",
         "micro_batch_size",
@@ -124,6 +126,18 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "mix_register_every_iters",
         "mix_wave_max_snapshots",
         "mix_snapshot_precision",
+        "library_name",  # file name only (never a path)
+        "library_sha256",
+        "curves_name",  # file name only (never a path)
+        "curves_sha256",
+        "mix_library_initial_rung",
+        "mix_library_step_size",
+        "mix_library_window_tables",
+        "mix_library_consecutive_windows",
+        "mix_library_target_low",
+        "mix_library_target_high",
+        "mix_library_k_nearest",
+        "mix_library_sigma",
     }
 )
 

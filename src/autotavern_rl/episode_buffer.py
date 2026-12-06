@@ -266,6 +266,7 @@ def collect_complete_episodes(
     diag_rng_seed: int = 0,
     calib: bool = False,
     opponent_mixer: Any | None = None,
+    library_factory: Callable[[int, int], Any] | None = None,
 ) -> RolloutBatch | None:
     """Collect wave-complete, strictly on-policy episodes until `target_decisions` is reached.
 
@@ -318,6 +319,11 @@ def collect_complete_episodes(
     t_encode = 0.0
     t_infer = 0.0
     t_snapshot_infer = 0.0
+    t_lib_inject = 0.0
+    lib_inject_calls = 0
+    lib_inject_fail = 0
+    lib_scale_n = 0
+    lib_scale_in_half_to_two = 0
     t_start = time.perf_counter()
 
     def _finalize_slot(sb: dict[str, list], placement: int, bootstrap_value: float | None = None) -> None:
@@ -433,6 +439,19 @@ def collect_complete_episodes(
                 if plan is not None
                 else np.ones(n_slots, dtype=bool)
             )
+            is_library = (
+                plan.is_library_slot
+                if (plan is not None and plan.is_library_slot is not None)
+                else np.zeros(n_slots, dtype=bool)
+            )
+            has_library = bool(is_library.any())
+            lib_ctls: list[Any] | None = None
+            last_inj_f: np.ndarray | None = None
+            if has_library:
+                if library_factory is None or plan is None or not plan.game_library_seats:
+                    raise ValueError("WaveSeatPlan has library seats, but library_factory / game_library_seats is missing")
+                lib_ctls = [library_factory(int(wave_idx), g) for g in range(plan.n_games)]
+                last_inj_f = np.full(plan.n_games, -1.0, dtype=np.float32)
             learner_slots = np.flatnonzero(is_learner)
             action_filter = ActionFilter.from_model(n_slots, raw_model)
 
@@ -515,6 +534,49 @@ def collect_complete_episodes(
                                 _finalize_fuse(slot_buf[int(s_i)], v_succ[int(s_i)])
                         break
 
+                    # Stage 2C: inject calibrated library seats at the start of each Recruit turn per game
+                    if lib_ctls is not None and last_inj_f is not None and plan is not None and plan.game_library_seats is not None:
+                        injected_games: list[int] = []
+                        ready_now = obs["ready"]
+                        feats_now = obs["features"]
+                        for g_i in range(plan.n_games):
+                            g0 = g_i * plan.n_ctrl
+                            g1 = g0 + plan.n_ctrl
+                            if bool(slot_done[g0:g1].all()):
+                                continue
+                            g_slots = np.arange(g0, g1, dtype=np.int64)
+                            g_ready = g_slots[ready_now[g_slots] & ~slot_done[g_slots]]
+                            if g_ready.size == 0:
+                                continue
+                            g_lrn = g_ready[is_learner[g_ready]]
+                            probe_s = int(g_lrn[0]) if g_lrn.size > 0 else int(g_ready[0])
+                            f_val = float(feats_now[probe_s, F_TURN])
+                            if f_val == last_inj_f[g_i]:
+                                continue
+                            last_inj_f[g_i] = f_val
+                            t_i0 = time.perf_counter()
+                            inj_info = lib_ctls[g_i].on_turn_start(env, g_i, plan.game_library_seats[g_i], turn=-1)
+                            t_lib_inject += time.perf_counter() - t_i0
+                            if inj_info.get("injected"):
+                                injected_games.append(g_i)
+                        if injected_games:
+                            t0 = time.perf_counter()
+                            obs = env.observe()
+                            t_env += time.perf_counter() - t0
+                            reverted = False
+                            for g_i in injected_games:
+                                g0 = g_i * plan.n_ctrl
+                                g1 = g0 + plan.n_ctrl
+                                g_slots = np.arange(g0, g1, dtype=np.int64)
+                                g_ready = g_slots[obs["ready"][g_slots] & ~slot_done[g_slots]]
+                                if g_ready.size > 0 and not bool(obs["action_mask"][g_ready].any(axis=1).all()):
+                                    lib_ctls[g_i].revert(env, g_i)
+                                    reverted = True
+                            if reverted:
+                                t0 = time.perf_counter()
+                                obs = env.observe()
+                                t_env += time.perf_counter() - t0
+
                     ready = obs["ready"]
                     active_idx = np.flatnonzero(ready & ~slot_done)
                     actions_arr = np.zeros(n_slots, dtype=np.int64)
@@ -547,6 +609,50 @@ def collect_complete_episodes(
                             active_idx = active_idx[has_legal]
                             if slot_done.all():
                                 break
+
+                    # Stage 2C: library seats end turn / resolve pending choices, with per-game stall fuse
+                    if lib_ctls is not None and plan is not None and len(active_idx) > 0:
+                        lib_active = active_idx[is_library[active_idx]]
+                        stalled_games: set[int] = set()
+                        ticked_games: set[int] = set()
+                        for s_i in lib_active:
+                            si = int(s_i)
+                            g_i = si // plan.n_ctrl
+                            if g_i in stalled_games:
+                                continue
+                            actions_arr[si] = lib_ctls[g_i].act(obs["action_mask"][si])
+                            if g_i not in ticked_games:
+                                ticked_games.add(g_i)
+                                if lib_ctls[g_i].tick(float(obs["features"][si, F_TURN])):
+                                    stalled_games.add(g_i)
+                        if stalled_games:
+                            stall_slots_list: list[int] = []
+                            for g_i in sorted(stalled_games):
+                                g0 = g_i * plan.n_ctrl
+                                g1 = g0 + plan.n_ctrl
+                                for s_i in range(g0, g1):
+                                    if not slot_done[s_i]:
+                                        stall_slots_list.append(s_i)
+                            if stall_slots_list:
+                                stall_arr = np.asarray(stall_slots_list, dtype=np.int64)
+                                print(
+                                    f"[episode_buffer] WARNING: Wave {wave_idx} library stall fuse triggered "
+                                    f"on game(s) {sorted(stalled_games)}; force-truncating {len(stall_arr)} slot(s).",
+                                    flush=True,
+                                )
+                                wave_fuse_triggered += len(stall_arr)
+                                stall_learners = stall_arr[is_learner[stall_arr]]
+                                v_succ = _successor_values(obs, stall_learners)
+                                for s_i in stall_arr:
+                                    slot_done[s_i] = True
+                                    slot_truncated[s_i] = True
+                                    if is_learner[s_i]:
+                                        if diag is not None:
+                                            diag.finish(int(s_i))
+                                        _finalize_fuse(slot_buf[int(s_i)], v_succ[int(s_i)])
+                                active_idx = active_idx[~slot_done[active_idx]]
+                                if slot_done.all():
+                                    break
 
                     learner_active = active_idx[is_learner[active_idx]] if len(active_idx) > 0 else active_idx
                     step_meta: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, int, float, float]] = {}
@@ -722,6 +828,12 @@ def collect_complete_episodes(
                 total_cap_hits += int(getattr(action_filter, "cap_hits", 0))
                 if diag is not None:
                     diag.finish_all()
+                if lib_ctls is not None:
+                    for ctl in lib_ctls:
+                        lib_inject_calls += int(getattr(ctl, "inject_calls", 0))
+                        lib_inject_fail += int(getattr(ctl, "inject_fail", 0))
+                        lib_scale_n += int(getattr(ctl, "scale_n", 0))
+                        lib_scale_in_half_to_two += int(getattr(ctl, "scale_in_half_to_two", 0))
                 if plan is not None:
                     completed_tables += plan.n_games
                     for g in range(plan.n_games):
@@ -736,13 +848,13 @@ def collect_complete_episodes(
                             if is_learner[s_i]:
                                 if slot_placement[s_i] > 0:
                                     l_places.append(int(slot_placement[s_i]))
-                            else:
+                            elif not is_library[s_i]:
                                 opp_name = plan.slot_opp_name[s_i]
                                 if opp_name is not None:
                                     opponent_exposure[opp_name] = opponent_exposure.get(opp_name, 0) + 1
                                     if slot_placement[s_i] > 0:
                                         opp_places.setdefault(opp_name, []).append(int(slot_placement[s_i]))
-                        if not any_trunc and l_places and opp_places:
+                        if not any_trunc and l_places and (opp_places or has_library):
                             table_outcomes.append(
                                 {"learner_placements": l_places, "opp_placements": opp_places}
                             )
@@ -758,7 +870,8 @@ def collect_complete_episodes(
         "obs_encode": float(t_encode),
         "inference": float(t_infer),
         "snapshot_infer": float(t_snapshot_infer),
-        "rollout_other": float(max(0.0, t_total - t_env - t_encode - t_infer - t_snapshot_infer)),
+        "library_inject": float(t_lib_inject),
+        "rollout_other": float(max(0.0, t_total - t_env - t_encode - t_infer - t_snapshot_infer - t_lib_inject)),
     }
 
     stats: dict[str, Any] = {
@@ -785,6 +898,11 @@ def collect_complete_episodes(
             boot_counts["successor"], boot_counts["zero"], boot_counts["last_value"]
         ),
         "snapshot_infer_s": float(t_snapshot_infer),
+        "library_inject_s": float(t_lib_inject),
+        "library_inject_calls": float(lib_inject_calls),
+        "library_inject_fail": float(lib_inject_fail),
+        "library_scale_n": float(lib_scale_n),
+        "library_scale_in_half_to_two": float(lib_scale_in_half_to_two),
         "opponent_exposure": dict(opponent_exposure),
         "table_outcomes": table_outcomes,
         "timing": timing,
