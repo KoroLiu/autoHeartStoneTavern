@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -15,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 import yaml
 
@@ -25,7 +26,13 @@ except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
 from autotavern_rl.checkpoint import CheckpointManager, DiskGuardError
-from autotavern_rl.dashboard import read_run_status, report_run_status
+from autotavern_rl.dashboard import (
+    push_side_worker_status_if_configured,
+    read_run_status,
+    report_run_status,
+)
+
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 @dataclass(frozen=True)
@@ -707,6 +714,106 @@ def _stop_side_job(
     return _gone()
 
 
+def _safe_run_label(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or s.startswith(".") or not _SAFE_NAME_RE.match(s):
+        return None
+    return s
+
+
+def _argv_flag_value(argv: Sequence[str], flag: str) -> str | None:
+    prefix = f"{flag}="
+    for i, tok in enumerate(argv):
+        if tok == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith(prefix):
+            return tok[len(prefix) :]
+    return None
+
+
+_ASCII_UINT_RE = re.compile(r"^[0-9]{1,9}$")
+
+
+def _parse_ascii_uint(raw: str | None) -> int | None:
+    if not raw or not isinstance(raw, str) or not _ASCII_UINT_RE.match(raw):
+        return None
+    return int(raw)
+
+
+def summarize_side_worker_cmd(argv: Sequence[str]) -> dict[str, Any]:
+    """Extract path-free, privacy-safe summary metadata (`kind`, `target_run`, `detail`) from a side-worker argv."""
+    tokens = [str(x) for x in argv]
+    if "autotavern_rl.eval_suite" in tokens:
+        target_run = _safe_run_label(_argv_flag_value(tokens, "--push-run"))
+        bits = ["R1/R2/R3 评估"]
+        stride_n = _parse_ascii_uint(_argv_flag_value(tokens, "--step-stride"))
+        if stride_n is not None and stride_n > 0:
+            bits.append(f"stride {stride_n}")
+        stotal_n = _parse_ascii_uint(_argv_flag_value(tokens, "--shard-total"))
+        sidx_n = _parse_ascii_uint(_argv_flag_value(tokens, "--shard-index"))
+        if stotal_n is not None and stotal_n > 1 and sidx_n is not None:
+            bits.append(f"shard {sidx_n + 1}/{stotal_n}")
+        elif "--every-slim" in tokens:
+            bits.append("watch slim")
+        return {"kind": "eval", "target_run": target_run, "detail": " · ".join(bits)}
+
+    if "autotavern_rl.ppo_train" in tokens:
+        run_dir_raw = _argv_flag_value(tokens, "--run-dir")
+        target_run = _safe_run_label(Path(run_dir_raw).name) if run_dir_raw else None
+        train_cfg_raw = _argv_flag_value(tokens, "--train-cfg")
+        cfg_name = _safe_run_label(Path(train_cfg_raw).name) if train_cfg_raw else None
+        detail = f"训练任务 · {cfg_name}" if cfg_name else "训练任务"
+        return {"kind": "train", "target_run": target_run, "detail": detail}
+
+    return {"kind": "task", "target_run": None, "detail": "后台副任务"}
+
+
+class _LatestStatusPusher:
+    """Single-slot non-blocking background uploader so slow telemetry never delays GPU collision detection."""
+
+    def __init__(self, send_fn: Callable[..., bool] = push_side_worker_status_if_configured) -> None:
+        self._send_fn = send_fn
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._pending: dict[str, Any] | None = None
+        self._closed = False
+        self._thread = threading.Thread(target=self._loop, name="side-worker-status-push", daemon=True)
+        self._thread.start()
+
+    def submit(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._pending = dict(payload)
+        self._wake.set()
+
+    def _loop(self) -> None:
+        while True:
+            self._wake.wait(timeout=1.0)
+            self._wake.clear()
+            while True:
+                with self._lock:
+                    item = self._pending
+                    self._pending = None
+                    closing = self._closed
+                if item is None:
+                    if closing:
+                        return
+                    break
+                try:
+                    self._send_fn(**item)
+                except Exception as exc:
+                    print(f"[lab_guard] Side-worker status push error (non-fatal): {exc}", flush=True)
+
+    def close(self, timeout_s: float = 2.0) -> None:
+        with self._lock:
+            self._closed = True
+        self._wake.set()
+        self._thread.join(timeout=max(0.0, float(timeout_s)))
+
+
 def run_side_worker(
     cmd: list[str],
     n_gpus: int,
@@ -721,6 +828,9 @@ def run_side_worker(
     is_own_pid: Callable[[int], bool] = _pid_is_own_user,
     claims: GpuClaims | None = None,
     on_state: Callable[[str, dict], None] | None = None,
+    worker_name: str | None = None,
+    push_status: bool = False,
+    heartbeat_s: float = 60.0,
 ) -> int:
     """Run `cmd` on idle GPUs as a preemptible side job; return its exit code once it ends on its own.
 
@@ -743,6 +853,43 @@ def run_side_worker(
     threads = int(guard_cfg.get("threads_per_gpu", 16)) * n
     prefer_high = bool(guard_cfg.get("prefer_high_gpu_index", True))
     claimed_now: dict[str, set[int]] = {"set": set()}
+    telemetry_on = bool(push_status and worker_name)
+    cmd_meta = summarize_side_worker_cmd(cmd) if telemetry_on else {"kind": "task", "target_run": None, "detail": ""}
+    pusher = _LatestStatusPusher(push_side_worker_status_if_configured) if telemetry_on else None
+    last_push = {"mono": float("-inf")}
+    launches = 0
+
+    def _push(
+        state_name: str,
+        *,
+        gpus: Sequence[int] | None = None,
+        rc: int | None = None,
+        reason: str = "",
+        force: bool = True,
+    ) -> None:
+        if pusher is None or not worker_name:
+            return
+        try:
+            now_m = time.monotonic()
+            if not force and (now_m - last_push["mono"]) < max(1.0, float(heartbeat_s)):
+                return
+            last_push["mono"] = now_m
+            pusher.submit(
+                {
+                    "worker_name": worker_name,
+                    "state": state_name,
+                    "n_gpus": n,
+                    "gpus": list(gpus) if gpus else [],
+                    "kind": str(cmd_meta["kind"]),
+                    "target_run": cmd_meta["target_run"],
+                    "detail": str(cmd_meta["detail"]),
+                    "launch": launches,
+                    "rc": rc,
+                    "reason": reason,
+                }
+            )
+        except Exception as exc:
+            print(f"[lab_guard] side worker telemetry enqueue warning (non-fatal): {exc}", flush=True)
 
     def _state(name: str, **info: object) -> None:
         print(f"[lab_guard] side worker: {name} {info}", flush=True)
@@ -751,6 +898,12 @@ def run_side_worker(
                 on_state(name, dict(info))
             except Exception as exc:
                 print(f"[lab_guard] side worker state hook failed (non-fatal): {exc}", flush=True)
+        raw_gpus = info.get("gpus")
+        gpus_list = [int(g) for g in raw_gpus] if isinstance(raw_gpus, (list, tuple)) else []
+        raw_rc = info.get("rc")
+        rc_val = int(raw_rc) if isinstance(raw_rc, int) else None
+        reason_str = str(info.get("reason") or "")
+        _push(name, gpus=gpus_list, rc=rc_val, reason=reason_str, force=True)
 
     def _query_with_claims(cleanup: bool = False) -> list[GpuStatus]:
         # GPUs claimed by other side workers count as busy (their job may not be visible on the GPU yet).
@@ -761,81 +914,107 @@ def run_side_worker(
     def _budget(gpus: list[GpuStatus]) -> int:
         return side_worker_gpu_budget(gpus, max_total, is_own_pid, claimed_now["set"])
 
-    launches = 0
-    while True:
-        _state("waiting_gpu", n_gpus=n)
-        selected = wait_for_idle_gpus(
-            count=n,
-            max_vram_mib=max_vram,
-            poll_interval_s=poll_s,
-            confirm_polls=confirm,
-            query_fn=_query_with_claims,
-            sleep_fn=sleep_fn,
-            prefer_high_index=prefer_high,
-            budget_fn=_budget,
-        )
-        if claims is not None:
-            with claims.locked():  # re-check and claim atomically w.r.t. other side workers on this node
-                fresh = _query_with_claims(cleanup=True)
-                idle_now = {g.index for g in fresh if g.used_mib < max_vram and not g.pids}
-                if not set(selected) <= idle_now or _budget(fresh) < n:
-                    print("[lab_guard] side worker: GPUs taken during claim; waiting again", flush=True)
-                    continue
-                claims.claim(selected)
-        try:
-            env = os.environ.copy()
-            env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected)
-            env["OMP_NUM_THREADS"] = str(threads)
-            env["RAYON_NUM_THREADS"] = str(threads)
-            launches += 1
-            proc = popen_fn(list(cmd), env)
-            yielded_on: list[tuple[int, int]] | None = None
-            group_gone = True
-            try:  # covers everything from launch on: any interruption stops the job before propagating
-                _state("running", gpus=list(selected), pid=int(proc.pid), launch=launches)
-                warned: set[tuple[int, int]] = set()
-                while True:
-                    sleep_fn(poll_s)
-                    if proc.poll() is not None:
-                        break
-                    try:
-                        collisions = detect_foreign_collision(query_fn(), selected, owned_pids_fn(proc))
-                    except Exception as exc:
-                        print(f"[lab_guard] Warning: nvidia-smi poll failed: {exc}", flush=True)
-                        continue
-                    if not collisions:
-                        continue
-                    if not should_yield:
-                        new = [c for c in collisions if c not in warned]
-                        if new:
-                            warned.update(new)
-                            print(f"[lab_guard] side worker: foreign process on {new} (side_worker_yield=false; keep running)", flush=True)
-                        continue
-                    yielded_on = collisions
-                    group_gone = _stop_side_job(proc, signal_fn, group_alive_fn, sleep_fn)
-                    break
-            except BaseException:
-                if proc.poll() is None or group_alive_fn(proc):
-                    print("[lab_guard] side worker interrupted; stopping its job before exiting", flush=True)
-                    _stop_side_job(proc, signal_fn, group_alive_fn, time.sleep)
+    try:
+        while True:
+            _state("waiting_gpu", n_gpus=n)
+            try:
+                selected = wait_for_idle_gpus(
+                    count=n,
+                    max_vram_mib=max_vram,
+                    poll_interval_s=poll_s,
+                    confirm_polls=confirm,
+                    query_fn=_query_with_claims,
+                    sleep_fn=sleep_fn,
+                    on_wait_tick=lambda free_n, streak: _push(
+                        "waiting_gpu",
+                        gpus=[],
+                        reason=f"排队等待 {n} 卡（空闲 {free_n} 张，确认 {streak}/{max(1, int(confirm))}）",
+                        force=False,
+                    ),
+                    prefer_high_index=prefer_high,
+                    budget_fn=_budget,
+                )
+            except (KeyboardInterrupt, SystemExit):
+                _push("stopped", gpus=[], reason="排队期间收到停止信号", force=True)
                 raise
-            rc = proc.returncode
-            if yielded_on is not None and not group_gone:
-                # Processes survived SIGKILL: do not pretend we yielded, and do not start another copy.
-                _state("failed", gpus=list(selected), collisions=[list(c) for c in yielded_on], rc=rc,
-                       reason="job processes survived SIGKILL after yield")
-                return 1
-            if yielded_on is not None:
-                _state("yielded", gpus=list(selected), collisions=[list(c) for c in yielded_on], rc=rc,
-                       group_gone=True)
-                continue
-            rc = int(rc or 0)
-            _state("completed" if rc == 0 else "failed", gpus=list(selected), rc=rc)
-            return rc
-        finally:
+            except Exception as exc:
+                _push("failed", gpus=[], reason=f"排队检测异常: {type(exc).__name__}", force=True)
+                raise
             if claims is not None:
-                with claims.locked():
-                    claims.release(selected)
+                with claims.locked():  # re-check and claim atomically w.r.t. other side workers on this node
+                    fresh = _query_with_claims(cleanup=True)
+                    idle_now = {g.index for g in fresh if g.used_mib < max_vram and not g.pids}
+                    if not set(selected) <= idle_now or _budget(fresh) < n:
+                        print("[lab_guard] side worker: GPUs taken during claim; waiting again", flush=True)
+                        continue
+                    claims.claim(selected)
+            try:
+                env = os.environ.copy()
+                env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected)
+                env["OMP_NUM_THREADS"] = str(threads)
+                env["RAYON_NUM_THREADS"] = str(threads)
+                launches += 1
+                proc = popen_fn(list(cmd), env)
+                yielded_on: list[tuple[int, int]] | None = None
+                group_gone = True
+                try:  # covers everything from launch on: any interruption stops the job before propagating
+                    _state("running", gpus=list(selected), pid=int(proc.pid), launch=launches)
+                    warned: set[tuple[int, int]] = set()
+                    while True:
+                        sleep_fn(poll_s)
+                        if proc.poll() is not None:
+                            break
+                        try:
+                            collisions = detect_foreign_collision(query_fn(), selected, owned_pids_fn(proc))
+                        except Exception as exc:
+                            print(f"[lab_guard] Warning: nvidia-smi poll failed: {exc}", flush=True)
+                            _push("running", gpus=list(selected), force=False)
+                            continue
+                        if not collisions:
+                            _push("running", gpus=list(selected), force=False)
+                            continue
+                        if not should_yield:
+                            new = [c for c in collisions if c not in warned]
+                            if new:
+                                warned.update(new)
+                                print(f"[lab_guard] side worker: foreign process on {new} (side_worker_yield=false; keep running)", flush=True)
+                            _push("running", gpus=list(selected), force=False)
+                            continue
+                        yielded_on = collisions
+                        group_gone = _stop_side_job(proc, signal_fn, group_alive_fn, sleep_fn)
+                        break
+                except (KeyboardInterrupt, SystemExit):
+                    if proc.poll() is None or group_alive_fn(proc):
+                        print("[lab_guard] side worker interrupted; stopping its job before exiting", flush=True)
+                        _stop_side_job(proc, signal_fn, group_alive_fn, time.sleep)
+                    _push("stopped", gpus=list(selected), reason="运行期间收到停止信号", force=True)
+                    raise
+                except Exception as exc:
+                    if proc.poll() is None or group_alive_fn(proc):
+                        print("[lab_guard] side worker error; stopping its job before exiting", flush=True)
+                        _stop_side_job(proc, signal_fn, group_alive_fn, time.sleep)
+                    _push("failed", gpus=list(selected), reason=f"运行监控异常: {type(exc).__name__}", force=True)
+                    raise
+                rc = proc.returncode
+                if yielded_on is not None and not group_gone:
+                    # Processes survived SIGKILL: do not pretend we yielded, and do not start another copy.
+                    _state("failed", gpus=list(selected), collisions=[list(c) for c in yielded_on], rc=rc,
+                           reason="job processes survived SIGKILL after yield")
+                    return 1
+                if yielded_on is not None:
+                    _state("yielded", gpus=list(selected), collisions=[list(c) for c in yielded_on], rc=rc,
+                           group_gone=True)
+                    continue
+                rc = int(rc or 0)
+                _state("completed" if rc == 0 else "failed", gpus=list(selected), rc=rc)
+                return rc
+            finally:
+                if claims is not None:
+                    with claims.locked():
+                        claims.release(selected)
+    finally:
+        if pusher is not None:
+            pusher.close(timeout_s=2.0)
 
 
 def _append_state_file(path: Path, state: str, info: dict) -> None:
@@ -877,6 +1056,7 @@ def main() -> None:
         help="Run --cmd as a preemptible side job on idle GPUs (yields to foreign processes, re-queues)",
     )
     ap.add_argument("--cmd", default=None, help="Side-worker command line (one string, shell-style quoting)")
+    ap.add_argument("--worker-name", default=None, help="Side worker: session/display name for VPS queue status push")
     ap.add_argument("--state-file", default=None, help="Side worker: append state transitions as JSON lines")
     ap.add_argument(
         "--claims-dir",
@@ -932,12 +1112,21 @@ def main() -> None:
         for name in ("SIGTERM", "SIGHUP"):
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), _exit_on_signal)
+        worker_name = _safe_run_label(args.worker_name) or (
+            _safe_run_label(state_path.parent.name) if state_path else None
+        )
+        side_kwargs: dict[str, Any] = {
+            "claims": GpuClaims(claims_dir),
+            "on_state": (lambda st, info: _append_state_file(state_path, st, info)) if state_path else None,
+        }
+        if worker_name:
+            side_kwargs["worker_name"] = worker_name
+            side_kwargs["push_status"] = True
         code = run_side_worker(
             side_argv,
             args.n_gpus,
             guard_cfg,
-            claims=GpuClaims(claims_dir),
-            on_state=(lambda st, info: _append_state_file(state_path, st, info)) if state_path else None,
+            **side_kwargs,
         )
         raise SystemExit(code)
     missing = [f"--{k.replace('_', '-')}" for k in ("model_cfg", "train_cfg", "run_dir") if not getattr(args, k)]

@@ -2739,6 +2739,16 @@ def _derive_eval_upload_url(push_url: str) -> str:
     return urllib.parse.urlunparse(parsed._replace(path=new_path))
 
 
+def _derive_worker_upload_url(push_url: str) -> str:
+    parsed = urllib.parse.urlparse(push_url)
+    path = parsed.path or "/upload"
+    if path.endswith("/upload"):
+        new_path = path[: -len("/upload")] + "/upload_worker"
+    else:
+        new_path = path.rstrip("/") + "/upload_worker"
+    return urllib.parse.urlunparse(parsed._replace(path=new_path))
+
+
 def push_dashboard_if_configured(
     run_dir: Path,
     html_content: str,
@@ -2799,6 +2809,60 @@ def push_eval_json_if_configured(
             return 200 <= int(resp.status) < 300
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         print(f"[dashboard] Eval JSON push failed (non-fatal): {exc}", flush=True)
+        return False
+
+
+def push_side_worker_status_if_configured(
+    *,
+    worker_name: str,
+    state: str,
+    n_gpus: int,
+    gpus: Sequence[int] | None = None,
+    kind: str = "task",
+    target_run: str | None = None,
+    detail: str = "",
+    launch: int = 0,
+    rc: int | None = None,
+    reason: str = "",
+    timeout_s: float = 5.0,
+) -> bool:
+    """Best-effort HTTP POST push of side-worker queue/lifecycle status to the VPS receiver; never raises."""
+    try:
+        push_url = os.environ.get("AUTOTAVERN_DASHBOARD_PUSH_URL", "").strip()
+        if not push_url:
+            return False
+        url = _derive_worker_upload_url(push_url)
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            print(f"[dashboard] Side-worker status push skipped (invalid URL scheme/host)", flush=True)
+            return False
+        token = os.environ.get("AUTOTAVERN_DASHBOARD_TOKEN", "").strip()
+        body: dict[str, Any] = {
+            "worker_name": str(worker_name),
+            "state": str(state),
+            "n_gpus": int(n_gpus),
+            "gpus": [int(g) for g in (gpus or ())],
+            "kind": str(kind),
+            "detail": str(detail)[:200],
+            "launch": int(launch),
+            "updated_at": time.time(),
+        }
+        if target_run:
+            body["target_run"] = str(target_run)
+        if rc is not None:
+            body["rc"] = int(rc)
+        if reason:
+            body["reason"] = str(reason)[:200]
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if token:
+            headers["X-Auth-Token"] = token
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        opener = _build_dashboard_opener()
+        with opener.open(req, timeout=timeout_s) as resp:
+            return 200 <= int(resp.status) < 300
+    except Exception as exc:
+        print(f"[dashboard] Side-worker status push failed (non-fatal): {exc}", flush=True)
         return False
 
 

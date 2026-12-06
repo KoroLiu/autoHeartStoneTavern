@@ -184,6 +184,15 @@ _L600_REF_T3 = 3.682
 _L600_REF_T4 = 6.395
 _L600_REF_R3 = 2.68
 
+_WORKER_STATES = frozenset({"waiting_gpu", "running", "yielded", "completed", "failed", "stopped"})
+_WORKER_ACTIVE_STATES = frozenset({"running", "waiting_gpu", "yielded"})
+_WORKER_TERMINAL_STATES = frozenset({"completed", "failed", "stopped"})
+_WORKER_KINDS = frozenset({"eval", "train", "task"})
+_WORKER_STALE_S = 600.0
+_MAX_WORKER_FILES = 128
+_WORKER_TERMINAL_RETENTION_S = 7 * 86400.0
+_EVAL_RUNNING_STALE_S = 3600.0
+
 _EVAL_PROGRESS_CSS = """
   .eval-section { margin-bottom:16px; background:#121824; border:1px solid #243044; border-radius:12px; padding:14px; }
   .eval-sec-hd { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
@@ -2043,7 +2052,9 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
                 "step": _parse_eval_step(name),
                 "status": "partial",
                 "completed_count": 0,
+                "pending_count": None,
                 "total_subtasks": 0,
+                "mtime": 0.0,
                 "t0_s": None,
                 "t0_g": None,
                 "t1_s": None,
@@ -2064,14 +2075,19 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
             },
         )
 
-    def _apply_summary(name: str, data: dict[str, Any]) -> None:
+    def _apply_summary(name: str, data: dict[str, Any], *, mtime: float = 0.0) -> None:
         rec = _slot(name)
+        if mtime > float(rec.get("mtime") or 0.0):
+            rec["mtime"] = float(mtime)
         st = str(data.get("status") or "").strip().lower()
         if st:
             rec["status"] = st
         comp = data.get("completed") if isinstance(data.get("completed"), list) else []
-        pend = data.get("pending") if isinstance(data.get("pending"), list) else []
+        raw_pend = data.get("pending")
+        pend = raw_pend if isinstance(raw_pend, list) else []
         rec["completed_count"] = max(rec["completed_count"], len(comp))
+        if isinstance(raw_pend, list):
+            rec["pending_count"] = len(pend)
         rec["total_subtasks"] = max(rec["total_subtasks"], len(comp) + len(pend))
         res = data.get("results")
         if isinstance(res, dict):
@@ -2109,9 +2125,14 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
             continue
         if entry.is_dir():
             name = entry.name
-            summ = _read_small_json(entry / "summary.json")
+            summ_path = entry / "summary.json"
+            summ = _read_small_json(summ_path)
             if summ is not None:
-                _apply_summary(str(summ.get("name") or name), summ)
+                try:
+                    smtime = float(summ_path.stat().st_mtime)
+                except OSError:
+                    smtime = 0.0
+                _apply_summary(str(summ.get("name") or name), summ, mtime=smtime)
             try:
                 for sub in sorted(entry.iterdir(), key=lambda p: p.name):
                     if sub.name.startswith(".") or not sub.is_file() or sub.suffix != ".json":
@@ -2128,7 +2149,11 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
             if rest == "summary.json":
                 summ = _read_small_json(entry)
                 if summ is not None:
-                    _apply_summary(str(summ.get("name") or prefix), summ)
+                    try:
+                        smtime = float(entry.stat().st_mtime)
+                    except OSError:
+                        smtime = 0.0
+                    _apply_summary(str(summ.get("name") or prefix), summ, mtime=smtime)
             else:
                 fallback_files.append((prefix, Path(rest).stem, entry))
 
@@ -2159,7 +2184,12 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
         "r3_vs_l575",
         "r3_cand_cons",
     )
-    valid = [rec for rec in records.values() if any(rec.get(k) is not None for k in metric_keys)]
+    valid = [
+        rec
+        for rec in records.values()
+        if any(rec.get(k) is not None for k in metric_keys)
+        or (rec.get("status") == "running" and rec.get("total_subtasks", 0) > 0)
+    ]
     valid.sort(key=lambda r: (r["step"] is None, r["step"] if r["step"] is not None else 0, r["name"]))
     return valid
 
@@ -2846,6 +2876,289 @@ def start_deadman_monitor(
     return stop_event, thread
 
 
+def _clean_utf8_text(raw: Any, max_len: int) -> tuple[str | None, str]:
+    if raw is None:
+        return "", ""
+    if not isinstance(raw, str):
+        return None, "Text field must be a string"
+    cleaned = raw.strip()[:max_len]
+    try:
+        cleaned.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return None, "Invalid UTF-8 text"
+    return cleaned, ""
+
+
+def _validate_worker_payload(body: Any) -> tuple[dict[str, Any] | None, str]:
+    """Strict allowlist validation for POST /upload_worker payloads."""
+    if not isinstance(body, dict):
+        return None, "Payload must be a JSON object"
+    wname = body.get("worker_name")
+    if not isinstance(wname, str) or not _RUN_NAME_RE.match(wname) or wname.startswith("."):
+        return None, "Invalid worker_name"
+    state_raw = body.get("state")
+    if not isinstance(state_raw, str) or state_raw.strip().lower() not in _WORKER_STATES:
+        return None, "Invalid state"
+    state = state_raw.strip().lower()
+    n_gpus_raw = body.get("n_gpus")
+    if isinstance(n_gpus_raw, bool) or not isinstance(n_gpus_raw, int) or not (1 <= n_gpus_raw <= 16):
+        return None, "Invalid n_gpus"
+    gpus_raw = body.get("gpus", [])
+    if gpus_raw is None:
+        gpus_raw = []
+    if not isinstance(gpus_raw, list) or len(gpus_raw) > 16:
+        return None, "Invalid gpus"
+    gpus: list[int] = []
+    for g in gpus_raw:
+        if isinstance(g, bool) or not isinstance(g, int) or not (0 <= g <= 63):
+            return None, "Invalid gpu index"
+        if g not in gpus:
+            gpus.append(g)
+    gpus.sort()
+    kind_raw = body.get("kind", "task")
+    kind = str(kind_raw).strip().lower() if isinstance(kind_raw, str) else "task"
+    if kind not in _WORKER_KINDS:
+        kind = "task"
+    target_raw = body.get("target_run")
+    target_run: str | None = None
+    if target_raw is not None and target_raw != "":
+        if not isinstance(target_raw, str) or not _RUN_NAME_RE.match(target_raw) or target_raw.startswith("."):
+            return None, "Invalid target_run"
+        target_run = target_raw
+    detail, err_d = _clean_utf8_text(body.get("detail"), 200)
+    if detail is None:
+        return None, f"Invalid detail: {err_d}"
+    reason, err_r = _clean_utf8_text(body.get("reason"), 200)
+    if reason is None:
+        return None, f"Invalid reason: {err_r}"
+    launch_raw = body.get("launch", 0)
+    launch = int(launch_raw) if isinstance(launch_raw, int) and not isinstance(launch_raw, bool) and launch_raw >= 0 else 0
+    rc_raw = body.get("rc")
+    rc = int(rc_raw) if isinstance(rc_raw, int) and not isinstance(rc_raw, bool) else None
+    now_ts = time.time()
+    rec: dict[str, Any] = {
+        "worker_name": wname,
+        "state": state,
+        "n_gpus": n_gpus_raw,
+        "gpus": gpus,
+        "kind": kind,
+        "target_run": target_run,
+        "detail": detail,
+        "reason": reason,
+        "launch": launch,
+        "rc": rc,
+        "received_at": now_ts,
+        "updated_at_cn": _format_ts_cn(now_ts),
+    }
+    return rec, ""
+
+
+def _prune_side_workers(
+    wdir: Path,
+    *,
+    max_files: int = _MAX_WORKER_FILES,
+    retention_s: float = _WORKER_TERMINAL_RETENTION_S,
+    now: float | None = None,
+    keep_name: str | None = None,
+) -> None:
+    """Bound worker JSON files under `wdir`: drop expired terminal records first, then lowest-priority oldest."""
+    if not wdir.is_dir():
+        return
+    now_ts = float(now if now is not None else time.time())
+    entries: list[tuple[int, float, Path]] = []
+    for p in wdir.glob("*.json"):
+        if p.name.startswith("."):
+            continue
+        raw = _read_json(p)
+        if not raw:
+            p.unlink(missing_ok=True)
+            continue
+        wname = str(raw.get("worker_name") or p.stem)
+        st = str(raw.get("state") or "").strip().lower()
+        recv = float(raw.get("received_at") or 0.0) if _is_finite(raw.get("received_at")) else 0.0
+        age_s = max(0.0, now_ts - recv) if recv > 0 else float("inf")
+        if wname != keep_name and st in _WORKER_TERMINAL_STATES and age_s > retention_s:
+            p.unlink(missing_ok=True)
+            continue
+        stale = (st in _WORKER_ACTIVE_STATES) and (age_s > _WORKER_STALE_S)
+        # Eviction order (smaller rank evicted first): terminal -> stale -> active; never evict keep_name first
+        if wname == keep_name:
+            evict_rank = 99
+        elif st in _WORKER_TERMINAL_STATES:
+            evict_rank = 0
+        elif stale:
+            evict_rank = 1
+        else:
+            evict_rank = 2
+        entries.append((evict_rank, recv, p))
+    cap = max(1, int(max_files))
+    if len(entries) <= cap:
+        return
+    entries.sort(key=lambda item: (item[0], item[1]))
+    for _, _, victim in entries[: len(entries) - cap]:
+        victim.unlink(missing_ok=True)
+
+
+def _load_side_workers(
+    data_dir: Path,
+    *,
+    now: float | None = None,
+    limit: int = _MAX_WORKER_FILES,
+) -> list[dict[str, Any]]:
+    wdir = data_dir / "workers"
+    if not wdir.is_dir():
+        return []
+    now_ts = float(now if now is not None else time.time())
+    out: list[dict[str, Any]] = []
+    for p in sorted(wdir.glob("*.json")):
+        if p.name.startswith("."):
+            continue
+        raw = _read_json(p)
+        if not raw:
+            continue
+        wname = raw.get("worker_name")
+        state = str(raw.get("state") or "").strip().lower()
+        if not isinstance(wname, str) or not _RUN_NAME_RE.match(wname) or wname.startswith(".") or state not in _WORKER_STATES:
+            continue
+        rec = dict(raw)
+        rec["state"] = state
+        recv = float(rec.get("received_at") or 0.0) if _is_finite(rec.get("received_at")) else 0.0
+        age_s = max(0.0, now_ts - recv) if recv > 0 else 0.0
+        stale = (state in _WORKER_ACTIVE_STATES) and (age_s > _WORKER_STALE_S)
+        rec["stale"] = stale
+        rec["age_s"] = round(age_s, 1)
+        out.append(rec)
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, float]:
+        st = str(item.get("state") or "")
+        stale = bool(item.get("stale"))
+        if stale:
+            prio = 3
+        else:
+            prio = {"running": 0, "waiting_gpu": 1, "yielded": 2, "failed": 4, "stopped": 5, "completed": 6}.get(st, 7)
+        recv = float(item.get("received_at") or 0.0) if _is_finite(item.get("received_at")) else 0.0
+        return (prio, -recv)
+
+    out.sort(key=_sort_key)
+    return out[: max(1, int(limit))]
+
+
+def _render_side_workers_section(
+    data_dir: Path,
+    workers: list[dict[str, Any]],
+    running_evals: list[dict[str, Any]],
+    view_qs: str,
+) -> str:
+    if not workers and not running_evals:
+        return ""
+    n_run = sum(1 for w in workers if w.get("state") == "running" and not w.get("stale"))
+    n_wait = sum(1 for w in workers if w.get("state") == "waiting_gpu" and not w.get("stale"))
+    n_done = sum(1 for w in workers if w.get("state") == "completed")
+    n_stale = sum(1 for w in workers if w.get("stale"))
+    fresh_evals = [ev for ev in running_evals if not ev.get("stale")]
+    stale_evals = [ev for ev in running_evals if ev.get("stale")]
+
+    summary_pills: list[str] = []
+    if n_run:
+        summary_pills.append(f'<span class="pill p-run">运行中 {n_run}</span>')
+    if n_wait:
+        summary_pills.append(f'<span class="pill p-wait">排队中 {n_wait}</span>')
+    if fresh_evals:
+        summary_pills.append(f'<span class="pill p-eval">正在评估 {len(fresh_evals)}</span>')
+    if stale_evals:
+        summary_pills.append(f'<span class="pill p-warn">评估待确认 {len(stale_evals)}</span>')
+    if n_stale:
+        summary_pills.append(f'<span class="pill p-warn">心跳超时 {n_stale}</span>')
+    if n_done:
+        summary_pills.append(f'<span class="pill p-done">已完成 {n_done}</span>')
+
+    active_eval_html = ""
+    if running_evals:
+        ev_chips: list[str] = []
+        for ev in running_evals:
+            rname = str(ev["run_name"])
+            step_lbl = f"step {ev['step']}" if ev.get("step") is not None else str(ev["name"])
+            pend_n = ev.get("pending_n")
+            pend_txt = f"剩 {int(pend_n)} 项" if pend_n is not None else "待定"
+            is_stale_ev = bool(ev.get("stale"))
+            chip_cls = "sw-ev-chip sw-ev-stale" if is_stale_ev else "sw-ev-chip"
+            stale_suffix = " · 已超时待确认" if is_stale_ev else ""
+            ev_href = _evals_page_href(rname, view_qs, data_dir=data_dir)
+            ev_chips.append(
+                f'<a class="{chip_cls}" href="{html.escape(ev_href)}">'
+                f'{html.escape(rname)} · <b>{html.escape(step_lbl)}</b> ({html.escape(pend_txt)}{stale_suffix})</a>'
+            )
+        ev_lbl = "正在评估中：" if fresh_evals else "上次上报运行中（待确认）："
+        active_eval_html = (
+            f'<div class="sw-evals-bar"><span class="sw-ev-lbl">{ev_lbl}</span>'
+            f'{"".join(ev_chips)}</div>'
+        )
+
+    table_html = ""
+    if workers:
+        tr_list: list[str] = []
+        for w in workers:
+            wname = str(w["worker_name"])
+            st = str(w.get("state") or "waiting_gpu")
+            stale = bool(w.get("stale"))
+            n_gpus = _safe_int(w.get("n_gpus"), 1)
+            gpus_raw = w.get("gpus") if isinstance(w.get("gpus"), list) else []
+            gpu_ids = [int(g) for g in gpus_raw if isinstance(g, int) and not isinstance(g, bool)]
+            gpu_str = f"{n_gpus} 卡 · GPU {gpu_ids}" if gpu_ids else f"{n_gpus} 卡 · 等待分配"
+            if stale:
+                pill_cls, pill_txt = "p-warn", "STALE"
+            else:
+                pill_cls, pill_txt = {
+                    "running": ("p-run", "RUNNING"),
+                    "waiting_gpu": ("p-wait", "WAITING GPU"),
+                    "yielded": ("p-warn", "YIELDED"),
+                    "completed": ("p-done", "COMPLETED"),
+                    "failed": ("p-halt", "FAILED"),
+                    "stopped": ("p-data", "STOPPED"),
+                }.get(st, ("p-data", st.upper()))
+            detail = str(w.get("detail") or "")
+            reason = str(w.get("reason") or "")
+            note = f"{detail} · {reason}" if (detail and reason) else (detail or reason or "-")
+            target = w.get("target_run")
+            if isinstance(target, str) and _RUN_NAME_RE.match(target) and not target.startswith(".") and _run_exists(data_dir, target):
+                t_href = (
+                    _evals_page_href(target, view_qs, data_dir=data_dir)
+                    if w.get("kind") == "eval"
+                    else f"/runs/{urllib.parse.quote(target, safe='')}.html{view_qs}"
+                )
+                target_html = f'<a class="sw-link" href="{html.escape(t_href)}">{html.escape(target)}</a>'
+            elif isinstance(target, str) and target:
+                target_html = f'<span class="sw-muted">{html.escape(target)}</span>'
+            else:
+                target_html = '<span class="sw-muted">-</span>'
+            updated = html.escape(str(w.get("updated_at_cn") or "-"))
+            tr_list.append(
+                f"<tr>"
+                f"<td><b>{html.escape(wname)}</b></td>"
+                f'<td><span class="pill {pill_cls}">{html.escape(pill_txt)}</span></td>'
+                f"<td>{html.escape(gpu_str)}</td>"
+                f'<td class="sw-detail">{html.escape(note)}</td>'
+                f"<td>{target_html}</td>"
+                f'<td class="sw-ts">{updated}</td>'
+                f"</tr>"
+            )
+        table_html = (
+            '<div class="sw-tbl-wrap"><table class="sw-tbl">'
+            "<thead><tr><th>任务名</th><th>状态</th><th>显卡</th><th>说明</th><th>关联任务</th><th>更新时间</th></tr></thead>"
+            f'<tbody>{"".join(tr_list)}</tbody></table></div>'
+        )
+
+    return (
+        f'<section class="sw-panel">'
+        f'<div class="sw-hd">'
+        f'<div class="sw-title"><h2>Node01 副任务队列</h2><span class="sw-sub">评估分片 / 对照 / 消融实时状态</span></div>'
+        f'<span class="pills">{"".join(summary_pills)}</span>'
+        f"</div>"
+        f"{active_eval_html}{table_html}"
+        f"</section>"
+    )
+
+
 def _render_index(data_dir: Path, view_qs: str) -> bytes:
     rows = []
     for meta_path in sorted(data_dir.glob("*.json")):
@@ -2858,6 +3171,7 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
     rows.sort(key=lambda r: float(r.get("received_at") or r.get("updated_at") or 0.0), reverse=True)
 
     cards = []
+    running_evals_global: list[dict[str, Any]] = []
     for r in rows:
         name = str(r.get("run_name", "unknown"))
         if not _RUN_NAME_RE.match(name) or name.startswith("."):
@@ -2938,6 +3252,29 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
             eval_recs = []
         if eval_recs:
             badges += f'<span class="pill p-eval">evals ({len(eval_recs)})</span>'
+            now_idx = time.time()
+            active_run_evals = [rec for rec in eval_recs if rec.get("status") == "running"]
+            fresh_run_evals: list[dict[str, Any]] = []
+            stale_run_evals: list[dict[str, Any]] = []
+            for rec in active_run_evals:
+                mtime = float(rec.get("mtime") or 0.0)
+                is_stale_ev = mtime > 0.0 and (now_idx - mtime) > _EVAL_RUNNING_STALE_S
+                pend_val = rec.get("pending_count")
+                if pend_val is None and int(rec.get("total_subtasks") or 0) > 0:
+                    pend_val = max(0, int(rec.get("total_subtasks") or 0) - int(rec.get("completed_count") or 0))
+                ev_item = {
+                    "run_name": name,
+                    "name": rec.get("name"),
+                    "step": rec.get("step"),
+                    "pending_n": pend_val,
+                    "stale": is_stale_ev,
+                }
+                running_evals_global.append(ev_item)
+                (stale_run_evals if is_stale_ev else fresh_run_evals).append(ev_item)
+            if fresh_run_evals:
+                badges += f'<span class="pill p-run">正在评估 ({len(fresh_run_evals)})</span>'
+            if stale_run_evals:
+                badges += f'<span class="pill p-warn">评估待确认 ({len(stale_run_evals)})</span>'
             latest_ev = next((rec for rec in reversed(eval_recs) if rec.get("status") == "complete"), eval_recs[-1])
             ev_step = f"step {latest_ev['step']}" if latest_ev.get("step") is not None else str(latest_ev["name"])
             ev_bits: list[str] = []
@@ -2946,7 +3283,24 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
             if _is_finite(latest_ev.get("r3_vs_l575")):
                 ev_bits.append(f"R3 {float(latest_ev['r3_vs_l575']):+.2f}")
             ev_detail = f" ({', '.join(ev_bits)})" if ev_bits else ""
-            eval_stat_html = f" | Eval <b>{html.escape(ev_step)}{html.escape(ev_detail)}</b>"
+            running_note = ""
+            if fresh_run_evals:
+                r_parts = []
+                for ev in fresh_run_evals[:3]:
+                    lbl = f"step {ev['step']}" if ev.get("step") is not None else str(ev["name"])
+                    pn = f"剩{int(ev['pending_n'])}" if ev.get("pending_n") is not None else "待定"
+                    r_parts.append(f"{lbl}({pn})")
+                running_note = f" · 在考 {', '.join(r_parts)}"
+            elif stale_run_evals:
+                r_parts = [
+                    f"step {ev['step']}" if ev.get("step") is not None else str(ev["name"])
+                    for ev in stale_run_evals[:3]
+                ]
+                running_note = f" · 待确认 {', '.join(r_parts)}"
+            eval_stat_html = (
+                f" | Eval <b>{html.escape(ev_step)}{html.escape(ev_detail)}</b>"
+                f"{html.escape(running_note)}"
+            )
             evals_href = _evals_page_href(name, view_qs, data_dir=data_dir)
             eval_link_html = f'<a class="act-btn act-eval" href="{html.escape(evals_href)}">R1/R2/R3 评估</a>'
 
@@ -2966,6 +3320,8 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
             f'</div></div>'
         )
 
+    workers = _load_side_workers(data_dir)
+    workers_html = _render_side_workers_section(data_dir, workers, running_evals_global, view_qs)
     body_html = "".join(cards) if cards else '<div class="empty">No runs uploaded yet.</div>'
     page = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2975,6 +3331,25 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
   body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f141e; color:#e5e7eb; }}
   .wrap {{ max-width:960px; margin:0 auto; padding:20px 16px; }}
   h1 {{ font-size:20px; margin:0 0 14px 0; }}
+  .sw-panel {{ background:#131b2b; border:1px solid #26354d; border-radius:10px; padding:12px 14px; margin-bottom:14px; }}
+  .sw-hd {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; }}
+  .sw-title {{ display:flex; flex-wrap:wrap; align-items:baseline; gap:8px; }}
+  .sw-title h2 {{ font-size:14px; margin:0; color:#f8fafc; }}
+  .sw-sub {{ font-size:11.5px; color:#7dd3fc; }}
+  .sw-evals-bar {{ display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:8px; font-size:12px; }}
+  .sw-ev-lbl {{ color:#94a3b8; font-weight:600; }}
+  .sw-ev-chip {{ display:inline-block; padding:2px 8px; border-radius:6px; background:#123326; border:1px solid #1e5c42; color:#86efac; text-decoration:none; font-size:11.5px; }}
+  .sw-ev-chip:hover {{ border-color:#4ade80; color:#dcfce7; }}
+  .sw-ev-chip.sw-ev-stale {{ background:#3b2a10; border-color:#92400e; color:#fcd34d; }}
+  .sw-tbl-wrap {{ overflow-x:auto; }}
+  .sw-tbl {{ width:100%; border-collapse:collapse; font-size:12px; color:#cbd5e1; }}
+  .sw-tbl th, .sw-tbl td {{ padding:6px 8px; text-align:left; border-top:1px solid #202a3d; white-space:nowrap; }}
+  .sw-tbl thead th {{ border-top:none; color:#94a3b8; font-size:11px; font-weight:700; }}
+  .sw-tbl td.sw-detail {{ white-space:normal; min-width:160px; color:#dbeafe; }}
+  .sw-link {{ color:#38bdf8; text-decoration:none; font-weight:600; }}
+  .sw-link:hover {{ text-decoration:underline; }}
+  .sw-muted {{ color:#64748b; }}
+  .sw-ts {{ font-size:11px; color:#94a3b8; }}
   .row {{ display:block; background:#161d2b; border:1px solid #242c3c; border-radius:10px; padding:14px; margin-bottom:10px; color:inherit; }}
   .row:hover {{ border-color:#38bdf8; }}
   .hd {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }}
@@ -3004,7 +3379,7 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
   .empty {{ padding:40px; text-align:center; color:#64748b; background:#161d2b; border-radius:10px; }}
   .idx-sub {{ font-size:12px; color:#93c5fd; margin:-8px 0 14px 0; }}
   {_GLOSSARY_CSS}
-</style></head><body><div class="wrap"><h1>AutoTavern RL Training Runs</h1><div class="idx-sub">训练与评估总览 · 陌生缩写可随时点击右下角「📖 指标白话解说」对照查看</div>{body_html}</div>{_render_glossary_widget()}</body></html>"""
+</style></head><body><div class="wrap"><h1>AutoTavern RL Training Runs</h1><div class="idx-sub">训练与评估总览 · 陌生缩写可随时点击右下角「📖 指标白话解说」对照查看</div>{workers_html}{body_html}</div>{_render_glossary_widget()}</body></html>"""
     return page.encode("utf-8")
 
 
@@ -3278,6 +3653,13 @@ def make_handler(
             if parsed.path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, _render_index(data_dir, view_qs), "text/html; charset=utf-8")
                 return
+            if parsed.path == "/api/workers":
+                self._send(
+                    HTTPStatus.OK,
+                    json.dumps({"workers": _load_side_workers(data_dir)}, ensure_ascii=False, indent=2).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                )
+                return
             if parsed.path == "/api/runs":
                 runs_out = []
                 for meta_path in sorted(data_dir.glob("*.json")):
@@ -3417,7 +3799,7 @@ def make_handler(
 
         def do_POST(self) -> None:
             parsed = urlparse_compat(self.path)
-            if parsed.path not in ("/upload", "/upload_eval", "/upload_chunk", "/upload_commit"):
+            if parsed.path not in ("/upload", "/upload_eval", "/upload_worker", "/upload_chunk", "/upload_commit"):
                 self._send(HTTPStatus.NOT_FOUND, b"Not found\n")
                 return
             if not self._check_upload_auth():
@@ -3443,6 +3825,26 @@ def make_handler(
                 self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, b"Payload too large or empty\n")
                 return
             raw = self.rfile.read(length)
+            if parsed.path == "/upload_worker":
+                try:
+                    wbody = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    self._send(HTTPStatus.BAD_REQUEST, b"Invalid JSON payload\n")
+                    return
+                rec, err = _validate_worker_payload(wbody)
+                if rec is None:
+                    self._send(HTTPStatus.BAD_REQUEST, f"{err}\n".encode("utf-8"))
+                    return
+                wdir = data_dir / "workers"
+                wdir.mkdir(parents=True, exist_ok=True)
+                with lock:
+                    now_write = time.time()
+                    rec["received_at"] = now_write
+                    rec["updated_at_cn"] = _format_ts_cn(now_write)
+                    _atomic_write_json(wdir / f"{rec['worker_name']}.json", rec)
+                    _prune_side_workers(wdir, max_files=_MAX_WORKER_FILES, now=now_write, keep_name=rec["worker_name"])
+                self._send(HTTPStatus.OK, b'{"ok":true}\n', "application/json")
+                return
             try:
                 body = json.loads(raw.decode("utf-8"))
                 run_name = str(body["run_name"])

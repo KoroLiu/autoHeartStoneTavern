@@ -44,6 +44,7 @@ mkdir -p "$WORK_DIR"
 CMD_ARR=(
   "$PY" -m autotavern_rl.lab_guard
   --side-worker
+  --worker-name "$SESSION"
   --n-gpus "$N_GPUS"
   --cmd "$SIDE_CMD"
   --state-file "$STATE_FILE"
