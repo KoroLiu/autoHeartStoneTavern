@@ -81,7 +81,524 @@ _EVAL_PROGRESS_CSS = """
   .eval-st-complete { background:#14532d; color:#bbf7d0; }
   .eval-st-running { background:#1e3a5f; color:#7dd3fc; }
   .eval-st-partial { background:#422006; color:#fcd34d; }
+  .cn-sec-sub { font-size:12px; color:#7dd3fc; font-weight:500; }
+  .cn-lbl { display:inline-block; margin-left:4px; color:#7dd3fc; font-weight:500; text-transform:none; font-size:11px; }
+  .th-cn { display:block; font-size:10px; font-weight:500; color:#7dd3fc; text-transform:none; margin-top:2px; letter-spacing:0; }
+  .chart-hint { font-size:11.5px; line-height:1.45; color:#93c5fd; background:#101828; border-left:2px solid #38bdf8; border-radius:4px; padding:5px 8px; margin:2px 0 8px 0; }
+  body.hints-hidden .chart-hint { display:none; }
 """
+
+_GLOSSARY_CSS = """
+  .wrap { transition: margin-right 0.2s ease; }
+  .card-title-row { display:inline-flex; align-items:center; gap:2px; }
+  .help-dot { display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px; margin-left:5px; border-radius:50%; border:1px solid #355078; background:#162338; color:#7dd3fc; font-size:10px; font-weight:700; line-height:1; cursor:pointer; vertical-align:middle; padding:0; text-transform:none; }
+  .help-dot:hover, .help-dot:focus { background:#1e3a5f; border-color:#38bdf8; color:#f0f9ff; outline:none; }
+  .glossary-fab { position:fixed; right:18px; bottom:18px; z-index:960; display:inline-flex; align-items:center; gap:6px; padding:9px 14px; border-radius:999px; border:1px solid #38bdf8; background:#132a42; color:#e0f2fe; font-size:13px; font-weight:700; cursor:pointer; box-shadow:0 8px 24px rgba(0,0,0,0.45); transition:transform 0.15s ease, background 0.15s ease; }
+  .glossary-fab:hover { background:#1b3b5c; transform:translateY(-1px); }
+  .glossary-backdrop { display:none; position:fixed; inset:0; background:rgba(7,11,18,0.52); z-index:970; }
+  body.glossary-open .glossary-backdrop { display:block; }
+  .glossary-drawer { position:fixed; top:0; right:0; bottom:0; width:380px; max-width:92vw; background:#111826; border-left:1px solid #2b3a54; z-index:980; display:flex; flex-direction:column; transform:translateX(100%); transition:transform 0.2s ease; box-shadow:-10px 0 32px rgba(0,0,0,0.5); }
+  body.glossary-open .glossary-drawer { transform:translateX(0); }
+  @media (min-width: 1420px) {
+    body.glossary-open .glossary-backdrop { display:none; }
+    body.glossary-open .wrap { margin-right:396px; }
+  }
+  .gl-hd { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:12px 14px; border-bottom:1px solid #243044; background:#151f30; }
+  .gl-hd h2 { font-size:15px; margin:0; color:#f8fafc; }
+  .gl-close { border:1px solid #334155; background:#1e293b; color:#cbd5e1; border-radius:7px; padding:3px 9px; font-size:12px; cursor:pointer; }
+  .gl-close:hover { border-color:#38bdf8; color:#f8fafc; }
+  .gl-tools { padding:10px 14px; border-bottom:1px solid #202a3c; display:flex; flex-direction:column; gap:8px; background:#121a28; }
+  .gl-search { width:100%; box-sizing:border-box; padding:7px 10px; border-radius:7px; border:1px solid #2c3b55; background:#0d131f; color:#e5e7eb; font-size:12px; }
+  .gl-search:focus { outline:none; border-color:#38bdf8; }
+  .gl-toggle { display:flex; align-items:center; gap:6px; font-size:11.5px; color:#cbd5e1; cursor:pointer; user-select:none; }
+  .gl-body { flex:1; overflow-y:auto; padding:12px 14px 28px 14px; }
+  .gl-cheat { background:#112438; border:1px solid #234b72; border-radius:9px; padding:10px 11px; margin-bottom:12px; }
+  .gl-cheat h3 { font-size:12.5px; margin:0 0 6px 0; color:#7dd3fc; }
+  .gl-cheat ol { margin:0; padding-left:17px; font-size:11.5px; line-height:1.55; color:#dbeafe; }
+  .gl-cheat li { margin-bottom:3px; }
+  .gl-group-hd { font-size:11.5px; font-weight:700; color:#94a3b8; margin:12px 0 6px 0; padding-bottom:4px; border-bottom:1px solid #202a3c; letter-spacing:0.3px; }
+  .gl-item { background:#161e2e; border:1px solid #243044; border-radius:8px; padding:8px 10px; margin-bottom:7px; transition:border-color 0.2s ease, background 0.2s ease; }
+  .gl-item.gl-hi { border-color:#38bdf8; background:#16283f; }
+  .gl-item-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; margin-bottom:4px; }
+  .gl-term { font-size:12.5px; font-weight:700; color:#f8fafc; }
+  .gl-term .gl-cn { color:#7dd3fc; font-weight:600; margin-left:4px; }
+  .gl-dir { display:inline-block; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:700; }
+  .gl-dir-low { background:#143828; color:#4ade80; }
+  .gl-dir-high { background:#132a3e; color:#7dd3fc; }
+  .gl-dir-mid { background:#3b2a10; color:#fbbf24; }
+  .gl-dir-info { background:#242c3c; color:#cbd5e1; }
+  .gl-desc { font-size:11.5px; line-height:1.52; color:#cbd5e1; margin:0; }
+  .gl-pop { display:none; position:fixed; z-index:995; width:310px; max-width:90vw; background:#111a2a; border:1px solid #38bdf8; border-radius:10px; padding:10px 12px; box-shadow:0 12px 30px rgba(0,0,0,0.55); }
+  .gl-pop.open { display:block; }
+  .gl-pop-hd { display:flex; align-items:flex-start; justify-content:space-between; gap:8px; margin-bottom:6px; }
+  .gl-pop-title { font-size:12.5px; font-weight:700; color:#f8fafc; }
+  .gl-pop-x { background:none; border:none; color:#94a3b8; font-size:14px; cursor:pointer; padding:0 2px; line-height:1; }
+  .gl-pop-x:hover { color:#f8fafc; }
+  .gl-pop-body { font-size:12px; line-height:1.55; color:#cbd5e1; margin-bottom:8px; }
+  .gl-pop-more { font-size:11.5px; font-weight:600; color:#7dd3fc; background:#162a42; border:1px solid #2b4e74; border-radius:6px; padding:4px 8px; cursor:pointer; }
+  .gl-pop-more:hover { border-color:#38bdf8; color:#f0f9ff; }
+"""
+
+# Bilingual metric glossary (kept strictly free of forbidden legacy test strings)
+_GLOSSARY_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str, str, str], ...]], ...] = (
+    (
+        "一、外部三把考官尺子（R1 / R2 / R3）",
+        (
+            (
+                "r1_overview",
+                "R1 Ladder",
+                "第一把尺子：1打7 实战平均名次",
+                "low",
+                "把当前模型放进 8 人酒馆局，其余 7 席来自离线构建的 5 档难度对手库（每项打 512 局）。1.0 = 局局吃鸡，4.5 = 中游，8.0 = 局局速八，数值越低越强。",
+            ),
+            (
+                "r1_tiers",
+                "T0 ～ T4",
+                "R1 五档对手难度",
+                "low",
+                "T0 最弱（纯规则电脑）、T1 偏弱、T2 中等、T3 强档（核心主战尺子，起跑线 L-600 为 3.68）、T4 地狱档（超高战力抗压极限，L-600 为 6.39）。各档平均名次都是越低越好。",
+            ),
+            (
+                "sample_greedy",
+                "s / g（sample / greedy）",
+                "两种出牌模式",
+                "info",
+                "s = sample（按模型输出的概率分布抽签出牌，偏探索）；g = greedy（每步永远选概率最高的最稳走法，偏实战极限发挥）。同档下通常 g 比 s 更低（更强）。",
+            ),
+            (
+                "r2_tavernbench",
+                "R2 TavernBench",
+                "第二把尺子：288 道残局笔试",
+                "high",
+                "原论文配套的 288 道固定残局考题，分决策总准确率（decision_acc）、80 道直接选牌题（Policy-Map）与局面估值排序题（value_rank）。百分比越高越强。",
+            ),
+            (
+                "policy_map",
+                "Policy-Map (PM)",
+                "直接选牌 80 题（核心防退化红线）",
+                "high",
+                "TavernBench 里最直接考察「看到局面能不能立刻选出正确买卖/站位操作」的 80 道题。绿虚线 25%（20/80）是安全底线，越高越好。",
+            ),
+            (
+                "r3_openskill",
+                "R3 OpenSkill (μ−3σ)",
+                "第三把尺子：8 人多模型天梯",
+                "high",
+                "让候选模型与固定参考模型同桌混打 256 桌，用 OpenSkill 计算实力均值 μ 与不确定度 σ；保底战力 = μ−3σ（conservative）。vs L-575 > 0 说明打赢留出考官，高于 +2.68 说明超过起跑线 L-600。",
+            ),
+            (
+                "parity",
+                "Parity (0.0 / 50%)",
+                "五五开基准线",
+                "info",
+                "胜率图里的 50% 虚线或天梯差里的 0.0 虚线，代表「打成平手」。曲线稳稳站在这条虚线之上就是真正赢过对手。",
+            ),
+        ),
+    ),
+    (
+        "二、自博弈与参考模型代号",
+        (
+            (
+                "pfsp",
+                "PFSP 自博弈池",
+                "优先虚拟自博弈",
+                "high",
+                "训练时从历史存档池动态挑对手陪练（优先多打难缠的历史版本，同时抽一定比例复习旧版本防遗忘）。对手会同步变强，因此要看对固定起跑线的胜率是否上涨。",
+            ),
+            (
+                "pfsp_winrate",
+                "PFSP vs init / pool_mean / pool_min",
+                "内战对历史池胜率",
+                "high",
+                "vs init = 打第一阶段起跑线 L-600 的直接胜率（持续高于 50% 说明一直在甩开旧自己）；pool_mean = 打池内所有历史存档的平均胜率；pool_min = 打最难打的那个历史版本的胜率。",
+            ),
+            (
+                "l600_l575",
+                "L-600 / L-575 (HELD_OUT)",
+                "起跑线与留出考官",
+                "info",
+                "L-600 是第一阶段 18M 大模型第 600 轮权重（本阶段热启起跑线）；L-575 是第 575 轮权重，永不进入训练对手池（HELD_OUT = 留出考官），专门防止模型针对池内对手背题作弊。",
+            ),
+        ),
+    ),
+    (
+        "三、训练过程体检指标",
+        (
+            (
+                "iteration_elapsed",
+                "Iteration / Elapsed",
+                "训练轮次与总耗时",
+                "info",
+                "Iteration = 已完成的 PPO 梯度更新轮数（本配置每轮吃 65,536 个对齐决策步）；dec = 累计训练决策步总数；Elapsed = 总墙钟耗时及卡数/数值精度（fp32）。",
+            ),
+            (
+                "avg_placement",
+                "Avg Placement",
+                "训练桌平均名次",
+                "low",
+                "当前训练桌里模型拿到的平均名次（1～8 名，越低越好）。注意：在 PFSP 自博弈里因为对手也在同步变强，这条线横在 3.2～3.5 附近是完全正常的，看实力请看上方外部考官与 PFSP 胜率。",
+            ),
+            (
+                "top4_top1",
+                "Top-4 / Top-1 Rate",
+                "前四上分率 / 吃鸡率",
+                "high",
+                "Top-4 = 训练局进前四名（酒馆战棋算上分）的比例；Top-1 = 拿第一名（吃鸡）的比例。越高越好；自博弈模式下前四率稳在 65%～75% 属健康区间。",
+            ),
+            (
+                "explained_var",
+                "Explained Var (EV) & p_acc",
+                "裁判准度与名次预测准确率",
+                "high",
+                "EV = 价值网络（Critic 裁判）预测终局得分的解释方差（健康 0.55～0.85；跌破 0.40 说明裁判估不准了）；p_acc = 辅助头直接猜中 1～8 名确切名次的准确率。",
+            ),
+            (
+                "norm_entropy",
+                "Norm Entropy / Entropy",
+                "归一化策略熵（探索多样性）",
+                "mid",
+                "衡量出牌随机度：0 = 彻底死板只认一个动作，1 = 闭眼瞎点。健康区间 0.15～0.35；跌破 0.12 红线说明策略早熟僵化、不肯探索新打法。",
+            ),
+            (
+                "approx_kl",
+                "Approx KL (x100)",
+                "单轮策略更新步幅",
+                "mid",
+                "衡量每一轮参数更新让策略分布偏离旧策略多远（图里乘了 100 方便看）。健康约 0.2～2.0（原始值 0.002～0.02）；飙太高说明步子迈太大，容易触发 KL 熔断保护。",
+            ),
+            (
+                "dec_per_game",
+                "Dec / Game",
+                "平均每局决策步数",
+                "mid",
+                "一局酒馆战棋平均点多少下操作，正常为 250～380。若飙破 600 虚线说明 AI 卡在免费挪位置/刷新死循环里，连续 3 轮超 1500 会自动熔断急停。",
+            ),
+            (
+                "action_breakdown",
+                "Tavern Action Breakdown",
+                "酒馆操作占比拆解",
+                "info",
+                "8 类动作占总决策比例：Play/Mag（打手牌/磁力）、Buy（买牌）、Move（调站位）、EndTurn（结束回合）、Refresh（刷新商店）、Freeze（冻结）、Sell（卖牌）、Upgrade（升本）。",
+            ),
+            (
+                "throughput_timing",
+                "Throughput (dec/s) & Timing",
+                "吞吐速度与单轮耗时拆解",
+                "high",
+                "dec/s（fps）= 每秒处理的决策步数（越高越快）；total_s = 每轮总秒数 = rollout_s（多局采样 + 对手推理）+ update_s（GPU 反向传播更新）。",
+            ),
+        ),
+    ),
+    (
+        "四、显卡与系统监控（GPU Monitor）",
+        (
+            (
+                "gpu_monitor",
+                "Util / VRAM / Power / Temp",
+                "显卡利用率、显存、功耗与温度",
+                "info",
+                "只统计本任务占用的物理显卡：Util = 算力利用率（同步 PPO 在采样和更新间交替，10 秒波形呈 20%～100% 锯齿波完全正常）；VRAM = 已用/总显存；Power = 实时功耗（W）；Temp = 核心温度（<72°C 凉爽，>82°C 偏热）。",
+            ),
+        ),
+    ),
+)
+
+_GLOSSARY_DIR_META: dict[str, tuple[str, str]] = {
+    "low": ("越低越好 ↓", "gl-dir-low"),
+    "high": ("越高越好 ↑", "gl-dir-high"),
+    "mid": ("适中健康", "gl-dir-mid"),
+    "info": ("概念说明", "gl-dir-info"),
+}
+
+
+def _help_dot(gkey: str, label: str = "查看白话解释") -> str:
+    return (
+        f'<button type="button" class="help-dot" data-gkey="{html.escape(gkey)}" '
+        f'title="{html.escape(label)}" aria-label="{html.escape(label)}">?</button>'
+    )
+
+
+def _render_glossary_widget() -> str:
+    """Render floating toggle button, right-hand side glossary drawer, popover, and legacy DOM annotator."""
+    groups_html: list[str] = []
+    entries_js_map: dict[str, dict[str, str]] = {}
+    for group_title, items in _GLOSSARY_GROUPS:
+        cards: list[str] = []
+        for gkey, term, cn, dir_code, desc in items:
+            dir_lbl, dir_cls = _GLOSSARY_DIR_META.get(dir_code, ("概念说明", "gl-dir-info"))
+            search_blob = f"{term} {cn} {desc}".lower()
+            entries_js_map[gkey] = {
+                "term": term,
+                "cn": cn,
+                "dir": dir_lbl,
+                "dirCls": dir_cls,
+                "desc": desc,
+            }
+            cards.append(
+                f'<div class="gl-item" data-gkey="{html.escape(gkey)}" data-search="{html.escape(search_blob)}">'
+                f'<div class="gl-item-top">'
+                f'<span class="gl-term">{html.escape(term)}<span class="gl-cn">{html.escape(cn)}</span></span>'
+                f'<span class="gl-dir {dir_cls}">{html.escape(dir_lbl)}</span>'
+                f'</div>'
+                f'<p class="gl-desc">{html.escape(desc)}</p>'
+                f'</div>'
+            )
+        groups_html.append(
+            f'<div class="gl-group" data-group="{html.escape(group_title)}">'
+            f'<div class="gl-group-hd">{html.escape(group_title)}</div>'
+            f'{"".join(cards)}</div>'
+        )
+
+    entries_json = json.dumps(entries_js_map, ensure_ascii=False).replace("</", "<\\/")
+    script = f"""<script id="metric-glossary-script">
+(function(){{
+  var DATA = {entries_json};
+  var OPEN_KEY = "autotavern_glossary_open";
+  var HINT_KEY = "autotavern_glossary_hints";
+  var SCROLL_KEY = "autotavern_glossary_scroll";
+  var body = document.body;
+  var drawer = document.getElementById("metric-glossary-drawer");
+  var fab = document.getElementById("glossary-fab-btn");
+  var backdrop = document.getElementById("glossary-backdrop");
+  var closeBtn = document.getElementById("glossary-close-btn");
+  var searchInput = document.getElementById("glossary-search");
+  var hintsChk = document.getElementById("glossary-hints-chk");
+  var glBody = document.getElementById("glossary-body");
+  var pop = document.getElementById("metric-glossary-pop");
+  var popTitle = document.getElementById("gl-pop-title");
+  var popBody = document.getElementById("gl-pop-body");
+  var popMore = document.getElementById("gl-pop-more");
+  var popClose = document.getElementById("gl-pop-x");
+  var activePopKey = "";
+
+  function setDrawer(open) {{
+    body.classList.toggle("glossary-open", !!open);
+    if (fab) fab.textContent = open ? "✕ 收起解说" : "📖 指标白话解说";
+    try {{ localStorage.setItem(OPEN_KEY, open ? "1" : "0"); }} catch (e) {{}}
+  }}
+
+  function setHints(show) {{
+    body.classList.toggle("hints-hidden", !show);
+    if (hintsChk) hintsChk.checked = !!show;
+    try {{ localStorage.setItem(HINT_KEY, show ? "1" : "0"); }} catch (e) {{}}
+  }}
+
+  function closePop() {{
+    if (pop) pop.classList.remove("open");
+    activePopKey = "";
+  }}
+
+  function jumpToDrawerItem(key) {{
+    closePop();
+    setDrawer(true);
+    if (searchInput && searchInput.value) {{
+      searchInput.value = "";
+      filterGlossary("");
+    }}
+    if (!drawer) return;
+    var items = drawer.querySelectorAll(".gl-item");
+    for (var i = 0; i < items.length; i++) items[i].classList.remove("gl-hi");
+    var target = drawer.querySelector('.gl-item[data-gkey="' + key + '"]');
+    if (target) {{
+      target.classList.add("gl-hi");
+      target.scrollIntoView({{ behavior: "smooth", block: "center" }});
+    }}
+  }}
+
+  function showPop(key, anchorEl) {{
+    var info = DATA[key];
+    if (!info || !pop) {{ jumpToDrawerItem(key); return; }}
+    activePopKey = key;
+    popTitle.innerHTML = "";
+    var s1 = document.createElement("span");
+    s1.textContent = info.term + " · " + info.cn + " ";
+    var badge = document.createElement("span");
+    badge.className = "gl-dir " + info.dirCls;
+    badge.textContent = info.dir;
+    popTitle.appendChild(s1);
+    popTitle.appendChild(badge);
+    popBody.textContent = info.desc;
+    pop.classList.add("open");
+    var rect = anchorEl.getBoundingClientRect();
+    var pw = pop.offsetWidth || 310;
+    var ph = pop.offsetHeight || 140;
+    var left = Math.min(Math.max(12, rect.left - 12), window.innerWidth - pw - 12);
+    var top = rect.bottom + 8;
+    if (top + ph > window.innerHeight - 12) top = Math.max(12, rect.top - ph - 8);
+    pop.style.left = left + "px";
+    pop.style.top = top + "px";
+  }}
+
+  function filterGlossary(q) {{
+    var needle = (q || "").trim().toLowerCase();
+    if (!drawer) return;
+    var groups = drawer.querySelectorAll(".gl-group");
+    for (var g = 0; g < groups.length; g++) {{
+      var items = groups[g].querySelectorAll(".gl-item");
+      var shown = 0;
+      for (var i = 0; i < items.length; i++) {{
+        var hay = items[i].getAttribute("data-search") || "";
+        var ok = !needle || hay.indexOf(needle) !== -1;
+        items[i].style.display = ok ? "" : "none";
+        if (ok) shown++;
+      }}
+      groups[g].style.display = shown > 0 ? "" : "none";
+    }}
+  }}
+
+  // Progressively annotate legacy/pre-rendered KPI labels & charts with Chinese subtitles + ? buttons
+  function annotateLegacyElements() {{
+    var KPI_MAP = [
+      ["iteration", "训练轮次", "iteration_elapsed"],
+      ["elapsed", "已跑时长", "iteration_elapsed"],
+      ["avg placement", "训练名次↓", "avg_placement"],
+      ["top-4 rate", "前四率↑", "top4_top1"],
+      ["tavernbench", "残局考分↑", "r2_tavernbench"],
+      ["norm entropy", "多样性", "norm_entropy"],
+      ["explained var", "裁判准度↑", "explained_var"],
+      ["dec / game", "每局步数", "dec_per_game"]
+    ];
+    var kpis = document.querySelectorAll(".kpi .lbl");
+    for (var i = 0; i < kpis.length; i++) {{
+      var el = kpis[i];
+      if (el.getAttribute("data-cn-done") || el.querySelector(".help-dot")) continue;
+      var txt = (el.textContent || "").trim().toLowerCase();
+      for (var j = 0; j < KPI_MAP.length; j++) {{
+        if (txt.indexOf(KPI_MAP[j][0]) !== -1) {{
+          var sp = document.createElement("span");
+          sp.className = "cn-lbl";
+          sp.textContent = KPI_MAP[j][1];
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "help-dot";
+          btn.setAttribute("data-gkey", KPI_MAP[j][2]);
+          btn.title = "查看白话解释";
+          btn.textContent = "?";
+          el.appendChild(sp);
+          el.appendChild(btn);
+          el.setAttribute("data-cn-done", "1");
+          break;
+        }}
+      }}
+    }}
+
+    var CHART_MAP = [
+      ["avg placement", "avg_placement", "怎么看：训练桌平均名次（1.0=吃鸡，8.0=速八，越低越好）。自博弈时对手同步变强，保持 3.2～3.5 平线属正常，请看外部考官与 PFSP 胜率。"],
+      ["top-4 & top-1", "top4_top1", "怎么看：前四率（绿线，进前四算上分）与吃鸡率（黄线，拿第一），越高越好；自博弈模式前四率 65%～75% 属健康。"],
+      ["value explained variance", "explained_var", "怎么看：EV（紫线，裁判预测最终名次准度，健康 >0.55）；p_acc（橙线，直接猜中 1～8 名的准确率）。"],
+      ["normalized entropy", "norm_entropy", "怎么看：归一化策略熵（0=彻底死板，1=闭眼瞎点），健康 0.15～0.35；跌破 0.12 红线说明策略过早僵化。"],
+      ["tavern action breakdown", "action_breakdown", "怎么看：8 类出牌占比——Play/Mag(打牌/磁力)、Buy(买)、Move(挪位)、EndTurn(结束)、Refresh(刷)、Freeze(冻)、Sell(卖)、Upgrade(升本)。"],
+      ["tavernbench 30-task", "r2_tavernbench", "怎么看：训练中抽查的 30 道残局速测题准确率（越高越好）；未开速测时请直接看上方完整的 288 题 R2 考分。"],
+      ["policy entropy & approx kl", "approx_kl", "怎么看：粉线=原始策略熵；青线=单轮更新步幅（KL × 100），稳在 0.2～2.0 说明更新稳健，飙太高会触发熔断。"],
+      ["decisions / game", "dec_per_game", "怎么看：平均每局操作步数（正常 250～380）。飙破 600 虚线说明陷入免费动作死循环，超 1500 会急停。"],
+      ["throughput (dec/s)", "throughput_timing", "怎么看：训练吞吐速度（每秒决策步数 dec/s，越高越快）；随着历史快照池变大，推理开销会让速度略有下降。"],
+      ["iteration duration", "throughput_timing", "怎么看：每轮耗时拆解（秒）——白线=总耗时，蓝线=对局采样 rollout_s，红线=GPU 更新 update_s。"],
+      ["10s gpu utilization", "gpu_monitor", "怎么看：10 秒粒度显卡利用率曲线。同步 PPO 在「采样(约20%)」与「更新(95%～100%)」间交替，出现规律锯齿波完全正常。"],
+      ["occupied gpu utilization per iteration", "gpu_monitor", "怎么看：每轮占用显卡的平均/峰值算力利用率（%）。"],
+      ["occupied gpu vram", "gpu_monitor", "怎么看：每轮占用显卡的显存占用（GB），平稳不持续上涨说明无显存泄漏。"],
+      ["occupied gpu power", "gpu_monitor", "怎么看：每轮占用显卡的功耗（W），反映 GPU 实际做功强度。"],
+      ["occupied gpu temperature", "gpu_monitor", "怎么看：每轮占用显卡的核心温度（°C），低于 72°C 凉爽，超过 82°C 偏热。"]
+    ];
+    var cards = document.querySelectorAll(".card");
+    for (var c = 0; c < cards.length; c++) {{
+      var card = cards[c];
+      var h3 = card.querySelector("h3");
+      if (!h3) continue;
+      var htxt = (h3.textContent || "").trim().toLowerCase();
+      for (var m = 0; m < CHART_MAP.length; m++) {{
+        if (htxt.indexOf(CHART_MAP[m][0]) !== -1) {{
+          if (!h3.querySelector(".help-dot") && !(h3.parentNode && h3.parentNode.querySelector(".help-dot"))) {{
+            var b2 = document.createElement("button");
+            b2.type = "button";
+            b2.className = "help-dot";
+            b2.setAttribute("data-gkey", CHART_MAP[m][1]);
+            b2.title = "查看白话解释";
+            b2.textContent = "?";
+            h3.insertAdjacentElement("afterend", b2);
+          }}
+          if (!card.querySelector(".chart-hint")) {{
+            var hd = card.querySelector(".card-hd");
+            var hintDiv = document.createElement("div");
+            hintDiv.className = "chart-hint";
+            hintDiv.textContent = CHART_MAP[m][2];
+            if (hd && hd.parentNode === card) hd.insertAdjacentElement("afterend", hintDiv);
+            else h3.insertAdjacentElement("afterend", hintDiv);
+          }}
+          break;
+        }}
+      }}
+    }}
+  }}
+
+  if (fab) fab.addEventListener("click", function() {{ setDrawer(!body.classList.contains("glossary-open")); }});
+  if (closeBtn) closeBtn.addEventListener("click", function() {{ setDrawer(false); }});
+  if (backdrop) backdrop.addEventListener("click", function() {{ setDrawer(false); }});
+  if (searchInput) searchInput.addEventListener("input", function() {{ filterGlossary(this.value); }});
+  if (hintsChk) hintsChk.addEventListener("change", function() {{ setHints(this.checked); }});
+  if (popClose) popClose.addEventListener("click", closePop);
+  if (popMore) popMore.addEventListener("click", function() {{ if (activePopKey) jumpToDrawerItem(activePopKey); }});
+  if (glBody) {{
+    glBody.addEventListener("scroll", function() {{
+      try {{ sessionStorage.setItem(SCROLL_KEY, String(glBody.scrollTop)); }} catch (e) {{}}
+    }});
+  }}
+
+  document.addEventListener("click", function(ev) {{
+    var t = ev.target;
+    if (t && t.classList && t.classList.contains("help-dot")) {{
+      ev.stopPropagation();
+      var k = t.getAttribute("data-gkey") || "";
+      if (activePopKey === k && pop && pop.classList.contains("open")) {{ closePop(); return; }}
+      showPop(k, t);
+      return;
+    }}
+    if (pop && pop.classList.contains("open") && !pop.contains(t)) closePop();
+  }});
+
+  document.addEventListener("keydown", function(ev) {{
+    if (ev.key === "Escape") {{ closePop(); setDrawer(false); }}
+    else if (ev.key === "?" && (!document.activeElement || !/INPUT|TEXTAREA/.test(document.activeElement.tagName))) {{
+      setDrawer(!body.classList.contains("glossary-open"));
+    }}
+  }});
+
+  try {{
+    if (localStorage.getItem(OPEN_KEY) === "1") setDrawer(true);
+    if (localStorage.getItem(HINT_KEY) === "0") setHints(false);
+    var savedScroll = parseInt(sessionStorage.getItem(SCROLL_KEY) || "0", 10);
+    if (glBody && savedScroll > 0) glBody.scrollTop = savedScroll;
+  }} catch (e) {{}}
+
+  annotateLegacyElements();
+}})();
+</script>"""
+
+    return (
+        f'<button type="button" id="glossary-fab-btn" class="glossary-fab" title="打开或收起右侧指标白话解说（快捷键 ?）">📖 指标白话解说</button>'
+        f'<div id="glossary-backdrop" class="glossary-backdrop"></div>'
+        f'<aside id="metric-glossary-drawer" class="glossary-drawer" aria-label="看板指标白话解说">'
+        f'<div class="gl-hd"><h2>📖 看板指标白话解说</h2><button type="button" id="glossary-close-btn" class="gl-close">收起 ✕</button></div>'
+        f'<div class="gl-tools">'
+        f'<input id="glossary-search" class="gl-search" type="search" placeholder="搜缩写或英文：R1 / T3 / s / g / L-600 / EV / KL...">'
+        f'<label class="gl-toggle"><input id="glossary-hints-chk" type="checkbox" checked> 显示每张图下方的 1 行白话说明</label>'
+        f'</div>'
+        f'<div id="glossary-body" class="gl-body">'
+        f'<div class="gl-cheat"><h3>⚡ 一眼判断「模型变强没」4 条口诀</h3><ol>'
+        f'<li><b>R1 T3 / T4 名次越低越好</b>：1.0=吃鸡、8.0=速八；低于虚线即打赢起跑线 <code>L-600</code>。</li>'
+        f'<li><b>R2 笔试 &amp; Policy-Map 越高越好</b>：<code>Policy-Map</code> 须守住 25%（20/80）底线。</li>'
+        f'<li><b>R3 天梯差越高越好</b>：<code>&gt;0</code> 赢留出考官 <code>L-575</code>，<code>&gt;+2.68</code> 超过 <code>L-600</code>。</li>'
+        f'<li><b>自博弈名次平线正常</b>：对手同步变强，看 <b>PFSP 蓝线高于 50% 上涨</b> 才是真进步！</li>'
+        f'</ol></div>'
+        f'{"".join(groups_html)}'
+        f'</div>'
+        f'</aside>'
+        f'<div id="metric-glossary-pop" class="gl-pop" role="dialog" aria-label="指标说明">'
+        f'<div class="gl-pop-hd"><div id="gl-pop-title" class="gl-pop-title"></div><button type="button" id="gl-pop-x" class="gl-pop-x" aria-label="关闭">✕</button></div>'
+        f'<div id="gl-pop-body" class="gl-pop-body"></div>'
+        f'<button type="button" id="gl-pop-more" class="gl-pop-more">在右侧边栏查看全部 &rarr;</button>'
+        f'</div>'
+        f'{script}'
+    )
 
 _ACTION_CHART_SPECS: tuple[tuple[str, str, str], ...] = (
     ("play_mag", "Play/Mag", "#38bdf8"),
@@ -528,11 +1045,15 @@ def _svg_line_chart(
     unit: str = "",
     card_attr: str = "",
     empty_text: str = "Waiting for training iterations...",
+    hint: str = "",
+    help_key: str = "",
 ) -> str:
     width, height = 560, 220
     pad_l, pad_r, pad_t, pad_b = 52, 16, 20, 30
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
+    help_html = _help_dot(help_key) if help_key else ""
+    hint_html = f'<div class="chart-hint">{html.escape(hint)}</div>' if hint else ""
 
     all_refs: list[tuple[float, str, str]] = []
     if target_y is not None and _is_finite(target_y):
@@ -548,8 +1069,8 @@ def _svg_line_chart(
             all_ys.append(ry)
     if not finite_xs or not all_ys:
         return (
-            f'<div class="card"><h3>{html.escape(title)}</h3>'
-            f'<div class="empty">{html.escape(empty_text)}</div></div>'
+            f'<div class="card"{card_attr}><div class="card-hd"><span class="card-title-row"><h3>{html.escape(title)}</h3>{help_html}</span></div>'
+            f'{hint_html}<div class="empty">{html.escape(empty_text)}</div></div>'
         )
 
     lo = min(all_ys) if y_min is None else y_min
@@ -675,8 +1196,8 @@ def _svg_line_chart(
         f'{"".join(grid_svg)}{target_svg}{"".join(paths_svg)}</svg>'
     )
     return (
-        f'<div class="card"{card_attr}><div class="card-hd"><h3>{html.escape(title)}</h3>'
-        f'<div class="legend">{"".join(legend_parts)}</div></div>{svg}</div>'
+        f'<div class="card"{card_attr}><div class="card-hd"><span class="card-title-row"><h3>{html.escape(title)}</h3>{help_html}</span>'
+        f'<div class="legend">{"".join(legend_parts)}</div></div>{hint_html}{svg}</div>'
     )
 
 
@@ -1043,7 +1564,8 @@ def _render_gpu_monitor_section(
     return (
         f'<section id="gpu-monitor-section" class="gpu-section">'
         f'<div class="gpu-sec-hd">'
-        f'<div class="gpu-sec-title"><h2>Occupied GPU Monitor</h2>'
+        f'<div class="gpu-sec-title"><h2>Occupied GPU Monitor{_help_dot("gpu_monitor")}</h2>'
+        f'<span class="cn-sec-sub">本任务占用显卡实时监控</span>'
         f'<span class="gpu-badge">{len(task_gpu_ids)} GPUs: {html.escape(gpu_list_label)}</span></div>'
         f'<div class="gpu-sec-right">{host_html}{standalone_btn}</div>'
         f'</div>'
@@ -1384,6 +1906,8 @@ def _render_eval_progress_section(
                 val_fmt=".1f",
                 unit="%",
                 card_attr=' data-chart="pfsp-winrate"',
+                help_key="pfsp_winrate",
+                hint="怎么看：蓝线=打起跑线 L-600 胜率，绿线=打历史池均胜率，红线=打最难历史对手胜率。蓝线稳步高于 50% 虚线即稳定变强。",
             )
         )
 
@@ -1428,26 +1952,26 @@ def _render_eval_progress_section(
         )
 
         kpi_cards = [
-            f'<div class="eval-kpi"><div class="lbl">Latest Eval</div>'
+            f'<div class="eval-kpi"><div class="lbl">Latest Eval<span class="cn-lbl">最新考完存档</span>{_help_dot("r1_overview")}</div>'
             f'<div class="val">{html.escape(headline_step_lbl)}</div>'
             f'<div class="sub">{html.escape(latest_sub)}</div></div>',
-            f'<div class="eval-kpi"><div class="lbl">R1 T3 (Mid-High)</div>'
+            f'<div class="eval-kpi"><div class="lbl">R1 T3 (Mid-High)<span class="cn-lbl">强档名次↓</span>{_help_dot("r1_tiers")}</div>'
             f'<div class="val">{t3_s_str}</div>'
             f'<div class="sub">greedy {t3_g_str} · L-600 {_L600_REF_T3:.2f}</div></div>',
-            f'<div class="eval-kpi"><div class="lbl">R1 T4 (Hardest)</div>'
+            f'<div class="eval-kpi"><div class="lbl">R1 T4 (Hardest)<span class="cn-lbl">地狱档名次↓</span>{_help_dot("r1_tiers")}</div>'
             f'<div class="val">{t4_s_str}</div>'
             f'<div class="sub">greedy {t4_g_str} · L-600 {_L600_REF_T4:.2f}</div></div>',
-            f'<div class="eval-kpi"><div class="lbl">R2 TavernBench</div>'
+            f'<div class="eval-kpi"><div class="lbl">R2 TavernBench<span class="cn-lbl">288题笔试↑</span>{_help_dot("r2_tavernbench")}</div>'
             f'<div class="val">{r2_dec_str}</div>'
             f'<div class="sub">{html.escape(r2_pm_sub)}</div></div>',
-            f'<div class="eval-kpi"><div class="lbl">R3 vs L-575 (μ−3σ)</div>'
+            f'<div class="eval-kpi"><div class="lbl">R3 vs L-575 (μ−3σ)<span class="cn-lbl">天梯领先↑</span>{_help_dot("r3_openskill")}</div>'
             f'<div class="val {r3_cls}">{r3_str}</div>'
             f'<div class="sub">cand {r3_cand_str} · L-600 +{_L600_REF_R3:.2f}</div></div>',
         ]
         if latest_init_wr is not None:
             wr_cls = "pos" if latest_init_wr >= 0.5 else "neg"
             kpi_cards.append(
-                f'<div class="eval-kpi"><div class="lbl">PFSP vs init (L-600)</div>'
+                f'<div class="eval-kpi"><div class="lbl">PFSP vs init (L-600)<span class="cn-lbl">打起跑线胜率↑</span>{_help_dot("pfsp_winrate")}</div>'
                 f'<div class="val {wr_cls}">{latest_init_wr * 100:.1f}%</div>'
                 f'<div class="sub">pool min {pfsp_min[-1]:.1f}% · mean {pfsp_mean[-1]:.1f}%</div></div>'
             )
@@ -1486,6 +2010,8 @@ def _render_eval_progress_section(
                     ],
                     x_prefix="step ",
                     val_fmt=".2f",
+                    help_key="r1_overview",
+                    hint="怎么看：1打7 实战平均名次（1.0=吃鸡，8.0=速八），越低越好！T0 最弱→T4 最强；sample=抽签出牌，greedy=最稳出牌；低于虚线即打赢起跑线 L-600。",
                 )
             )
             r2_dec_s = [r["r2_dec"] * 100.0 if _is_finite(r.get("r2_dec")) else None for r in step_recs]
@@ -1509,6 +2035,8 @@ def _render_eval_progress_section(
                     val_fmt=".1f",
                     unit="%",
                     empty_text="Waiting for R2 TavernBench evaluations...",
+                    help_key="r2_tavernbench",
+                    hint="怎么看：288 道残局笔试准确率，越高越好！蓝线=总准确率，绿线=Policy-Map（80道直接选牌题，须稳在 25% 绿虚线上），紫线=局面估值排序题。",
                 )
             )
             charts_html.append(
@@ -1526,6 +2054,8 @@ def _render_eval_progress_section(
                     x_prefix="step ",
                     val_fmt=".2f",
                     empty_text="Waiting for R3 OpenSkill arena evaluations...",
+                    help_key="r3_openskill",
+                    hint="怎么看：8人多模型同桌天梯分，越高越好！绿线=保底战力领先留出考官 L-575 的差值（>0 即赢，高于黄虚线 +2.68 即超越起跑线 L-600）。",
                 )
             )
 
@@ -1576,13 +2106,28 @@ def _render_eval_progress_section(
                 f'<td><span class="eval-st {st_cls}">{html.escape(st)}</span></td>'
                 f"</tr>"
             )
-        t1_th = ("<th>T1 (s / g)</th>" if show_t1_g else "<th>T1 (s)</th>") if show_t1_col else ""
-        t2_th = "<th>T2 (s / g)</th>" if show_t2_g else "<th>T2 (s)</th>"
+        t1_th = (
+            '<th>T1 (s / g)<span class="th-cn">偏弱·抽/稳↓</span></th>'
+            if show_t1_g
+            else '<th>T1 (s)<span class="th-cn">偏弱·抽签↓</span></th>'
+        ) if show_t1_col else ""
+        t2_th = (
+            '<th>T2 (s / g)<span class="th-cn">中等·抽/稳↓</span></th>'
+            if show_t2_g
+            else '<th>T2 (s)<span class="th-cn">中等·抽签↓</span></th>'
+        )
         table_html = (
             '<div class="eval-table-wrap"><table class="eval-table">'
             "<thead><tr>"
-            f"<th>Checkpoint</th><th>T0 (s)</th>{t1_th}{t2_th}<th>T3 (s / g)</th><th>T4 (s / g)</th>"
-            "<th>R2 Dec%</th><th>Policy-Map</th><th>R3 vs L-575</th><th>Status</th>"
+            f'<th>Checkpoint<span class="th-cn">存档轮次</span></th>'
+            f'<th>T0 (s)<span class="th-cn">最弱·抽签↓</span></th>'
+            f"{t1_th}{t2_th}"
+            f'<th>T3 (s / g){_help_dot("sample_greedy")}<span class="th-cn">强档·抽/稳↓</span></th>'
+            f'<th>T4 (s / g)<span class="th-cn">地狱·抽/稳↓</span></th>'
+            f'<th>R2 Dec%<span class="th-cn">288题总分↑</span></th>'
+            f'<th>Policy-Map{_help_dot("policy_map")}<span class="th-cn">直接选牌80题↑</span></th>'
+            f'<th>R3 vs L-575{_help_dot("r3_openskill")}<span class="th-cn">8人天梯差↑</span></th>'
+            f'<th>Status<span class="th-cn">状态</span></th>'
             "</tr></thead>"
             f'<tbody>{"".join(rows_html)}</tbody></table></div>'
         )
@@ -1599,7 +2144,8 @@ def _render_eval_progress_section(
     return (
         f'<section id="eval-progress-section" class="eval-section">'
         f'<div class="eval-sec-hd">'
-        f'<div class="eval-sec-title"><h2>External Evaluation &amp; Strength Progress</h2>'
+        f'<div class="eval-sec-title"><h2>External Evaluation &amp; Strength Progress{_help_dot("r1_overview")}</h2>'
+        f'<span class="cn-sec-sub">外部考官成绩 · 一眼看模型变强没</span>'
         f'<span class="eval-badge">{html.escape(badge_text)}</span></div>'
         f'{standalone_btn}'
         f'</div>'
@@ -1865,6 +2411,11 @@ def render_dashboard_html(
     has_pfsp, pfsp_xs, pfsp_init, pfsp_min, pfsp_mean, _ = _extract_pfsp_series(rows)
     eval_records = load_eval_summaries(run_dir / "evals")
 
+    place_hint = (
+        "怎么看：训练桌内平均名次（1～8名，越低越好）。自博弈时对手同步变强，所以稳在 3.2～3.5 平线是正常的，看真进步请看右侧 PFSP 胜率和上方 R1/R2/R3。"
+        if _is_pfsp_selfplay(rows)
+        else "怎么看：训练桌平均名次（1.0=局局吃鸡，8.0=速八），越低越好；绿虚线 3.5 为前期及格门槛。"
+    )
     charts = [
         _svg_line_chart(
             place_title,
@@ -1874,6 +2425,8 @@ def render_dashboard_html(
             y_max=8.0,
             target_y=3.5,
             target_label="Rung 1 Gate (3.5)",
+            help_key="avg_placement",
+            hint=place_hint,
         ),
     ]
     if has_pfsp:
@@ -1893,6 +2446,8 @@ def render_dashboard_html(
                 val_fmt=".1f",
                 unit="%",
                 card_attr=' data-chart="pfsp-winrate"',
+                help_key="pfsp_winrate",
+                hint="怎么看：蓝线=打起跑线 L-600 胜率，绿线=打历史池均胜率，红线=打最难历史对手胜率。蓝线稳步高于 50% 虚线即稳定变强。",
             )
         )
     charts.extend([
@@ -1903,6 +2458,8 @@ def render_dashboard_html(
             y_min=0.0,
             y_max=100.0,
             unit="%",
+            help_key="top4_top1",
+            hint="怎么看：前四率（绿线，进前四算上分）与吃鸡率（黄线，拿第一），越高越好；自博弈模式前四率 65%～75% 属健康。",
         ),
         _svg_line_chart(
             "Value Explained Variance & Placement Acc",
@@ -1910,6 +2467,8 @@ def render_dashboard_html(
             [("EV", evs, "#a78bfa"), ("p_acc", paccs, "#fb923c")],
             y_min=-0.2,
             y_max=1.05,
+            help_key="explained_var",
+            hint="怎么看：EV（紫线，裁判预测最终名次的准度，健康 >0.55，掉破 0.4 说明裁判估不准）；p_acc（橙线，辅助头直接猜中 1～8 名的准确率）。",
         ),
         _svg_line_chart(
             "Normalized Entropy (H / ln(K_valid), K>=2)",
@@ -1920,6 +2479,8 @@ def render_dashboard_html(
             target_y=0.12,
             target_label="Collapse Warning (0.12)",
             empty_text="Waiting for normalized entropy metrics...",
+            help_key="norm_entropy",
+            hint="怎么看：归一化策略熵（0=彻底死板，1=闭眼乱点），健康区间 0.15～0.35；跌破 0.12 虚线说明策略过早僵化不探索了。",
         ),
         _svg_line_chart(
             "Tavern Action Breakdown (%)",
@@ -1929,6 +2490,8 @@ def render_dashboard_html(
             y_max=100.0,
             unit="%",
             empty_text="Waiting for action breakdown metrics...",
+            help_key="action_breakdown",
+            hint="怎么看：8 类操作占比——Play/Mag(打手牌/磁力)、Buy(买牌)、Move(调站位)、EndTurn(结束)、Refresh(刷新)、Freeze(冻结)、Sell(卖牌)、Upgrade(升本)。",
         ),
         _svg_line_chart(
             "TavernBench 30-Task Accuracy (%)",
@@ -1938,11 +2501,15 @@ def render_dashboard_html(
             y_max=100.0,
             unit="%",
             empty_text="Waiting for periodic TavernBench evaluation...",
+            help_key="r2_tavernbench",
+            hint="怎么看：训练中抽查的 30 道残局速测题准确率（越高越好）；未开速测时请直接看上方完整的 288 题 R2 考分。",
         ),
         _svg_line_chart(
             "Policy Entropy & Approx KL",
             xs,
             [("entropy", ents, "#f472b6"), ("approx_kl x100", kls, "#2dd4bf")],
+            help_key="approx_kl",
+            hint="怎么看：粉线=原始策略熵；青线=单轮更新步幅（KL × 100），平稳在 0.2～2.0 说明更新稳健，飙太高会触发熔断保护。",
         ),
         _svg_line_chart(
             "Decisions / Game (Action-Loop Health Monitor)",
@@ -1951,12 +2518,16 @@ def render_dashboard_html(
             y_min=0.0,
             target_y=600.0,
             target_label="Loop Warning (600)",
+            help_key="dec_per_game",
+            hint="怎么看：平均每局点多少下操作（正常 250～380）。飙破 600 虚线说明卡在免费动作死循环里，超 1500 会急停。",
         ),
         _svg_line_chart(
             "Throughput (dec/s) & Iteration Timing",
             xs,
             [("dec/s", fps_list, "#60a5fa")],
             y_min=0.0,
+            help_key="throughput_timing",
+            hint="怎么看：训练吞吐速度（每秒决策步数 dec/s，越高越快）；随着历史快照池变大，推理开销会让速度略有下降。",
         ),
     ])
     if any(v is not None and v > 0 for v in iter_s_list):
@@ -1971,6 +2542,8 @@ def render_dashboard_html(
                 ],
                 y_min=0.0,
                 unit="s",
+                help_key="throughput_timing",
+                hint="怎么看：每轮耗时拆解（秒）——白线=整轮总耗时，蓝线=对局采样 rollout_s，红线=神经网络更新 update_s。",
             )
         )
 
@@ -2100,6 +2673,7 @@ def render_dashboard_html(
   .gpu-wave-card {{ margin-bottom:12px; }}
   .gpu-iter-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:10px; }}
   {_EVAL_PROGRESS_CSS}
+  {_GLOSSARY_CSS}
 </style>
 </head>
 <body>
@@ -2110,14 +2684,14 @@ def render_dashboard_html(
   </header>
   {health_banner}
   <section class="kpis">
-    <div class="kpi"><div class="lbl">Iteration</div><div class="val">{summary['iteration']}</div><div class="sub">{summary['total_decisions']:,} dec</div></div>
-    <div class="kpi"><div class="lbl">Elapsed</div><div class="val">{format_duration(summary['elapsed_s'])}</div><div class="sub">{summary.get('world_size', 1)} GPU ({html.escape(str(summary.get('precision', 'fp32')))})</div></div>
-    <div class="kpi"><div class="lbl">Avg Placement</div><div class="val">{place_str}</div><div class="sub">{best_str} (goal &le; 3.5)</div></div>
-    <div class="kpi"><div class="lbl">Top-4 Rate</div><div class="val">{top4_str}</div><div class="sub">{top1_str}</div></div>
-    <div class="kpi"><div class="lbl">TavernBench</div><div class="val">{tb_str}</div><div class="sub">{eval_pl_str}</div></div>
-    <div class="kpi {nent_cls}"><div class="lbl">Norm Entropy</div><div class="val">{nent_str}</div><div class="sub">raw ent {ent_str}</div></div>
-    <div class="kpi"><div class="lbl">Explained Var</div><div class="val">{ev_str}</div><div class="sub">fps {fps_str}</div></div>
-    <div class="kpi {dpg_cls}"><div class="lbl">Dec / Game</div><div class="val">{dpg_str}</div><div class="sub">halt &gt; 1500 x3</div></div>
+    <div class="kpi"><div class="lbl">Iteration<span class="cn-lbl">训练轮次</span>{_help_dot("iteration_elapsed")}</div><div class="val">{summary['iteration']}</div><div class="sub">{summary['total_decisions']:,} dec</div></div>
+    <div class="kpi"><div class="lbl">Elapsed<span class="cn-lbl">已跑时长</span>{_help_dot("iteration_elapsed")}</div><div class="val">{format_duration(summary['elapsed_s'])}</div><div class="sub">{summary.get('world_size', 1)} GPU ({html.escape(str(summary.get('precision', 'fp32')))})</div></div>
+    <div class="kpi"><div class="lbl">Avg Placement<span class="cn-lbl">训练名次↓</span>{_help_dot("avg_placement")}</div><div class="val">{place_str}</div><div class="sub">{best_str} (goal &le; 3.5)</div></div>
+    <div class="kpi"><div class="lbl">Top-4 Rate<span class="cn-lbl">前四率↑</span>{_help_dot("top4_top1")}</div><div class="val">{top4_str}</div><div class="sub">{top1_str}</div></div>
+    <div class="kpi"><div class="lbl">TavernBench<span class="cn-lbl">残局考分↑</span>{_help_dot("r2_tavernbench")}</div><div class="val">{tb_str}</div><div class="sub">{eval_pl_str}</div></div>
+    <div class="kpi {nent_cls}"><div class="lbl">Norm Entropy<span class="cn-lbl">多样性</span>{_help_dot("norm_entropy")}</div><div class="val">{nent_str}</div><div class="sub">raw ent {ent_str}</div></div>
+    <div class="kpi"><div class="lbl">Explained Var<span class="cn-lbl">裁判准度↑</span>{_help_dot("explained_var")}</div><div class="val">{ev_str}</div><div class="sub">fps {fps_str}</div></div>
+    <div class="kpi {dpg_cls}"><div class="lbl">Dec / Game<span class="cn-lbl">每局步数</span>{_help_dot("dec_per_game")}</div><div class="val">{dpg_str}</div><div class="sub">halt &gt; 1500 x3</div></div>
   </section>
   {gpu_section_html}
   {eval_section_html}
@@ -2129,6 +2703,7 @@ def render_dashboard_html(
     <pre>{log_tail}</pre>
   </section>
 </div>
+{_render_glossary_widget()}
 </body>
 </html>
 """
