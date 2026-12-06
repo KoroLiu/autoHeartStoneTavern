@@ -2487,6 +2487,276 @@ def _replace_section_by_id(html_text: str, section_id: str, replacement: str) ->
     return html_text[:sec_start] + replacement + html_text[sec_end + len("</section>") :]
 
 
+def _extract_stage2c_library_telemetry(rows: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Extract Stage 2C adaptive calibrated library time-series & latest KPIs from metrics rows."""
+    xs: list[float] = []
+    rung_ys: list[float | None] = []
+    rung_used_ys: list[float | None] = []
+    scale_pct_ys: list[float | None] = []
+    inject_s_ys: list[float | None] = []
+    total_inject_calls = 0
+    total_inject_fail = 0
+    recent_events: list[dict[str, Any]] = []
+    last_2c: dict[str, Any] | None = None
+
+    for idx, r in enumerate(rows, 1):
+        if not isinstance(r, dict):
+            continue
+        has_rung = _is_finite(r.get("library_rung"))
+        has_used = _is_finite(r.get("library_rung_used"))
+        if not (has_rung or has_used):
+            continue
+        it = float(r["iteration"]) if _is_finite(r.get("iteration")) else float(idx)
+        xs.append(it)
+        rung_val = float(r["library_rung"]) if has_rung else float(r["library_rung_used"])
+        used_val = float(r["library_rung_used"]) if has_used else rung_val
+        rung_ys.append(rung_val)
+        rung_used_ys.append(used_val)
+        sr = r.get("library_scale_in_half_to_two_rate")
+        sr_valid = float(sr) if (_is_finite(sr) and 0.0 <= float(sr) <= 1.0) else None
+        scale_pct_ys.append(sr_valid * 100.0 if sr_valid is not None else None)
+        inj_s = r.get("t_library_inject")
+        inject_s_ys.append(float(inj_s) if (_is_finite(inj_s) and float(inj_s) >= 0.0) else None)
+        if _is_finite(r.get("library_inject_calls")):
+            total_inject_calls += max(0, int(round(float(r["library_inject_calls"]))))
+        if _is_finite(r.get("library_inject_fail")):
+            total_inject_fail += max(0, int(round(float(r["library_inject_fail"]))))
+        evs = r.get("library_window_events")
+        if isinstance(evs, list):
+            for ev in evs:
+                if (
+                    isinstance(ev, dict)
+                    and ev.get("changed") is True
+                    and _is_finite(ev.get("old_rung"))
+                    and _is_finite(ev.get("new_rung"))
+                ):
+                    recent_events.append(
+                        {
+                            "iter": int(round(it)),
+                            "old_rung": float(ev["old_rung"]),
+                            "new_rung": float(ev["new_rung"]),
+                            "mean": float(ev["mean"]) if _is_finite(ev.get("mean")) else None,
+                            "verdict": str(ev.get("verdict") or ""),
+                        }
+                    )
+                    if len(recent_events) > 6:
+                        del recent_events[:-6]
+        last_2c = r
+
+    if last_2c is None or not xs:
+        return None
+
+    latest_iter = int(round(xs[-1]))
+    latest_rung = float(rung_ys[-1]) if rung_ys[-1] is not None else 2.0
+    latest_rung_used = float(rung_used_ys[-1]) if rung_used_ys[-1] is not None else latest_rung
+    raw_sr = last_2c.get("library_scale_in_half_to_two_rate")
+    latest_scale_rate = float(raw_sr) if (_is_finite(raw_sr) and 0.0 <= float(raw_sr) <= 1.0) else None
+    raw_inj_s = last_2c.get("t_library_inject")
+    latest_inject_s = float(raw_inj_s) if (_is_finite(raw_inj_s) and float(raw_inj_s) >= 0.0) else None
+    win_fill = max(0, _safe_int(last_2c.get("library_window_fill"), 0))
+    win_tables = max(1, _safe_int(last_2c.get("library_window_tables"), 256))
+    win_completed = max(0, _safe_int(last_2c.get("library_windows_completed"), 0))
+    raw_dir = str(last_2c.get("library_streak_dir") or "hold").strip().lower()
+    streak_dir = raw_dir if raw_dir in ("up", "down", "hold") else "hold"
+    streak_cnt = max(0, _safe_int(last_2c.get("library_streak_count"), 0))
+    last_mean = (
+        float(last_2c["library_last_window_mean"])
+        if _is_finite(last_2c.get("library_last_window_mean"))
+        else None
+    )
+    raw_ci = last_2c.get("library_last_window_ci")
+    last_ci = (
+        (float(raw_ci[0]), float(raw_ci[1]))
+        if isinstance(raw_ci, (list, tuple)) and len(raw_ci) == 2 and _is_finite(raw_ci[0]) and _is_finite(raw_ci[1])
+        else None
+    )
+    return {
+        "xs": xs,
+        "latest_iter": latest_iter,
+        "rung_ys": rung_ys,
+        "rung_used_ys": rung_used_ys,
+        "scale_pct_ys": scale_pct_ys,
+        "inject_s_ys": inject_s_ys,
+        "latest_rung": latest_rung,
+        "latest_rung_used": latest_rung_used,
+        "win_fill": win_fill,
+        "win_tables": win_tables,
+        "win_completed": win_completed,
+        "streak_dir": streak_dir,
+        "streak_cnt": streak_cnt,
+        "last_mean": last_mean,
+        "last_ci": last_ci,
+        "latest_scale_rate": latest_scale_rate,
+        "latest_inject_s": latest_inject_s,
+        "total_inject_calls": total_inject_calls,
+        "total_inject_fail": total_inject_fail,
+        "recent_events": recent_events[-6:],
+    }
+
+
+def _render_stage2c_library_section(rows: Sequence[dict[str, Any]]) -> str:
+    """Render Stage 2C adaptive calibrated library difficulty & injection health section."""
+    tel = _extract_stage2c_library_telemetry(rows)
+    if tel is None:
+        return ""
+
+    rung = float(tel["latest_rung"])
+    rung_used = float(tel["latest_rung_used"])
+    scale_rate = tel["latest_scale_rate"]
+    scale_str = f"{scale_rate * 100.0:.1f}%" if scale_rate is not None else "-"
+    scale_cls = " warn" if (scale_rate is not None and scale_rate < 0.80) else ""
+    fail_n = int(tel["total_inject_fail"])
+    fail_cls = " warn" if fail_n > 0 else ""
+    inj_s = tel["latest_inject_s"]
+    inj_s_str = f"{inj_s:.2f}s" if inj_s is not None else "-"
+
+    win_sub_parts: list[str] = []
+    if tel["last_mean"] is not None:
+        if tel["last_ci"] is not None:
+            win_sub_parts.append(f"上窗 {tel['last_mean']:.2f} [{tel['last_ci'][0]:.2f}, {tel['last_ci'][1]:.2f}]")
+        else:
+            win_sub_parts.append(f"上窗 {tel['last_mean']:.2f}")
+    win_sub_parts.append(f"连续 {html.escape(str(tel['streak_dir']))} ×{int(tel['streak_cnt'])}")
+    win_sub = " · ".join(win_sub_parts)
+
+    kpis_html = (
+        '<div class="eval-kpis">'
+        f'<div class="eval-kpi"><div class="lbl">Current Rung<span class="cn-lbl">当前难度档</span></div>'
+        f'<div class="val">T{rung:.2f}</div>'
+        f'<div class="sub">本轮使用 T{rung_used:.2f} · 区间 T1.00～T4.00</div></div>'
+        f'<div class="eval-kpi"><div class="lbl">256-Table Window<span class="cn-lbl">调档统计窗</span></div>'
+        f'<div class="val">{int(tel["win_fill"])} / {int(tel["win_tables"])} 桌</div>'
+        f'<div class="sub">{win_sub}</div></div>'
+        f'<div class="eval-kpi{scale_cls}"><div class="lbl">Scale In [0.5, 2.0]<span class="cn-lbl">缩放健康占比</span></div>'
+        f'<div class="val">{scale_str}</div>'
+        f'<div class="sub">健康线 &ge; 80% · 累计注入 {int(tel["total_inject_calls"]):,} 次</div></div>'
+        f'<div class="eval-kpi{fail_cls}"><div class="lbl">Injection Health<span class="cn-lbl">注入失败与耗时</span></div>'
+        f'<div class="val">{fail_n} 失败</div>'
+        f'<div class="sub">本轮耗时 {inj_s_str} · 理想为 0 失败</div></div>'
+        "</div>"
+    )
+
+    events_html = ""
+    if tel["recent_events"]:
+        ev_chips = []
+        for ev in tel["recent_events"]:
+            mean_note = f" (窗均 {ev['mean']:.2f})" if ev["mean"] is not None else ""
+            ev_chips.append(
+                f'<span class="eval-pill">iter {ev["iter"]}: T{ev["old_rung"]:.2f} → T{ev["new_rung"]:.2f}{mean_note}</span>'
+            )
+        events_html = (
+            '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:10px;font-size:12px;">'
+            '<span style="color:#94a3b8;font-weight:600;">最近调档记录：</span>'
+            + "".join(ev_chips)
+            + "</div>"
+        )
+
+    charts_html = [
+        _svg_line_chart(
+            "Adaptive Library Difficulty Rung (T1..T4)",
+            tel["xs"],
+            [
+                ("library_rung", tel["rung_ys"], "#38bdf8"),
+                ("rung_used", tel["rung_used_ys"], "#fbbf24"),
+            ],
+            y_min=1.0,
+            y_max=4.0,
+            x_prefix="iter ",
+            val_fmt=".2f",
+            card_attr=' data-chart="stage2c-rung"',
+            hint="怎么看：T2.00 起步，连续 2 个 256 桌 95% 置信区间严出 [3.5, 5.0] 才自动 ±0.25 升降档；蓝线稳步上升代表模型稳定征服更高难度。",
+        ),
+        _svg_line_chart(
+            "Library Scale Health [0.5, 2.0] (%)",
+            tel["xs"],
+            [
+                ("scale_in_[0.5,2.0]", tel["scale_pct_ys"], "#4ade80"),
+            ],
+            y_min=0.0,
+            y_max=100.0,
+            target_y=80.0,
+            target_label="Gate (80%)",
+            x_prefix="iter ",
+            val_fmt=".1f",
+            unit="%",
+            card_attr=' data-chart="stage2c-scale"',
+            hint="怎么看：对手库棋盘缩放到目标强度时，缩放倍数落在 [0.5, 2.0] 的比例；高于 80% 虚线说明棋盘贴合目标难度、失真小。",
+        ),
+    ]
+
+    pill_txt = f"T{rung:.2f} · 窗 {int(tel['win_fill'])}/{int(tel['win_tables'])} 桌 · 已完 {int(tel['win_completed'])} 窗"
+    return (
+        f'<section id="stage2c-library-section" data-stage2c-iter="{int(tel["latest_iter"])}" class="eval-section">'
+        '<div class="eval-hd">'
+        '<div class="eval-title">'
+        '<h2>Stage 2C Adaptive Calibrated Library <span class="cn-sub">2/2/1/3 自适应标定对手库</span></h2>'
+        f'<span class="eval-pill">{html.escape(pill_txt)}</span>'
+        "</div>"
+        "</div>"
+        f"{kpis_html}"
+        f"{events_html}"
+        f'<div class="eval-grid">{"".join(charts_html)}</div>'
+        "</section>"
+    )
+
+
+_STAGE2C_ITER_RE = re.compile(
+    r'id=["\']stage2c-library-section["\'][^>]*data-stage2c-iter=["\'](\d+)["\']'
+)
+
+
+def _inject_stage2c_into_run_html(html_text: str, data_dir: Path, run_name: str) -> str:
+    """Inject or live-refresh Stage 2C adaptive calibrated library section in `<run>.html` without regressing."""
+    try:
+        metrics_rows = _load_run_metrics(data_dir, run_name)
+        tel = _extract_stage2c_library_telemetry(metrics_rows)
+        if tel is None:
+            return html_text
+        has_existing = (
+            'id="stage2c-library-section"' in html_text or "id='stage2c-library-section'" in html_text
+        )
+        if has_existing:
+            m_it = _STAGE2C_ITER_RE.search(html_text)
+            embedded_iter = int(m_it.group(1)) if m_it else None
+            # Never overwrite an already-embedded panel unless its iteration is known AND VPS metrics are strictly newer
+            if embedded_iter is None or int(tel["latest_iter"]) <= embedded_iter:
+                return html_text
+        section_html = _render_stage2c_library_section(metrics_rows)
+        if not section_html:
+            return html_text
+    except Exception as exc:
+        print(f"[dashboard_receiver] Stage 2C injection skipped for {run_name} (non-fatal): {exc}", flush=True)
+        return html_text
+
+    out = html_text
+    if 'id="eval-progress-style"' not in out and ".eval-section {" not in out:
+        style_tag = f'<style id="eval-progress-style">{_EVAL_PROGRESS_CSS}</style>'
+        if "</head>" in out:
+            out = out.replace("</head>", f"{style_tag}\n</head>", 1)
+        else:
+            section_html = style_tag + section_html
+
+    if 'id="stage2c-library-section"' in out:
+        updated = _replace_section_by_id(out, "stage2c-library-section", section_html)
+        return updated if updated is not None else out
+    if "id='stage2c-library-section'" in out:
+        return out
+
+    for anchor_id in ("eval-progress-section", "gpu-monitor-section"):
+        a_idx = out.find(f'id="{anchor_id}"')
+        if a_idx != -1:
+            a_end = out.find("</section>", a_idx)
+            if a_end != -1:
+                pos = a_end + len("</section>")
+                return out[:pos] + f"\n  {section_html}" + out[pos:]
+
+    if '<section class="grid">' in out:
+        return out.replace('<section class="grid">', f'{section_html}\n  <section class="grid">', 1)
+    if "</body>" in out:
+        return out.replace("</body>", f"{section_html}\n</body>", 1)
+    return out + "\n" + section_html
+
+
 def _has_pfsp_winrate_chart(html_text: str) -> bool:
     return 'data-chart="pfsp-winrate"' in html_text or "PFSP Win Rate vs Opponent Pool" in html_text
 
@@ -3304,6 +3574,24 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
             evals_href = _evals_page_href(name, view_qs, data_dir=data_dir)
             eval_link_html = f'<a class="act-btn act-eval" href="{html.escape(evals_href)}">R1/R2/R3 评估</a>'
 
+        lib_stat_html = ""
+        lib_rung_val = r.get("library_rung")
+        if lib_rung_val is None and "library_rung" not in r:
+            try:
+                tail_m = _load_run_metrics(data_dir, name, max_lines=1, max_read_bytes=64 * 1024)
+                if tail_m:
+                    cand_r = tail_m[-1].get("library_rung")
+                    if not _is_finite(cand_r):
+                        cand_r = tail_m[-1].get("library_rung_used")
+                    if _is_finite(cand_r):
+                        lib_rung_val = float(cand_r)
+            except Exception:
+                lib_rung_val = None
+        if _is_finite(lib_rung_val):
+            lr_f = float(lib_rung_val)
+            badges += f'<span class="pill p-eval">2C T{lr_f:.2f}</span>'
+            lib_stat_html = f" | lib <b>T{lr_f:.2f}</b>"
+
         cards.append(
             f'<div class="row">'
             f'<div class="hd">'
@@ -3312,7 +3600,7 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
             f'</div>'
             f'<div class="stats">iter <b>{_safe_int(r.get("iteration"), 0)}</b> | '
             f'place <b>{place}</b> (best {best}) | top4 <b>{top4}</b> | '
-            f'dec/g <b>{dpg}</b>{nent}{tb}{gpu_stat_html}{eval_stat_html} | fps {fps} | elapsed {elapsed}</div>'
+            f'dec/g <b>{dpg}</b>{nent}{tb}{lib_stat_html}{gpu_stat_html}{eval_stat_html} | fps {fps} | elapsed {elapsed}</div>'
             f'{reason_html}'
             f'<div class="row-foot">'
             f'<span class="ts">Updated: {updated}</span>'
@@ -3714,6 +4002,7 @@ def make_handler(
                     raw_html = (data_dir / f"{full_name}.html").read_text(encoding="utf-8", errors="replace")
                     injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, full_name, view_qs)
                     injected_html = _inject_eval_into_legacy_html(injected_html, data_dir, full_name, view_qs)
+                    injected_html = _inject_stage2c_into_run_html(injected_html, data_dir, full_name)
                     injected_html = _inject_glossary_into_html(injected_html)
                     self._send(HTTPStatus.OK, injected_html.encode("utf-8"), "text/html; charset=utf-8")
                     return
@@ -3747,6 +4036,7 @@ def make_handler(
                     raw_html = (data_dir / f"{full_name}.html").read_text(encoding="utf-8", errors="replace")
                     injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, full_name, view_qs)
                     injected_html = _inject_eval_into_legacy_html(injected_html, data_dir, full_name, view_qs)
+                    injected_html = _inject_stage2c_into_run_html(injected_html, data_dir, full_name)
                     injected_html = _inject_glossary_into_html(injected_html)
                     self._send(HTTPStatus.OK, injected_html.encode("utf-8"), "text/html; charset=utf-8")
                     return
@@ -3770,6 +4060,7 @@ def make_handler(
                 raw_html = target.read_text(encoding="utf-8", errors="replace")
                 injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, name, view_qs)
                 injected_html = _inject_eval_into_legacy_html(injected_html, data_dir, name, view_qs)
+                injected_html = _inject_stage2c_into_run_html(injected_html, data_dir, name)
                 injected_html = _inject_glossary_into_html(injected_html)
                 self._send(HTTPStatus.OK, injected_html.encode("utf-8"), "text/html; charset=utf-8")
                 return
