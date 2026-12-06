@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-05（Stage 2B B1/B2 已合并并通过 4 卡冒烟核验，B3 配置、手册、`lab_guard` 增强与 2C 只读建库核查就绪）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-06（Stage 2B Run 1 800 轮与全部 32/32 里程碑评估、R1-v0 建库审计与 6 组 small 消融全部完成并归档；Side-Worker 队列实时看板 PR #27 与 Stage 2C 2/2/1/3 自适应标定库代码 PR #28 已合入 `main`）。
 > 读完本文件后，再读 `AGENTS.md`、当前阶段的设计文档和计划（见第 2 节）。
 
 ---
@@ -14,8 +14,8 @@
 | Stage 1 | 18M 模型在 4v4 mixed bots 里热身（`paper18m_stage1`） | 完成。结论见 `docs/EXPERIMENT_LOG.md` 与 `docs/audits/2026-12-04_codex_stage1_rl_dynamics.md` |
 | Stage 2A | 地基：三把尺子、全量监控、数据回传、4 卡调度、基线复评、耗时剖析 | **已完成**（M1～M5 全通，基线与剖析见 `docs/EXPERIMENT_LOG.md` §5 与 `results/stage2a_baselines/`） |
 | Stage 2 设计轮 | Codex（`xhigh`）根据 2A 基线与剖析设计 2B/2C 训练机制，Koro 拍板 | **已完成**（原文见 `docs/audits/2026-12-05_codex_stage2b_research_design.md`，设计文档 §5.5 已升至 `v2`） |
-| **Stage 2B** | 精度与诊断前置 → `--init-from L-600` + KL Anchor + PFSP `2/4/2/0` 主线训练 + 副卡消融 | **进行中**（计划：`docs/superpowers/plans/2026-12-05-stage2b-training-plan.md`；B1/B2 已合并且 4 卡冒烟通过，B3 就绪待合后启 4 卡 Run 1） |
-| Stage 2C | 校准训练库（6 条验收通过后）+ `2/2/1/3` 自适应难度控制器 + 并入胜出消融 | 未开始（2B 达标后另写计划） |
+| **Stage 2B** | 精度与诊断前置 → `--init-from L-600` + KL Anchor + PFSP `2/4/2/0` 主线训练（800 轮）+ 副卡消融与对照 | **主线与 6 组 small 消融已完成归档**（`docs/EXPERIMENT_LOG.md` §7；仅剩 2 组 4 卡 18M 因果对照待释放 `eval_run1_watch` 1 卡后自动接棒） |
+| **Stage 2C** | 校准训练库（`R2C`：`stats` 往返 + 策略轨迹补强）+ `2/2/1/3` 自适应难度控制器 + `grad_norm_clip=0.5` + 后期余弦 LR 衰减 | **代码与配置已合入 `main`（PR #28 `e376717`）**，全仓 354 单测全绿 + Codex 2 轮审阅通过；就绪待在 `node01` 建 `R2C` 库并启训（手册：`docs/runbooks/stage2c-node01.md`） |
 | Stage 3 | 模拟器跟上线上版本 → 真人对局（模型给建议，Koro 操作） | 未开始 |
 
 **Stage 2A 里程碑**（计划：`docs/superpowers/plans/2026-12-05-stage2a-foundation-plan.md`）
@@ -34,7 +34,8 @@
 |---|---|---|
 | B1 | R1 `move_undo`/`sell_rate` 诊断 + R2 双读数；`model.py` FP32 head 隔离 + 18M 精度四格基准；`max_aligned_decisions_per_iter` 与 `SEEDSET_FINAL` | **已完成**（PR #20 已合；node01 实测归档于 `results/stage2b_b1/` 与 `docs/EXPERIMENT_LOG.md` §6，锁定 `precision: fp32, compile: false`） |
 | B2 | `--init-from` + LR warmup、masked-245 forward KL Anchor、PFSP 对手池 `opponent_pool.py` 与 `2/4/2/0` 席位混合器 | **已完成**（PR #21 已合；node01 4 卡 `stage2b_b2_smoke` 20 轮热启 + 21～22 轮 `--resume` 全部过线：`kl_anchor_first_mb=5.04e-09`、全 22 轮 `max ratio_err=6.20e-06`、0 NaN、稳态 `20.6s/iter`） |
-| **B3** | 4 卡 `fp32_eager` Run 1 / 对照 / 消融 YAML、`docs/runbooks/stage2b-node01.md`、`lab_guard` `--init-from` 透传与副任务 shell 符拦截、2C 前置只读核查 `scripts/audit_library.py` | **开发中（PR 待合）**；合并后在 node01 跑 `audit_library.py` 并启动 4 卡 400 轮 Run 1 |
+| **B3** | 4 卡 `fp32_eager` Run 1（800 轮 + 32/32 三把尺子复评）、`r1v0_audit.json`、6 组 small 消融、波次封顶 PFSP + bf16 冻结快照提速（PR #26）、Side-Worker 队列实时看板（PR #27） | **主线与 6 组 small 消融已完成归档**（`results/stage2b_run1/`、`results/stage2b_audit/`、`results/stage2b_ablations/`）；Run 1 `step 800` T3 `2.79/2.62`、R2 Policy-Map `32/80 (40.0%)`、R3 `+11.72`（`step 650` 峰值 `+16.99`，`step 725` sample T3 `2.70`，`step 550` greedy T3/T4 `2.57/5.43`）；small 消融明确否决 `gae_lambda=1.0` 并保留 `entropy_mode=joint` |
+| **Stage 2C 代码** | `2/2/1/3` 自适应标定库控制器、`stats` 隐藏计数往返、`LibraryTurnIndex` 共享索引、`scripts/build_stage2c_library.py`、`grad_norm_clip=0.5` + 后期余弦 LR 衰减、`configs/ppo_stage2c_run1_paper18m.yaml`、`docs/runbooks/stage2c-node01.md` | **已合入 `main`（PR #28 `e376717`）**，354 单测全绿 + Codex 2 轮红队审阅归档于 `docs/audits/2026-12-06_codex_stage2c_adaptive_library.md` |
 
 ---
 
@@ -47,6 +48,7 @@
 | `docs/superpowers/plans/2026-12-05-stage2a-foundation-plan.md` | 2A 的 15 个任务（已完成） |
 | `docs/superpowers/plans/2026-12-05-stage2b-training-plan.md` | **2B 的 8 个任务（B1/B2/B3 里程碑、接口、测试、审阅重点）** |
 | `docs/runbooks/stage2b-node01.md` | Stage 2B node01 操作手册（2C 建库核查、4 卡 Run 1、副卡评估与消融） |
+| `docs/runbooks/stage2c-node01.md` | **Stage 2C node01 操作手册（构建 `R2C` 混合库、前置审计、4 卡 `2/2/1/3` 启动与冻结尺评估）** |
 | `docs/audits/` | 每个里程碑的 Codex 审阅原文；Stage 1 的独立诊断 |
 | `docs/research/` | Gemini 调研报告（数据源、方法、评估、提速） |
 | `docs/backlog.md` | 审阅里的 P2 与非阻塞项 |
@@ -71,7 +73,7 @@
 
 ### 本机（Windows）
 - conda 环境 `autoHeartStoneTavern`。
-- 测试：`PYTHONPATH=<repo>/src`，`AUTOTAVERN_BENCH_ROOT=<AutoTavern 仓库>/tavernbench`，`pytest -v` 全绿（当前约 240 项），不跳过 DDP 与数值一致性测试。
+- 测试：`PYTHONPATH=<repo>/src`，`AUTOTAVERN_BENCH_ROOT=<AutoTavern 仓库>/tavernbench`，`pytest -v` 全绿（当前 354 项），不跳过 DDP 与数值一致性测试。
 - 本机数据根目录用环境变量 `AUTOTAVERN_LOCAL_DATA_ROOT` 指定，**不要写进仓库**。
 
 ### node01（8 × RTX 4090 48GB，Koro 手动执行命令）
@@ -118,7 +120,9 @@ PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"; export PYTHONPATH="$
 
 ## 6. 下一步
 
-### Stage 2B — 按 `docs/superpowers/plans/2026-12-05-stage2b-training-plan.md` 与 `docs/runbooks/stage2b-node01.md` 推进
-1. **Milestone B1（Tasks 1–3）**：已完成并合入（PR #20），node01 R2 双读数与 18M 精度四格归档于 `results/stage2b_b1/`，锁定 `fp32_eager`。
-2. **Milestone B2（Tasks 4–6）**：已完成并合入（PR #21），node01 4 卡 `stage2b_b2_smoke`（20 轮热启 L-600 + 21～22 轮 `--resume`）全部核验通过。
-3. **Milestone B3（Tasks 7–8，当前 PR）**：合并后在 node01 依次执行：① `scripts/audit_library.py` 只读核查现有 `r1v0` 隐藏 counter 与阵容多样性；② 启动 4 卡 `fp32_eager` 18M Run 1（400 轮先导，`--init-from L-600`）；③ 跑完或空卡时按手册排队 `eval_suite`、small 消融（`λ=1.0` / `type_only`）与 18M 因果对照。
+### Stage 2B 收尾 & Stage 2C 启动（按 `docs/runbooks/stage2c-node01.md`）
+1. **释放已评完的 `eval_run1_watch` 常驻监听会话（1 卡认领）**：`stage2b_run1_paper18m` 全部 32/32 权重均已评完，停掉 `tmux kill-session -t eval_run1_watch` 后，排队中的两组 4 卡 18M 因果对照（`ctrl_4v4`、`ctrl_no_anchor`，各约 35 分钟）会立即自动接棒跑完。
+2. **（可选）重启 VPS `dashboard_receiver.py`**：拉取最新 `main` 后重启接收端即可在首页启用 PR #27 新增的「副任务排队看板」与「进行中评估」实时状态。
+3. **构建 Stage 2C `R2C` 标定训练库并启动 4 卡 Stage 2C Run 1**：
+   - 拉取 `main` 后，运行 `scripts/build_stage2c_library.py`（1,500 局新 bot 轨迹 + 500 局 Run 1 强策略轨迹，严格隔离 `HELD_OUT`，沿用 `r1v0/curves_sim_bot_relative.json` 锚定 T1～T4 标尺），并用 `scripts/audit_library.py` 验收；
+   - 以 `slim_step_00000800.pt` 热启 4 卡 `stage2c_run1_paper18m`（`configs/ppo_stage2c_run1_paper18m.yaml`：`2/2/1/3` 自适应标定库 + `grad_norm_clip=0.5` + 400～800 轮余弦 LR 衰减），沿用冻结 `r1v0_exam.jsonl.gz` 与 `L-575` 做同尺评估。
