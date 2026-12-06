@@ -468,3 +468,132 @@ def test_receiver_evals_routes_live_injection_index_and_resilience(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_codex_r1_p1_regressions(tmp_path):
+    """Regression tests for Codex Round 1 P1 findings #2, #3, #4, #5, #6, #7."""
+    receiver = _load_receiver_module()
+
+    # P1 #3: R2 fallback files must NOT mix r2_lookahead and r2_network into one record
+    r2_dir = tmp_path / "r2_mix" / "evals"
+    r2_dir.mkdir(parents=True)
+    (r2_dir / "run1_step00000025__r2_lookahead.json").write_text(
+        json.dumps(
+            {
+                "decision_accuracy": 0.99,
+                "groups": {"policy_map": {"acc": 0.95, "correct": 76, "n": 80}, "value_rank": {"acc": 0.90}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (r2_dir / "run1_step00000025__r2_network.json").write_text(
+        json.dumps(
+            {
+                "decision_accuracy": 0.31,
+                "groups": {"policy_map": {"acc": 0.30, "correct": 24, "n": 80}, "value_rank": {"acc": 0.32}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    recs_dash = dashboard.load_eval_summaries(r2_dir)
+    assert len(recs_dash) == 1
+    assert recs_dash[0]["r2_dec"] == pytest.approx(0.31)
+    assert recs_dash[0]["r2_pm"] == pytest.approx(0.30)
+    assert recs_dash[0]["r2_pm_hits"] == 24
+
+    # Same check in receiver
+    vps_r2 = tmp_path / "vps_r2"
+    (vps_r2 / "files" / "r2run" / "evals").mkdir(parents=True)
+    for fn in ("run1_step00000025__r2_lookahead.json", "run1_step00000025__r2_network.json"):
+        (vps_r2 / "files" / "r2run" / "evals" / fn).write_text((r2_dir / fn).read_text(encoding="utf-8"), encoding="utf-8")
+    recs_recv = receiver._load_run_evals(vps_r2, "r2run")
+    assert len(recs_recv) == 1
+    assert recs_recv[0]["r2_dec"] == pytest.approx(0.31)
+    assert recs_recv[0]["r2_pm_hits"] == 24
+
+    # P1 #4: Valid T1-only or T2-greedy-only evals must NOT be dropped
+    t1_dir = tmp_path / "t1_only" / "evals"
+    t1_dir.mkdir(parents=True)
+    (t1_dir / "run1_step00000025__summary.json").write_text(
+        json.dumps(
+            {
+                "name": "run1_step00000025",
+                "status": "complete",
+                "completed": ["r1_T1_sample"],
+                "pending": [],
+                "results": {"r1_T1_sample": {"avg_placement": {"mean": 2.15}, "n": 512}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t1_dir / "run1_step00000050__summary.json").write_text(
+        json.dumps(
+            {
+                "name": "run1_step00000050",
+                "status": "complete",
+                "completed": ["r1_T2_greedy"],
+                "pending": [],
+                "results": {"r1_T2_greedy": {"avg_placement": {"mean": 2.45}, "n": 512}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    t1_recs = dashboard.load_eval_summaries(t1_dir)
+    assert [r["step"] for r in t1_recs] == [25, 50]
+    t1_sec = dashboard._render_eval_progress_section("t1_only", t1_recs)
+    assert "2.15" in t1_sec and "2.45" in t1_sec
+
+    # P1 #5: Local dashboard.py MUST emit collision-free `/runs/<run>/evals.html`
+    run_local = tmp_path / "runs" / "demo"
+    (run_local / "evals" / "run1_step00000025").mkdir(parents=True)
+    rows = _make_pfsp_metrics_rows(n_iters=3)
+    (run_local / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    (run_local / "evals" / "run1_step00000025" / "summary.json").write_text(
+        json.dumps(_make_eval_summary("run1_step00000025", t3_s=3.70, r3_vs_l575=2.55)),
+        encoding="utf-8",
+    )
+    _, local_doc, _ = dashboard.write_dashboard(run_local)
+    assert "/runs/demo/evals.html" in local_doc
+    assert "/runs/demo.evals.html" not in local_doc
+
+    # P1 #2 + #6 + #7 on receiver:
+    vps_dir = tmp_path / "vps_codex"
+    vps_dir.mkdir()
+
+    # P1 #2: Stored HTML has stale step 25 #eval-progress-section, VPS now has step 25 + step 50 -> MUST refresh in-place!
+    (vps_dir / "demo.json").write_text(json.dumps({"run_name": "demo", "status": "completed", "received_at": 100.0}), encoding="utf-8")
+    (vps_dir / "demo.html").write_text(local_doc, encoding="utf-8")
+    (vps_dir / "demo.metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    ev_demo = vps_dir / "files" / "demo" / "evals"
+    ev_demo.mkdir(parents=True)
+    (ev_demo / "run1_step00000025__summary.json").write_text(
+        json.dumps(_make_eval_summary("run1_step00000025", t3_s=3.70, r3_vs_l575=2.55)), encoding="utf-8"
+    )
+    (ev_demo / "run1_step00000050__summary.json").write_text(
+        json.dumps(_make_eval_summary("run1_step00000050", t3_s=3.05, r3_vs_l575=10.42)), encoding="utf-8"
+    )
+    refreshed = receiver._inject_eval_into_legacy_html(local_doc, vps_dir, "demo")
+    assert refreshed.count('id="eval-progress-section"') == 1
+    assert "step 50" in refreshed and "10.42" in refreshed
+    # And must NOT duplicate the PFSP win-rate chart already embedded in local_doc!
+    assert refreshed.count('data-chart="pfsp-winrate"') == 1
+
+    # P1 #6: Modern PFSP-only dashboard (no evals/) must NOT get a duplicate PFSP win-rate chart injected
+    run_pfsp_only = tmp_path / "runs" / "pfsp_only"
+    run_pfsp_only.mkdir(parents=True)
+    (run_pfsp_only / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    _, pfsp_doc, _ = dashboard.write_dashboard(run_pfsp_only)
+    assert pfsp_doc.count('data-chart="pfsp-winrate"') == 1
+    (vps_dir / "pfsp_only.metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    served_pfsp = receiver._inject_eval_into_legacy_html(pfsp_doc, vps_dir, "pfsp_only")
+    assert served_pfsp.count('data-chart="pfsp-winrate"') == 1
+    assert 'id="eval-progress-section"' not in served_pfsp
+
+    # P1 #7: Deeply nested JSON (triggers RecursionError in json.loads) must NOT crash loader or index
+    deep_json = "[" * 5000 + "]" * 5000
+    (ev_demo / "run1_step00000075__summary.json").write_text(deep_json, encoding="utf-8")
+    (vps_dir / "other_run.json").write_text(json.dumps({"run_name": "other_run", "status": "running", "received_at": 90.0}), encoding="utf-8")
+    assert [r["step"] for r in receiver._load_run_evals(vps_dir, "demo")] == [25, 50]
+    assert [r["step"] for r in dashboard.load_eval_summaries(ev_demo)] == [25, 50]
+    idx_html = receiver._render_index(vps_dir, "").decode("utf-8")
+    assert "demo" in idx_html and "other_run" in idx_html and "10.42" in idx_html

@@ -139,7 +139,7 @@ bash scripts/run_side_worker.sh eval_run1_watch 1 \
 
 **推荐（训练结束或 4 卡全空时）：4 卡并行分片评估（`--shard-total 4 --shard-index 0..3`）**
 
-`eval_suite` 在过滤并按步数升序排序后，按 `filtered_idx % shard_total == shard_index` 确定性切分各 worker 负责的步数，多 worker 间零竞争且与单卡 `summary.json` 配置完全兼容（可无缝断点续跑）。全量 16 个精简权重（每 25 轮）从单卡约 10.6 小时缩短到 **4 卡约 2.6 小时**；若只需每 50 轮采样（8 个权重），加 `--step-stride 50` 可进一步缩短至 **约 1.3 小时**：
+`eval_suite` 按步数自身确定性分配各 worker 负责的 checkpoint（带 `--step-stride 25` 时按 `((step // 25) - 1) % 4` 精确均分，目录增删旧权重不漂移；不带 stride 时按 `step` 稳定哈希分片），多 worker 间零竞争且与单卡 `summary.json` 配置完全兼容。按单卡实测约 10.6 小时线性推算，4 卡并行评估全量 16 个精简权重（`--step-stride 25`）预计缩短到 **约 2.6 小时**（若改 `--step-stride 50` 评 8 个权重，预计 **约 1.3 小时**；四卡并发共享 CPU 时用 `--threads 8` 避免线程争用）：
 
 ```bash
 export AUTOTAVERN_ROOT="$HOME/autoHeartStoneTavern"
@@ -151,10 +151,10 @@ LIB="$AUTOTAVERN_ROOT/data/r1v0/r1v0_exam.jsonl.gz"
 CURVES="$AUTOTAVERN_ROOT/data/r1v0/curves_sim_bot_relative.json"
 R3_POOL="$AUTOTAVERN_ROOT/data/r3_pool"
 
-# 全量每 25 轮（如需每 50 轮快速扫描，在末尾追加 --step-stride 50）
+# 全量每 25 轮（--step-stride 25 保证 4 卡精确均分且增删旧权重不漂移；如需每 50 轮快速扫描改为 --step-stride 50）
 for shard in 0 1 2 3; do
   bash scripts/run_side_worker.sh "eval_run1_s${shard}" 1 \
-    "$PY -m autotavern_rl.eval_suite --watch $AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/checkpoints --every-slim --shard-total 4 --shard-index ${shard} --max-polls 1 --name run1 --out $AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/evals --seedset select --r1-tiers T0,T1,T2,T3,T4 --r1-games 512 --r2 network --decoding sample,greedy --library $LIB --curves $CURVES --r3-pool $R3_POOL --r3-tables 256 --threads 8 --push-run stage2b_run1_paper18m"
+    "$PY -m autotavern_rl.eval_suite --watch $AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/checkpoints --every-slim --step-stride 25 --shard-total 4 --shard-index ${shard} --max-polls 1 --name run1 --out $AUTOTAVERN_ROOT/runs/stage2b_run1_paper18m/evals --seedset select --r1-tiers T0,T1,T2,T3,T4 --r1-games 512 --r2 network --decoding sample,greedy --library $LIB --curves $CURVES --r3-pool $R3_POOL --r3-tables 256 --threads 8 --push-run stage2b_run1_paper18m"
 done
 ```
 

@@ -655,6 +655,7 @@ def _svg_line_chart(
     x_prefix: str = "iter ",
     val_fmt: str = ".1f",
     unit: str = "",
+    card_attr: str = "",
     empty_text: str = "Waiting for metrics...",
 ) -> str:
     width, height = 560, 220
@@ -683,26 +684,44 @@ def _svg_line_chart(
     hi = max(all_ys) if y_max is None else y_max
     if hi <= lo:
         hi = lo + 1.0
-    margin = (hi - lo) * 0.08
+    y_span = hi - lo
+    if not math.isfinite(y_span) or y_span <= 0.0:
+        return (
+            f'<div class="card"{card_attr}><h3>{html.escape(title)}</h3>'
+            f'<div class="empty">{html.escape(empty_text)}</div></div>'
+        )
+    margin = y_span * 0.08
     if y_min is None:
         lo -= margin
     if y_max is None:
         hi += margin
+    y_span = hi - lo
+    if not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(y_span) and y_span > 0.0):
+        return (
+            f'<div class="card"{card_attr}><h3>{html.escape(title)}</h3>'
+            f'<div class="empty">{html.escape(empty_text)}</div></div>'
+        )
     x_lo, x_hi = min(finite_xs), max(finite_xs)
     if x_hi <= x_lo:
         x_hi = x_lo + 1.0
+    x_span = x_hi - x_lo
+    if not math.isfinite(x_span) or x_span <= 0.0:
+        return (
+            f'<div class="card"{card_attr}><h3>{html.escape(title)}</h3>'
+            f'<div class="empty">{html.escape(empty_text)}</div></div>'
+        )
 
     def px(x: float) -> float:
-        return pad_l + (x - x_lo) / (x_hi - x_lo) * plot_w
+        return pad_l + (x - x_lo) / x_span * plot_w
 
     def py(y: float) -> float:
         clamped = min(max(y, lo), hi)
-        return pad_t + (1.0 - (clamped - lo) / (hi - lo)) * plot_h
+        return pad_t + (1.0 - (clamped - lo) / y_span) * plot_h
 
     grid_svg: list[str] = []
     for k in range(5):
         frac = k / 4.0
-        yv = lo + (hi - lo) * (1.0 - frac)
+        yv = lo + y_span * (1.0 - frac)
         gy = pad_t + frac * plot_h
         grid_svg.append(
             f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{width - pad_r}" y2="{gy:.1f}" '
@@ -710,7 +729,7 @@ def _svg_line_chart(
             f'<text x="{pad_l - 6}" y="{gy + 4:.1f}" text-anchor="end" '
             f'fill="#9aa4b2" font-size="10">{yv:.1f}{html.escape(unit)}</text>'
         )
-    x_ticks = (x_lo, (x_lo + x_hi) * 0.5, x_hi) if x_hi > x_lo else (x_lo,)
+    x_ticks = (x_lo, x_lo + x_span * 0.5, x_hi) if x_hi > x_lo else (x_lo,)
     for ti, xv in enumerate(x_ticks):
         gx = px(xv)
         anchor = "middle" if len(x_ticks) == 1 else ("start" if ti == 0 else ("end" if ti == len(x_ticks) - 1 else "middle"))
@@ -780,7 +799,7 @@ def _svg_line_chart(
         f'{"".join(grid_svg)}{target_svg}{"".join(paths_svg)}</svg>'
     )
     return (
-        f'<div class="card"><div class="card-hd"><h3>{html.escape(title)}</h3>'
+        f'<div class="card"{card_attr}><div class="card-hd"><h3>{html.escape(title)}</h3>'
         f'<div class="legend">{"".join(legend_parts)}</div></div>{svg}</div>'
     )
 
@@ -1317,12 +1336,15 @@ def render_gpu_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> by
 
 
 def _read_small_json(path: Path) -> dict[str, Any] | None:
+    """Bounded single-open JSON object loader resilient to oversize files and RecursionError."""
     try:
-        if not path.is_file() or path.stat().st_size > _MAX_EVAL_JSON_BYTES:
+        with open(path, "rb") as f:
+            raw = f.read(_MAX_EVAL_JSON_BYTES + 1)
+        if len(raw) > _MAX_EVAL_JSON_BYTES:
             return None
-        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        obj = json.loads(raw.decode("utf-8", errors="replace"))
         return obj if isinstance(obj, dict) else None
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
 
 
@@ -1396,27 +1418,49 @@ def _merge_r1_result(rec: dict[str, Any], key: str, obj: dict[str, Any]) -> None
         rec[field] = mean_v
 
 
-def _merge_r2_result(rec: dict[str, Any], obj: dict[str, Any]) -> None:
-    if rec.get("r2_dec") is None and _is_finite(obj.get("decision_accuracy")):
-        rec["r2_dec"] = float(obj["decision_accuracy"])
+def _merge_r2_into_bucket(bucket: dict[str, Any], obj: dict[str, Any]) -> None:
+    if bucket.get("r2_dec") is None and _is_finite(obj.get("decision_accuracy")):
+        bucket["r2_dec"] = float(obj["decision_accuracy"])
     groups = obj.get("groups")
     if isinstance(groups, dict):
         pm = groups.get("policy_map")
         if isinstance(pm, dict):
-            if rec.get("r2_pm") is None and _is_finite(pm.get("acc")):
-                rec["r2_pm"] = float(pm["acc"])
-            if rec.get("r2_pm_hits") is None and _is_finite(pm.get("correct")):
-                rec["r2_pm_hits"] = _safe_int(pm["correct"])
-            if rec.get("r2_pm_n") is None and _is_finite(pm.get("n")):
-                rec["r2_pm_n"] = _safe_int(pm["n"])
-        elif rec.get("r2_pm") is None and _is_finite(pm):
-            rec["r2_pm"] = float(pm)
+            if bucket.get("r2_pm") is None and _is_finite(pm.get("acc")):
+                bucket["r2_pm"] = float(pm["acc"])
+            if bucket.get("r2_pm_hits") is None and _is_finite(pm.get("correct")):
+                bucket["r2_pm_hits"] = _safe_int(pm["correct"])
+            if bucket.get("r2_pm_n") is None and _is_finite(pm.get("n")):
+                bucket["r2_pm_n"] = _safe_int(pm["n"])
+        elif bucket.get("r2_pm") is None and _is_finite(pm):
+            bucket["r2_pm"] = float(pm)
         vr = groups.get("value_rank")
         if isinstance(vr, dict):
-            if rec.get("r2_vr") is None and _is_finite(vr.get("acc")):
-                rec["r2_vr"] = float(vr["acc"])
-        elif rec.get("r2_vr") is None and _is_finite(vr):
-            rec["r2_vr"] = float(vr)
+            if bucket.get("r2_vr") is None and _is_finite(vr.get("acc")):
+                bucket["r2_vr"] = float(vr["acc"])
+        elif bucket.get("r2_vr") is None and _is_finite(vr):
+            bucket["r2_vr"] = float(vr)
+
+
+def _merge_r2_mode(rec: dict[str, Any], mode: str, obj: dict[str, Any]) -> None:
+    by_mode = rec.setdefault("_r2_by_mode", {})
+    bucket = by_mode.setdefault(mode, {})
+    _merge_r2_into_bucket(bucket, obj)
+
+
+def _finalize_r2_mode(rec: dict[str, Any]) -> None:
+    by_mode = rec.pop("_r2_by_mode", None)
+    if not isinstance(by_mode, dict):
+        return
+    chosen: dict[str, Any] | None = None
+    for mode in ("network", "lookahead"):
+        cand = by_mode.get(mode)
+        if isinstance(cand, dict) and any(cand.get(k) is not None for k in ("r2_dec", "r2_pm", "r2_vr")):
+            chosen = cand
+            break
+    if chosen is not None:
+        for k in ("r2_dec", "r2_pm", "r2_pm_hits", "r2_pm_n", "r2_vr"):
+            if chosen.get(k) is not None:
+                rec[k] = chosen[k]
 
 
 def _merge_r3_result(rec: dict[str, Any], obj: dict[str, Any]) -> None:
@@ -1491,20 +1535,20 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
                 if k.startswith("r1_"):
                     _merge_r1_result(rec, k, v)
                 elif k == "r2_network":
-                    _merge_r2_result(rec, v)
+                    _merge_r2_mode(rec, "network", v)
+                elif k == "r2_lookahead":
+                    _merge_r2_mode(rec, "lookahead", v)
                 elif k == "r3":
                     _merge_r3_result(rec, v)
-            if rec.get("r2_dec") is None and isinstance(res.get("r2_lookahead"), dict):
-                _merge_r2_result(rec, res["r2_lookahead"])
 
     def _apply_individual(name: str, stem: str, data: dict[str, Any]) -> None:
         rec = _slot(name)
         if stem.startswith("r1_"):
             _merge_r1_result(rec, stem, data)
         elif stem == "r2_network":
-            _merge_r2_result(rec, data)
-        elif stem == "r2_lookahead" and rec.get("r2_dec") is None:
-            _merge_r2_result(rec, data)
+            _merge_r2_mode(rec, "network", data)
+        elif stem == "r2_lookahead":
+            _merge_r2_mode(rec, "lookahead", data)
         elif stem == "r3":
             _merge_r3_result(rec, data)
 
@@ -1549,7 +1593,26 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
         if data is not None:
             _apply_individual(name, stem, data)
 
-    metric_keys = ("t0_s", "t0_g", "t2_s", "t3_s", "t3_g", "t4_s", "t4_g", "r2_dec", "r2_pm", "r2_vr", "r3_vs_l575", "r3_cand_cons")
+    for rec in records.values():
+        _finalize_r2_mode(rec)
+
+    metric_keys = (
+        "t0_s",
+        "t0_g",
+        "t1_s",
+        "t1_g",
+        "t2_s",
+        "t2_g",
+        "t3_s",
+        "t3_g",
+        "t4_s",
+        "t4_g",
+        "r2_dec",
+        "r2_pm",
+        "r2_vr",
+        "r3_vs_l575",
+        "r3_cand_cons",
+    )
     valid = [rec for rec in records.values() if any(rec.get(k) is not None for k in metric_keys)]
     valid.sort(key=lambda r: (r["step"] is None, r["step"] if r["step"] is not None else 0, r["name"]))
     return valid
@@ -1587,6 +1650,7 @@ def _render_eval_progress_section(
                 x_prefix="iter ",
                 val_fmt=".1f",
                 unit="%",
+                card_attr=' data-chart="pfsp-winrate"',
             )
         )
 
@@ -1659,19 +1723,29 @@ def _render_eval_progress_section(
         step_recs = [r for r in eval_records if r.get("step") is not None]
         if step_recs:
             sxs = [float(r["step"]) for r in step_recs]
+            r1_series: list[tuple[str, Sequence[float | None], str]] = [
+                ("T0_sample", [r.get("t0_s") for r in step_recs], "#38bdf8"),
+                ("T2_sample", [r.get("t2_s") for r in step_recs], "#4ade80"),
+                ("T3_sample", [r.get("t3_s") for r in step_recs], "#fbbf24"),
+                ("T3_greedy", [r.get("t3_g") for r in step_recs], "#fb923c"),
+                ("T4_sample", [r.get("t4_s") for r in step_recs], "#f472b6"),
+            ]
+            if not any(v is not None for _, ys, _ in r1_series for v in ys):
+                extra_r1 = [
+                    ("T0_greedy", [r.get("t0_g") for r in step_recs], "#38bdf8"),
+                    ("T1_sample", [r.get("t1_s") for r in step_recs], "#22d3ee"),
+                    ("T1_greedy", [r.get("t1_g") for r in step_recs], "#60a5fa"),
+                    ("T2_greedy", [r.get("t2_g") for r in step_recs], "#4ade80"),
+                    ("T4_greedy", [r.get("t4_g") for r in step_recs], "#f472b6"),
+                ]
+                r1_series = [(n, ys, c) for n, ys, c in extra_r1 if any(v is not None for v in ys)] or r1_series
             charts_html.append(
                 _svg_line_chart(
                     "R1 Ladder Avg Placement (Lower is Better)",
                     sxs,
-                    [
-                        ("T0_sample", [r.get("t0_s") for r in step_recs], "#38bdf8"),
-                        ("T2_sample", [r.get("t2_s") for r in step_recs], "#4ade80"),
-                        ("T3_sample", [r.get("t3_s") for r in step_recs], "#fbbf24"),
-                        ("T3_greedy", [r.get("t3_g") for r in step_recs], "#fb923c"),
-                        ("T4_sample", [r.get("t4_s") for r in step_recs], "#f472b6"),
-                    ],
+                    r1_series,
                     y_min=1.0,
-                    y_max=7.2,
+                    y_max=8.0,
                     ref_lines=[
                         (_L600_REF_T3, f"L-600 T3 ({_L600_REF_T3:.2f})", "#fbbf24"),
                         (_L600_REF_T4, f"L-600 T4 ({_L600_REF_T4:.2f})", "#f472b6"),
@@ -1721,12 +1795,15 @@ def _render_eval_progress_section(
                 )
             )
 
+        show_t1_col = any(r.get("t1_s") is not None or r.get("t1_g") is not None for r in eval_records)
+        show_t2_g = any(r.get("t2_g") is not None for r in eval_records)
         rows_html: list[str] = []
         for idx, rec in enumerate(eval_records):
             is_last = idx == len(eval_records) - 1
             step_txt = f"step {rec['step']}" if rec.get("step") is not None else str(rec["name"])
-            t0_txt = _fmt_f(rec.get("t0_s"))
-            t2_txt = _fmt_f(rec.get("t2_s"))
+            t0_txt = _fmt_f(rec.get("t0_s")) if rec.get("t0_s") is not None else _fmt_f(rec.get("t0_g"))
+            t1_cell = f"<td>{_fmt_f(rec.get('t1_s')) if rec.get('t1_s') is not None else _fmt_f(rec.get('t1_g'))}</td>" if show_t1_col else ""
+            t2_txt = f"{_fmt_f(rec.get('t2_s'))} / {_fmt_f(rec.get('t2_g'))}" if show_t2_g else _fmt_f(rec.get("t2_s"))
             t3_txt = f"{_fmt_f(rec.get('t3_s'))} / {_fmt_f(rec.get('t3_g'))}"
             t4_txt = f"{_fmt_f(rec.get('t4_s'))} / {_fmt_f(rec.get('t4_g'))}"
             dec_txt = f"{rec['r2_dec'] * 100:.1f}%" if _is_finite(rec.get("r2_dec")) else "-"
@@ -1750,6 +1827,7 @@ def _render_eval_progress_section(
                 f"<tr{tr_cls}>"
                 f"<td>{html.escape(step_txt)}</td>"
                 f"<td>{t0_txt}</td>"
+                f"{t1_cell}"
                 f"<td>{t2_txt}</td>"
                 f"<td>{t3_txt}</td>"
                 f"<td>{t4_txt}</td>"
@@ -1759,10 +1837,12 @@ def _render_eval_progress_section(
                 f'<td><span class="eval-st {st_cls}">{html.escape(st)}</span></td>'
                 f"</tr>"
             )
+        t1_th = "<th>T1</th>" if show_t1_col else ""
+        t2_th = "<th>T2 (s / g)</th>" if show_t2_g else "<th>T2 (s)</th>"
         table_html = (
             '<div class="eval-table-wrap"><table class="eval-table">'
             "<thead><tr>"
-            "<th>Checkpoint</th><th>T0 (s)</th><th>T2 (s)</th><th>T3 (s / g)</th><th>T4 (s / g)</th>"
+            f"<th>Checkpoint</th><th>T0 (s)</th>{t1_th}{t2_th}<th>T3 (s / g)</th><th>T4 (s / g)</th>"
             "<th>R2 Dec%</th><th>Policy-Map</th><th>R3 vs L-575</th><th>Status</th>"
             "</tr></thead>"
             f'<tbody>{"".join(rows_html)}</tbody></table></div>'
@@ -1789,28 +1869,54 @@ def _render_eval_progress_section(
     )
 
 
+def _replace_section_by_id(html_text: str, section_id: str, replacement: str) -> str | None:
+    """Replace an existing `<section id="...">...</section>` block in-place (no nested sections)."""
+    marker = f'id="{section_id}"'
+    id_pos = html_text.find(marker)
+    if id_pos == -1:
+        return None
+    sec_start = html_text.rfind("<section", 0, id_pos)
+    sec_end = html_text.find("</section>", id_pos)
+    if sec_start == -1 or sec_end == -1:
+        return None
+    return html_text[:sec_start] + replacement + html_text[sec_end + len("</section>") :]
+
+
 def _inject_eval_into_legacy_html(
     html_text: str,
     data_dir: Path,
     run_name: str,
     view_qs: str = "",
 ) -> str:
-    """Dynamically inject PFSP + R1/R2/R3 eval progress into `<run>.html` without duplicating."""
-    if 'id="eval-progress-section"' in html_text:
-        return html_text
+    """Inject or live-refresh PFSP + R1/R2/R3 eval progress in `<run>.html` without duplicating."""
+    has_existing_section = 'id="eval-progress-section"' in html_text
+    has_embedded_pfsp = 'data-chart="pfsp-winrate"' in html_text
     try:
         metrics_rows = _load_run_metrics(data_dir, run_name)
         eval_records = _load_run_evals(data_dir, run_name)
         has_pfsp = _extract_pfsp_series(metrics_rows)[0]
-        if not has_pfsp and not eval_records:
-            return html_text
+
+        if has_existing_section:
+            # Refresh embedded eval section in-place ONLY when VPS has live eval artifacts on disk;
+            # keep PFSP chart non-duplicated if it already exists outside the replaced section.
+            if not eval_records:
+                return html_text
+            outside_pfsp = False
+            replaced_probe = _replace_section_by_id(html_text, "eval-progress-section", "")
+            if replaced_probe is not None:
+                outside_pfsp = 'data-chart="pfsp-winrate"' in replaced_probe
+            need_pfsp = has_pfsp and not outside_pfsp
+        else:
+            need_pfsp = has_pfsp and not has_embedded_pfsp
+            if not eval_records and not need_pfsp:
+                return html_text
 
         section_html = _render_eval_progress_section(
             run_name,
             eval_records,
             metrics_rows,
             view_qs=view_qs,
-            include_pfsp_chart=has_pfsp,
+            include_pfsp_chart=need_pfsp,
             show_standalone_link=True,
             data_dir=data_dir,
         )
@@ -1820,12 +1926,13 @@ def _inject_eval_into_legacy_html(
         print(f"[dashboard_receiver] Eval injection skipped for {run_name} (non-fatal): {exc}", flush=True)
         return html_text
 
-    style_tag = f'<style id="eval-progress-style">{_EVAL_PROGRESS_CSS}</style>'
     out = html_text
-    if "</head>" in out:
-        out = out.replace("</head>", f"{style_tag}\n</head>", 1)
-    else:
-        section_html = style_tag + section_html
+    if 'id="eval-progress-style"' not in out and ".eval-section {" not in out:
+        style_tag = f'<style id="eval-progress-style">{_EVAL_PROGRESS_CSS}</style>'
+        if "</head>" in out:
+            out = out.replace("</head>", f"{style_tag}\n</head>", 1)
+        else:
+            section_html = style_tag + section_html
 
     evals_href = _evals_page_href(run_name, view_qs, data_dir=data_dir)
     quoted_run = urllib.parse.quote(run_name, safe="")
@@ -1840,6 +1947,12 @@ def _inject_eval_into_legacy_html(
             if end_div != -1:
                 link_html = f' | <a href="{html.escape(evals_href)}">R1/R2/R3 评估</a>'
                 out = out[:end_div] + link_html + out[end_div:]
+
+    if has_existing_section:
+        updated = _replace_section_by_id(out, "eval-progress-section", section_html)
+        if updated is not None:
+            return updated
+        return html_text
 
     gpu_idx = out.find('id="gpu-monitor-section"')
     if gpu_idx != -1:
@@ -2238,7 +2351,10 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
 
         eval_stat_html = ""
         eval_link_html = ""
-        eval_recs = _load_run_evals(data_dir, name)
+        try:
+            eval_recs = _load_run_evals(data_dir, name)
+        except Exception:
+            eval_recs = []
         if eval_recs:
             badges += f'<span class="pill p-eval">evals ({len(eval_recs)})</span>'
             latest_ev = next((rec for rec in reversed(eval_recs) if rec.get("status") == "complete"), eval_recs[-1])

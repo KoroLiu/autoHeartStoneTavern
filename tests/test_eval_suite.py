@@ -386,19 +386,37 @@ def test_watch_step_stride_and_sharding_partition_disjoint_complete(
     for step in all_steps:
         _tiny_ckpt(ck / f"slim_step_{step:08d}.pt", tiny_model_cfg, tiny_adapter, static_meta_table, step)
 
-    # Pure partitioning helper: stride=0, 4 shards -> disjoint complete union of all 8 steps
-    shard_steps = []
-    for idx in range(4):
-        picked = eval_suite.select_watch_checkpoints(ck, step_stride=0, shard_index=idx, shard_total=4)
-        shard_steps.append([s for s, _, _ in picked])
-    assert shard_steps == [[25, 125], [50, 150], [75, 175], [100, 200]]
-    flat = [s for grp in shard_steps for s in grp]
-    assert len(flat) == len(all_steps) and sorted(flat) == all_steps
-
-    # Stride=50 filters to [50, 100, 150, 200], then 2 shards -> [50, 150] and [100, 200]
+    # Pure partitioning helper: stride=50 -> stable step-based assignment, disjoint complete union
     s0 = [s for s, _, _ in eval_suite.select_watch_checkpoints(ck, step_stride=50, shard_index=0, shard_total=2)]
     s1 = [s for s, _, _ in eval_suite.select_watch_checkpoints(ck, step_stride=50, shard_index=1, shard_total=2)]
     assert s0 == [50, 150] and s1 == [100, 200]
+
+    # Codex R1 P1 #1: Shard ownership MUST remain invariant if earlier checkpoints are pruned or added!
+    s25_full = [
+        [s for s, _, _ in eval_suite.select_watch_checkpoints(ck, step_stride=25, shard_index=idx, shard_total=4)]
+        for idx in range(4)
+    ]
+    assert s25_full == [[25, 125], [50, 150], [75, 175], [100, 200]]
+
+    # Stride=0 across 4 shards is also disjoint complete union of all 8 steps
+    shard_steps_s0 = [
+        [s for s, _, _ in eval_suite.select_watch_checkpoints(ck, step_stride=0, shard_index=idx, shard_total=4)]
+        for idx in range(4)
+    ]
+    flat = [s for grp in shard_steps_s0 for s in grp]
+    assert len(flat) == len(all_steps) and sorted(flat) == all_steps
+
+    # Simulate pruning step 25: remaining checkpoints MUST keep the EXACT same shard owner (both stride=25 and stride=0)
+    pruned_ck = tmp_path / "run_pruned" / "checkpoints"
+    pruned_ck.mkdir(parents=True)
+    for step in all_steps[1:]:  # 25 pruned
+        _tiny_ckpt(pruned_ck / f"slim_step_{step:08d}.pt", tiny_model_cfg, tiny_adapter, static_meta_table, step)
+    for stride, before in ((25, s25_full), (0, shard_steps_s0)):
+        after = [
+            [s for s, _, _ in eval_suite.select_watch_checkpoints(pruned_ck, step_stride=stride, shard_index=idx, shard_total=4)]
+            for idx in range(4)
+        ]
+        assert after == [[s for s in grp if s != 25] for grp in before]
 
     # End-to-end watch with --step-stride 50 and 2 shards evaluates only assigned checkpoints
     out_dir = tmp_path / "evals"

@@ -133,6 +133,21 @@ def _subtasks(args: argparse.Namespace) -> list[str]:
     return keys
 
 
+def _shard_bucket(step: int, *, step_stride: int, shard_total: int) -> int:
+    """Stable shard owner for a checkpoint step, independent of directory mutations/pruning.
+
+    - With `step_stride > 0`: `((step // step_stride) - 1) % shard_total` gives exact balanced
+      round-robin ownership across stride multiples while staying invariant when earlier steps
+      are pruned or restored.
+    - With `step_stride == 0`: deterministic `blake2b(step) % shard_total` stays invariant even
+      across arbitrary/irregular step spacings.
+    """
+    if step_stride > 0:
+        return ((step // step_stride) - 1) % shard_total
+    digest = hashlib.blake2b(f"step:{step}".encode("ascii"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") % shard_total
+
+
 def select_watch_checkpoints(
     ckpt_dir: Path,
     *,
@@ -143,8 +158,8 @@ def select_watch_checkpoints(
     """Return sorted `(step_int, step_str, path)` slim checkpoints assigned to this watch worker.
 
     When `step_stride > 0`, only checkpoints with `step % step_stride == 0` are retained.
-    When `shard_total > 1`, the ascending filtered list is partitioned deterministically by
-    `filtered_idx % shard_total == shard_index` so multiple 1-GPU workers never collide.
+    When `shard_total > 1`, each checkpoint is assigned deterministically by its own `step`
+    (`_shard_bucket`), so pruning or adding other checkpoints never shifts ownership.
     """
     if step_stride < 0:
         raise SystemExit(f"eval_suite: --step-stride must be >= 0 (got {step_stride})")
@@ -166,10 +181,10 @@ def select_watch_checkpoints(
         step = int(step_str)
         if step_stride > 0 and (step % step_stride) != 0:
             continue
+        if shard_total > 1 and _shard_bucket(step, step_stride=step_stride, shard_total=shard_total) != shard_index:
+            continue
         found.append((step, step_str, p))
     found.sort(key=lambda item: item[0])
-    if shard_total > 1:
-        return [item for idx, item in enumerate(found) if (idx % shard_total) == shard_index]
     return found
 
 
