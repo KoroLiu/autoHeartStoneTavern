@@ -681,11 +681,33 @@ def write_run_status(
     else:
         alert_list = [dict(a) for a in alerts]
 
+    if status == "waiting_gpu":
+        allocated_gpu_ids: list[int] | None = None
+    else:
+        parsed_gpus = _parse_status_reason_gpu_ids(reason)
+        if parsed_gpus:
+            allocated_gpu_ids = parsed_gpus
+        else:
+            prev_is_waiting = str(prev.get("status") or "").lower() == "waiting_gpu"
+            prev_reason_gpus = [] if prev_is_waiting else _parse_status_reason_gpu_ids(str(prev.get("reason") or ""))
+            if prev_reason_gpus:
+                allocated_gpu_ids = prev_reason_gpus
+            elif prev_is_waiting:
+                allocated_gpu_ids = None
+            else:
+                prev_alloc = prev.get("allocated_gpu_ids")
+                if isinstance(prev_alloc, list):
+                    cleaned = sorted({gid for x in prev_alloc if (gid := _as_gpu_id(x)) is not None})
+                    allocated_gpu_ids = cleaned or None
+                else:
+                    allocated_gpu_ids = None
+
     payload = {
         "status": status,
         "reason": reason,
         "health": health,
         "alerts": alert_list,
+        "allocated_gpu_ids": allocated_gpu_ids,
         "updated_at": now,
         "updated_at_cn": _format_ts_cn(now),
     }
@@ -830,8 +852,9 @@ def select_task_gpu_ids(
     Priority:
       1. `explicit_gpu_ids` (confirmed allocation, filtered to observed GPUs)
       2. GPU list parsed from `status_reason` (e.g. `已分配 GPU [4, 5, 6, 7]`)
-      3. All observed GPUs when count <= `world_size` AND at least one GPU shows task activity
-      4. Heuristic excluding foreign-user (`foreign_pids > 0`) and idle GPUs (never pads with idle/foreign).
+      3. Heuristic fallback: prefers active GPUs with zero foreign PIDs; if fewer than `world_size`,
+         includes own active cards that had explicit `foreign_pids == 0` on other active samples
+         (transient foreign overlap on our card), while never adding idle or pure-foreign GPUs.
     """
     m_rows = metrics_rows or ()
     r_samples = resource_samples or ()
@@ -845,6 +868,8 @@ def select_task_gpu_ids(
                 "max_foreign_pids": 0.0,
                 "max_mem_used_mb": 0.0,
                 "max_util": 0.0,
+                "has_own_active": False,
+                "has_invalid_foreign": False,
                 "res_mem": [],
                 "res_util": [],
                 "met_mem": [],
@@ -858,16 +883,24 @@ def select_task_gpu_ids(
             if gid is None:
                 continue
             st = _slot(gid)
-            if _is_finite(g.get("foreign_pids")):
-                st["max_foreign_pids"] = max(st["max_foreign_pids"], float(g["foreign_pids"]))
+            raw_fp = g.get("foreign_pids")
+            fp = float(raw_fp) if _is_finite(raw_fp) else None
+            if fp is not None and fp >= 0.0:
+                st["max_foreign_pids"] = max(st["max_foreign_pids"], fp)
+            elif "foreign_pids" in g and raw_fp is not None:
+                st["has_invalid_foreign"] = True
+            mv_s: float | None = None
+            uv_s: float | None = None
             if _is_finite(g.get("mem_used_mb")):
-                mv = float(g["mem_used_mb"])
-                st["max_mem_used_mb"] = max(st["max_mem_used_mb"], mv)
-                st["res_mem"].append(mv)
+                mv_s = float(g["mem_used_mb"])
+                st["max_mem_used_mb"] = max(st["max_mem_used_mb"], mv_s)
+                st["res_mem"].append(mv_s)
             if _is_finite(g.get("util")):
-                uv = float(g["util"])
-                st["max_util"] = max(st["max_util"], uv)
-                st["res_util"].append(uv)
+                uv_s = float(g["util"])
+                st["max_util"] = max(st["max_util"], uv_s)
+                st["res_util"].append(uv_s)
+            if fp == 0.0 and ((mv_s is not None and mv_s >= 1024.0) or (uv_s is not None and uv_s > 1.0)):
+                st["has_own_active"] = True
 
     for r in m_rows:
         if not isinstance(r, dict):
@@ -877,18 +910,30 @@ def select_task_gpu_ids(
             if gid is None:
                 continue
             st = _slot(gid)
-            if _is_finite(g.get("foreign_pids_max")):
-                st["max_foreign_pids"] = max(st["max_foreign_pids"], float(g["foreign_pids_max"]))
+            raw_fp_m = g.get("foreign_pids_max")
+            fp_m = float(raw_fp_m) if _is_finite(raw_fp_m) else None
+            if fp_m is not None and fp_m >= 0.0:
+                st["max_foreign_pids"] = max(st["max_foreign_pids"], fp_m)
+            elif "foreign_pids_max" in g and raw_fp_m is not None:
+                st["has_invalid_foreign"] = True
+            row_mem_max = 0.0
             for mk in ("mem_used_mb_max", "mem_used_mb_mean"):
                 if _is_finite(g.get(mk)):
-                    st["max_mem_used_mb"] = max(st["max_mem_used_mb"], float(g[mk]))
+                    mv = float(g[mk])
+                    row_mem_max = max(row_mem_max, mv)
+                    st["max_mem_used_mb"] = max(st["max_mem_used_mb"], mv)
             if _is_finite(g.get("mem_used_mb_mean")):
                 st["met_mem"].append(float(g["mem_used_mb_mean"]))
+            row_util_max = 0.0
             for uk in ("util_max", "util_mean"):
                 if _is_finite(g.get(uk)):
-                    st["max_util"] = max(st["max_util"], float(g[uk]))
+                    uv = float(g[uk])
+                    row_util_max = max(row_util_max, uv)
+                    st["max_util"] = max(st["max_util"], uv)
             if _is_finite(g.get("util_mean")):
                 st["met_util"].append(float(g["util_mean"]))
+            if fp_m == 0.0 and (row_mem_max >= 1024.0 or row_util_max > 1.0):
+                st["has_own_active"] = True
 
     observed = set(stats.keys())
     if not observed:
@@ -922,14 +967,6 @@ def select_task_gpu_ids(
         st = stats[gid]
         return st["max_mem_used_mb"] >= 1024.0 or st["max_util"] > 1.0
 
-    # Priority 3 & 4: without explicit allocation/status_reason, apply uniform per-card
-    # active & non-foreign filter so idle or foreign cards are never mixed in.
-    eligible = [g for g in observed if stats[g]["max_foreign_pids"] == 0.0 and _is_active(g)]
-    if not eligible:
-        return []
-    if eff_ws is not None and len(eligible) <= eff_ws:
-        return sorted(eligible)
-
     def _gpu_score(gid: int) -> tuple[bool, float, int]:
         st = stats[gid]
         mem_vals = st["res_mem"] or st["met_mem"]
@@ -942,10 +979,30 @@ def select_task_gpu_ids(
             -gid,
         )
 
-    ranked = sorted(eligible, key=_gpu_score, reverse=True)
+    # Priority 3: heuristic fallback. Prefer active GPUs with zero foreign PIDs; if fewer than
+    # world_size, allow cards that were active with explicit foreign_pids == 0 on other samples
+    # (our own card transiently shared by another user), never pure-foreign or idle cards.
+    strict_own = [
+        g
+        for g in observed
+        if stats[g]["max_foreign_pids"] == 0.0 and not stats[g]["has_invalid_foreign"] and _is_active(g)
+    ]
+    shared_own = [
+        g
+        for g in observed
+        if (stats[g]["max_foreign_pids"] > 0.0 or stats[g]["has_invalid_foreign"]) and stats[g]["has_own_active"]
+    ]
+    if not strict_own and not shared_own:
+        return []
+
+    ranked_strict = sorted(strict_own, key=_gpu_score, reverse=True)
+    ranked_shared = sorted(shared_own, key=_gpu_score, reverse=True)
     if eff_ws is not None:
-        return sorted(ranked[:eff_ws])
-    return sorted(ranked)
+        chosen = ranked_strict[:eff_ws]
+        if len(chosen) < eff_ws:
+            chosen.extend(ranked_shared[: eff_ws - len(chosen)])
+        return sorted(chosen)
+    return sorted(ranked_strict + ranked_shared)
 
 
 def _compute_gpu_summary(
@@ -2390,10 +2447,28 @@ def build_summary(
     status_ts = float(status_obj["updated_at"]) if _is_finite(status_obj.get("updated_at")) else 0.0
     samples = load_resource_samples(run_dir / "resources.jsonl") if resource_samples is None else resource_samples
 
+    is_waiting = status.lower() == "waiting_gpu"
+    if is_waiting:
+        confirmed_ids: list[int] = []
+    else:
+        status_alloc_raw = status_obj.get("allocated_gpu_ids")
+        status_alloc_ids = (
+            sorted({gid for x in status_alloc_raw if (gid := _as_gpu_id(x)) is not None})
+            if isinstance(status_alloc_raw, list)
+            else []
+        )
+        confirmed_ids = _parse_status_reason_gpu_ids(status_reason) or status_alloc_ids
+    selector_reason = "" if is_waiting else status_reason
+
     if not rows:
         ts = status_ts if status_ts > 0.0 else now
-        confirmed_ids = _parse_status_reason_gpu_ids(status_reason)
-        task_gpu_ids = select_task_gpu_ids([], samples, world_size=None, status_reason=status_reason)
+        task_gpu_ids = select_task_gpu_ids(
+            [],
+            samples,
+            world_size=None,
+            status_reason=selector_reason,
+            explicit_gpu_ids=confirmed_ids or None,
+        )
         gpu_summary = _compute_gpu_summary(task_gpu_ids, [], samples)
         return {
             "run_name": run_dir.name,
@@ -2456,8 +2531,13 @@ def build_summary(
     ws_selector = _safe_int(last.get("world_size"), 0) if _is_finite(last.get("world_size")) else None
     ws_selector = ws_selector if (ws_selector is not None and ws_selector > 0) else None
     ws_display = ws_selector if ws_selector is not None else 1
-    confirmed_ids = _parse_status_reason_gpu_ids(status_reason)
-    task_gpu_ids = select_task_gpu_ids(rows, samples, world_size=ws_selector, status_reason=status_reason)
+    task_gpu_ids = select_task_gpu_ids(
+        rows,
+        samples,
+        world_size=ws_selector,
+        status_reason=selector_reason,
+        explicit_gpu_ids=confirmed_ids or None,
+    )
     gpu_summary = _compute_gpu_summary(task_gpu_ids, rows, samples)
 
     return {
