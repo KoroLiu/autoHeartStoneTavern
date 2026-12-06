@@ -430,9 +430,9 @@ _GLOSSARY_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str, str, str], ...]], 
             (
                 "action_breakdown",
                 "Tavern Action Breakdown",
-                "酒馆操作占比拆解",
+                "酒馆全 10 类操作占比拆解",
                 "info",
-                "8 类动作占总决策比例：Play/Mag（打手牌/磁力）、Buy（买牌）、Move（调站位）、EndTurn（结束回合）、Refresh（刷新商店）、Freeze（冻结）、Sell（卖牌）、Upgrade（升本）。",
+                "全部 10 类动作占总决策比例（合计 100%）：Play/Mag（打手牌/磁力）、Choose/Act（选英雄/大小饰品/发现/选目标/随从激活）、Buy（买牌）、Hero/Gift（英雄技能/黑暗之赐/取消）、Move（调站位）、EndTurn（结束回合）、Refresh（刷新商店）、Freeze（冻结）、Sell（卖牌）、Upgrade（升本）。",
             ),
             (
                 "throughput_timing",
@@ -640,7 +640,7 @@ def _render_glossary_widget() -> str:
       ["top-4 & top-1", "top4_top1", "怎么看：前四率（绿线，进前四算上分）与吃鸡率（黄线，拿第一），越高越好；自博弈模式前四率 65%～75% 属健康。"],
       ["value explained variance", "explained_var", "怎么看：EV（紫线，裁判预测最终名次准度，健康 >0.55）；p_acc（橙线，直接猜中 1～8 名的准确率）。"],
       ["normalized entropy", "norm_entropy", "怎么看：归一化策略熵（0=彻底死板，1=闭眼瞎点），健康 0.15～0.35；跌破 0.12 红线说明策略过早僵化。"],
-      ["tavern action breakdown", "action_breakdown", "怎么看：8 类出牌占比——Play/Mag(打牌/磁力)、Buy(买)、Move(挪位)、EndTurn(结束)、Refresh(刷)、Freeze(冻)、Sell(卖)、Upgrade(升本)。"],
+      ["tavern action breakdown", "action_breakdown", "怎么看：全 10 类操作占比（合计 100%）——Play/Mag(打牌/磁力)、Choose/Act(选英雄/饰品/发现/目标/激活)、Buy(买)、Hero/Gift(英雄技能/黑暗之赐/取消)、Move(挪位)、EndTurn(结束)、Refresh(刷)、Freeze(冻)、Sell(卖)、Upgrade(升本)。"],
       ["tavernbench 30-task", "r2_tavernbench", "怎么看：训练中抽查的 30 道残局速测题准确率（越高越好）；未开速测时请直接看上方完整的 288 题 R2 考分。"],
       ["policy entropy & approx kl", "approx_kl", "怎么看：粉线=原始策略熵；青线=单轮更新步幅（KL × 100），稳在 0.2～2.0 说明更新稳健，飙太高会触发熔断。"],
       ["decisions / game", "dec_per_game", "怎么看：平均每局操作步数（正常 250～380）。飙破 600 虚线说明陷入免费动作死循环，超 1500 会急停。"],
@@ -2847,6 +2847,206 @@ def _inject_stage2c_into_run_html(html_text: str, data_dir: Path, run_name: str)
     return out + "\n" + section_html
 
 
+_ACTION_CHART_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("play_mag", "Play/Mag", "#38bdf8"),
+    ("activate_choose", "Choose/Act", "#a3e635"),
+    ("buy", "Buy", "#4ade80"),
+    ("hero_other", "Hero/Gift", "#e2e8f0"),
+    ("move", "Move", "#f87171"),
+    ("end_turn", "EndTurn", "#fbbf24"),
+    ("refresh", "Refresh", "#a78bfa"),
+    ("freeze", "Freeze", "#22d3ee"),
+    ("sell", "Sell", "#fb923c"),
+    ("upgrade", "Upgrade", "#f472b6"),
+)
+_ACTION_BREAKDOWN_HINT = (
+    "怎么看：全 10 类操作占比（合计 100%）——Play/Mag(打牌/磁力)、"
+    "Choose/Act(选英雄/饰品/发现/目标/激活)、Buy(买牌)、Hero/Gift(英雄技能/黑暗之赐/取消)、"
+    "Move(调站位)、EndTurn(结束)、Refresh(刷新)、Freeze(冻结)、Sell(卖牌)、Upgrade(升本)。"
+)
+_ACTION_ITER_TICK_RE = re.compile(r">\s*iter\s+(\d+)\s*</text>", re.IGNORECASE)
+
+
+def _find_action_breakdown_card_span(html_text: str) -> tuple[int, int] | None:
+    """Use stdlib HTMLParser to locate the innermost `<div class="card">` owning the Action Breakdown chart."""
+    from html.parser import HTMLParser
+
+    # Build 1-based line -> char-offset table so HTMLParser.getpos() maps cleanly into html_text.
+    line_offsets = [0]
+    for line in html_text.splitlines(keepends=True):
+        line_offsets.append(line_offsets[-1] + len(line))
+
+    def _to_offset(pos: tuple[int, int]) -> int:
+        lineno, col = pos
+        if 1 <= lineno <= len(line_offsets):
+            return line_offsets[lineno - 1] + col
+        return len(html_text)
+
+    class _CardLocator(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.div_stack: list[tuple[int, bool, bool, bool]] = []  # (start_off, is_card, has_svg, has_empty)
+            self.in_h3 = False
+            self.h3_buf: list[str] = []
+            self.h3_owner_idx: int | None = None
+            self.matched_card_idx: int | None = None
+            self.result: tuple[int, int] | None = None
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if self.result is not None:
+                return
+            t = tag.lower()
+            if t == "div":
+                cls_tokens = set()
+                for k, v in attrs:
+                    if k.lower() == "class" and v:
+                        cls_tokens.update(v.split())
+                is_card = "card" in cls_tokens
+                if "empty" in cls_tokens:
+                    for idx in range(len(self.div_stack) - 1, -1, -1):
+                        if self.div_stack[idx][1]:
+                            st_off, is_c, has_s, _ = self.div_stack[idx]
+                            self.div_stack[idx] = (st_off, is_c, has_s, True)
+                            break
+                self.div_stack.append((_to_offset(self.getpos()), is_card, False, False))
+            elif t == "h3":
+                self.in_h3 = True
+                self.h3_buf = []
+                # Find innermost enclosing `<div class="card">`
+                owner = None
+                for idx in range(len(self.div_stack) - 1, -1, -1):
+                    if self.div_stack[idx][1]:
+                        owner = idx
+                        break
+                self.h3_owner_idx = owner
+            elif t == "svg":
+                for idx in range(len(self.div_stack) - 1, -1, -1):
+                    if self.div_stack[idx][1]:
+                        st_off, is_c, _, has_e = self.div_stack[idx]
+                        self.div_stack[idx] = (st_off, is_c, True, has_e)
+                        break
+
+        def handle_data(self, data: str) -> None:
+            if self.in_h3 and self.result is None:
+                self.h3_buf.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if self.result is not None:
+                return
+            t = tag.lower()
+            if t == "h3":
+                if self.in_h3:
+                    heading = "".join(self.h3_buf).strip()
+                    if heading == "Tavern Action Breakdown (%)" and self.h3_owner_idx is not None:
+                        self.matched_card_idx = self.h3_owner_idx
+                    self.in_h3 = False
+                    self.h3_buf = []
+                    self.h3_owner_idx = None
+            elif t == "div" and self.div_stack:
+                idx = len(self.div_stack) - 1
+                start_off, is_card, has_svg, has_empty = self.div_stack.pop()
+                if self.matched_card_idx == idx and is_card:
+                    end_tag_start = _to_offset(self.getpos())
+                    end_tag_close = html_text.find(">", end_tag_start)
+                    if end_tag_close != -1 and (has_svg or has_empty):
+                        self.result = (start_off, end_tag_close + 1)
+                    self.matched_card_idx = None
+                elif self.matched_card_idx is not None and self.matched_card_idx > idx:
+                    self.matched_card_idx = None
+
+    parser = _CardLocator()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        return None
+    return parser.result
+
+
+def _upgrade_action_breakdown_in_html(html_text: str, data_dir: Path, run_name: str) -> str:
+    """Upgrade legacy 8-series Tavern Action Breakdown card in `<run>.html` to all 10 groups."""
+    if "Tavern Action Breakdown (%)" not in html_text:
+        return html_text
+
+    span = _find_action_breakdown_card_span(html_text)
+    if span is None:
+        return html_text
+    card_start, card_end = span
+    existing_card = html_text[card_start:card_end]
+    if "Choose/Act" in existing_card and "Hero/Gift" in existing_card:
+        return html_text
+
+    try:
+        rows = _load_run_metrics(data_dir, run_name)
+        if not rows:
+            return html_text
+        xs = [float(r["iteration"]) if _is_finite(r.get("iteration")) else float(idx + 1) for idx, r in enumerate(rows)]
+
+        action_series: list[tuple[str, list[float | None], str]] = []
+        valid_by_label: dict[str, int] = {}
+        valid_action_xs: list[float] = []
+        has_extra = False
+        row_has_any = [False] * len(rows)
+
+        for key, label, color in _ACTION_CHART_SPECS:
+            ys: list[float | None] = []
+            cnt = 0
+            for idx, r in enumerate(rows):
+                af = r.get("action_fracs") if isinstance(r, dict) else None
+                raw_v = af.get(key) if isinstance(af, dict) else None
+                if _is_finite(raw_v) and 0.0 <= float(raw_v) <= 1.0:
+                    ys.append(float(raw_v) * 100.0)
+                    cnt += 1
+                    row_has_any[idx] = True
+                    if key in ("activate_choose", "hero_other"):
+                        has_extra = True
+                else:
+                    ys.append(None)
+            valid_by_label[label] = cnt
+            action_series.append((label, ys, color))
+
+        if not has_extra:
+            return html_text
+
+        valid_action_xs = [x for x, ok in zip(xs, row_has_any) if ok]
+        if not valid_action_xs:
+            return html_text
+
+        # Non-regression guard for already-plotted charts: require parsed iter range AND full coverage
+        # (start <= embedded_min, end >= embedded_max) plus no loss of previously-plotted series.
+        if "<svg" in existing_card:
+            embedded_iters = [int(m.group(1)) for m in _ACTION_ITER_TICK_RE.finditer(existing_card)]
+            if not embedded_iters:
+                return html_text
+            if "<polyline" in existing_card and len(embedded_iters) < 2:
+                return html_text
+            if min(valid_action_xs) > min(embedded_iters) or max(valid_action_xs) < max(embedded_iters):
+                return html_text
+            for _, label, _ in _ACTION_CHART_SPECS:
+                if f"{label}: <b>" in existing_card and f"{label}: <b>-</b>" not in existing_card:
+                    if valid_by_label.get(label, 0) == 0:
+                        return html_text
+
+        new_card = _svg_line_chart(
+            "Tavern Action Breakdown (%)",
+            xs,
+            action_series,
+            y_min=0.0,
+            y_max=100.0,
+            val_fmt=".1f",
+            unit="%",
+            card_attr=' data-chart="action-breakdown"',
+            empty_text="Waiting for action breakdown metrics...",
+            help_key="action_breakdown",
+            hint=_ACTION_BREAKDOWN_HINT,
+        )
+    except Exception as exc:
+        print(f"[dashboard_receiver] Action breakdown upgrade skipped for {run_name} (non-fatal): {exc}", flush=True)
+        return html_text
+
+    return html_text[:card_start] + new_card + html_text[card_end:]
+
+
 def _has_pfsp_winrate_chart(html_text: str) -> bool:
     return 'data-chart="pfsp-winrate"' in html_text or "PFSP Win Rate vs Opponent Pool" in html_text
 
@@ -4112,6 +4312,7 @@ def make_handler(
                     injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, full_name, view_qs)
                     injected_html = _inject_eval_into_legacy_html(injected_html, data_dir, full_name, view_qs)
                     injected_html = _inject_stage2c_into_run_html(injected_html, data_dir, full_name)
+                    injected_html = _upgrade_action_breakdown_in_html(injected_html, data_dir, full_name)
                     injected_html = _inject_glossary_into_html(injected_html)
                     self._send(HTTPStatus.OK, injected_html.encode("utf-8"), "text/html; charset=utf-8")
                     return
@@ -4146,6 +4347,7 @@ def make_handler(
                     injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, full_name, view_qs)
                     injected_html = _inject_eval_into_legacy_html(injected_html, data_dir, full_name, view_qs)
                     injected_html = _inject_stage2c_into_run_html(injected_html, data_dir, full_name)
+                    injected_html = _upgrade_action_breakdown_in_html(injected_html, data_dir, full_name)
                     injected_html = _inject_glossary_into_html(injected_html)
                     self._send(HTTPStatus.OK, injected_html.encode("utf-8"), "text/html; charset=utf-8")
                     return
@@ -4170,6 +4372,7 @@ def make_handler(
                 injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, name, view_qs)
                 injected_html = _inject_eval_into_legacy_html(injected_html, data_dir, name, view_qs)
                 injected_html = _inject_stage2c_into_run_html(injected_html, data_dir, name)
+                injected_html = _upgrade_action_breakdown_in_html(injected_html, data_dir, name)
                 injected_html = _inject_glossary_into_html(injected_html)
                 self._send(HTTPStatus.OK, injected_html.encode("utf-8"), "text/html; charset=utf-8")
                 return

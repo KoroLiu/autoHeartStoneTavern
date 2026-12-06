@@ -213,7 +213,178 @@ def test_dashboard_render_and_receiver_roundtrip(tmp_path, monkeypatch):
             ]
         )
         assert (pulled_dir / "rung1_small_v2" / "metrics.jsonl").read_bytes() == got_metrics_bytes
-        assert json.loads((pulled_dir / "rung1_small_v2" / "eval.json").read_text(encoding="utf-8")) == eval_payload
+        assert (pulled_dir / "rung1_small_v2" / "eval.json").read_text(encoding="utf-8") == json.dumps(eval_payload) or json.loads((pulled_dir / "rung1_small_v2" / "eval.json").read_text(encoding="utf-8")) == eval_payload
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_dashboard_action_breakdown_renders_all_10_action_groups(tmp_path):
+    from autotavern_rl import dashboard, watchdog
+
+    receiver = _load_receiver_module()
+    assert receiver._ACTION_CHART_SPECS == dashboard._ACTION_CHART_SPECS
+    spec_keys = [k for k, _, _ in dashboard._ACTION_CHART_SPECS]
+    assert len(spec_keys) == len(watchdog.ACTION_GROUP_NAMES) == 10
+    assert set(spec_keys) == set(watchdog.ACTION_GROUP_NAMES)
+
+    run_dir = tmp_path / "runs" / "action_full10"
+    run_dir.mkdir(parents=True)
+    full_fracs = {
+        "play_mag": 0.274,
+        "activate_choose": 0.210,
+        "buy": 0.106,
+        "hero_other": 0.102,
+        "move": 0.063,
+        "end_turn": 0.048,
+        "refresh": 0.124,
+        "freeze": 0.043,
+        "sell": 0.019,
+        "upgrade": 0.011,
+    }
+    rows = [
+        {
+            "iteration": 1,
+            "wall_time_s": 1700000010.0,
+            "elapsed_s": 10.0,
+            "world_size": 4,
+            "avg_placement": 3.5,
+            "top4_rate": 0.65,
+            "top1_rate": 0.15,
+            "action_fracs": {**full_fracs, "hero_other": 1.5, "sell": -0.2},  # out-of-range skipped as None
+        },
+        {
+            "iteration": 2,
+            "wall_time_s": 1700000030.0,
+            "elapsed_s": 30.0,
+            "world_size": 4,
+            "avg_placement": 3.3,
+            "top4_rate": 0.70,
+            "top1_rate": 0.18,
+            "action_fracs": full_fracs,
+        },
+    ]
+    (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    _, doc, _ = write_dashboard(run_dir)
+    assert 'data-chart="action-breakdown"' in doc
+    for _, label, _ in dashboard._ACTION_CHART_SPECS:
+        assert f"{label}: <b>" in doc
+    assert "Choose/Act: <b>21.0%</b>" in doc
+    assert "Hero/Gift: <b>10.2%</b>" in doc
+    assert "Play/Mag: <b>27.4%</b>" in doc
+    assert "150.0%" not in doc
+    assert "-20.0%" not in doc
+    # Verify skipped point rendered as single <circle> (not 2-point <polyline>) for hero_other (#e2e8f0)
+    span = receiver._find_action_breakdown_card_span(doc)
+    assert span is not None
+    action_card = doc[span[0] : span[1]]
+    assert 'stroke="#e2e8f0"' not in action_card
+    assert 'fill="#e2e8f0"' in action_card
+
+
+def test_receiver_upgrades_legacy_8_series_action_breakdown_card_live(tmp_path):
+    receiver = _load_receiver_module()
+    data_dir = tmp_path / "vps_action10"
+    data_dir.mkdir()
+    run_name = "stage2c_legacy_8act"
+
+    full_fracs = {
+        "play_mag": 0.274,
+        "activate_choose": 0.210,
+        "buy": 0.106,
+        "hero_other": 0.102,
+        "move": 0.063,
+        "end_turn": 0.048,
+        "refresh": 0.124,
+        "freeze": 0.043,
+        "sell": 0.019,
+        "upgrade": 0.011,
+    }
+    rows = [
+        {"iteration": 1, "wall_time_s": 1700000010.0, "action_fracs": full_fracs},
+        {"iteration": 50, "wall_time_s": 1700001000.0, "action_fracs": full_fracs},
+    ]
+    (data_dir / f"{run_name}.metrics.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    (data_dir / f"{run_name}.json").write_text(
+        json.dumps({"run_name": run_name, "status": "running", "iteration": 50}), encoding="utf-8"
+    )
+    legacy_8_html = (
+        "<!doctype html><html><head><title>Legacy8</title></head><body>"
+        '<section class="grid">'
+        '<div class="card"><div class="card-hd"><span class="card-title-row"><h3>Tavern Action Breakdown (%)</h3></span>'
+        '<div class="legend"><span class="leg">Play/Mag: <b>27.400%</b></span></div></div>'
+        '<!-- </div> comment must not confuse parser -->'
+        '<div class="chart-hint">8 类操作</div>'
+        '<svg><text>iter 1</text><text>iter 50</text></svg></div>'
+        '<div class="card"><h3>Sibling Chart</h3><div class="empty">keep me</div></div>'
+        "</section></body></html>"
+    )
+    (data_dir / f"{run_name}.html").write_text(legacy_8_html, encoding="utf-8")
+
+    # 1. Upgrades legacy 8-series card in-place even with HTML comment `<!-- </div> -->` inside, without touching sibling
+    upgraded = receiver._upgrade_action_breakdown_in_html(legacy_8_html, data_dir, run_name)
+    assert upgraded.count("<h3>Tavern Action Breakdown (%)</h3>") == 1
+    assert "Choose/Act: <b>21.0%</b>" in upgraded
+    assert "Hero/Gift: <b>10.2%</b>" in upgraded
+    assert "<h3>Sibling Chart</h3>" in upgraded
+    assert "keep me" in upgraded
+    assert "<!-- </div>" not in upgraded
+
+    # 2. Idempotent fast-path: already-upgraded HTML is returned unchanged
+    assert receiver._upgrade_action_breakdown_in_html(upgraded, data_dir, run_name) == upgraded
+
+    # 3. Staleness & coverage guards (Codex P1 #1 & P2 #1):
+    # 3a. Embedded card has newer iter tick (iter 100) than metrics.jsonl (iter 50) -> keep original
+    newer_embedded = legacy_8_html.replace(">iter 50<", ">iter 100<")
+    assert receiver._upgrade_action_breakdown_in_html(newer_embedded, data_dir, run_name) == newer_embedded
+
+    # 3b. Partial metrics.jsonl (only iter 50, missing start iter 1) -> must NOT overwrite 1..50 chart
+    partial_run = "partial_history_run"
+    (data_dir / f"{partial_run}.metrics.jsonl").write_text(
+        json.dumps({"iteration": 50, "action_fracs": full_fracs}) + "\n", encoding="utf-8"
+    )
+    assert receiver._upgrade_action_breakdown_in_html(legacy_8_html, data_dir, partial_run) == legacy_8_html
+
+    # 3c. Metrics missing previously plotted Play/Mag series -> must NOT drop Play/Mag
+    missing_series_run = "missing_play_mag"
+    (data_dir / f"{missing_series_run}.metrics.jsonl").write_text(
+        "\n".join(
+            json.dumps({"iteration": it, "action_fracs": {"activate_choose": 0.21}}) for it in (1, 50)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert receiver._upgrade_action_breakdown_in_html(legacy_8_html, data_dir, missing_series_run) == legacy_8_html
+
+    # 3d. Plotted SVG card with unreadable iter ticks -> preserve original
+    unparseable_ticks = legacy_8_html.replace("iter 1", "t=1").replace("iter 50", "t=50")
+    assert receiver._upgrade_action_breakdown_in_html(unparseable_ticks, data_dir, run_name) == unparseable_ticks
+
+    # 3e. Non-chart plain card containing matching h3 without real svg/empty (even inside comment) -> leave untouched
+    plain_card = '<div class="card"><h3>Tavern Action Breakdown (%)</h3><!-- <div class="empty"></div> --><p>notes</p></div>'
+    assert receiver._upgrade_action_breakdown_in_html(plain_card, data_dir, run_name) == plain_card
+
+    # 4. Run whose metrics lack activate_choose & hero_other stays untouched
+    old_run = "no_extra_keys"
+    (data_dir / f"{old_run}.metrics.jsonl").write_text(
+        json.dumps({"iteration": 50, "action_fracs": {"play_mag": 0.5, "buy": 0.5}}) + "\n",
+        encoding="utf-8",
+    )
+    assert receiver._upgrade_action_breakdown_in_html(legacy_8_html, data_dir, old_run) == legacy_8_html
+
+    # 5. End-to-end HTTP GET /runs/<run>.html serves upgraded 10-series chart
+    srv = receiver.create_server("127.0.0.1", 0, data_dir, upload_token="up", view_token="vk")
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        served = direct.open(f"http://127.0.0.1:{port}/runs/{run_name}.html?key=vk").read().decode("utf-8")
+        assert "Choose/Act: <b>21.0%</b>" in served
+        assert "Hero/Gift: <b>10.2%</b>" in served
+        assert "<h3>Sibling Chart</h3>" in served
     finally:
         srv.shutdown()
         srv.server_close()
