@@ -607,3 +607,97 @@ def test_codex_r1_p1_regressions(tmp_path):
     assert [r["step"] for r in dashboard.load_eval_summaries(ev_demo)] == [25, 50]
     idx_html = receiver._render_index(vps_dir, "").decode("utf-8")
     assert "demo" in idx_html and "other_run" in idx_html and "10.42" in idx_html
+
+
+def test_bilingual_glossary_drawer_hints_and_idempotent_injection(tmp_path):
+    """Verify Chinese metric hints, ? help triggers, side glossary drawer, parity, and idempotent legacy injection."""
+    receiver = _load_receiver_module()
+
+    # Parity: dashboard.py and standalone dashboard_receiver.py must expose identical glossary keys
+    dash_keys = [item[0] for _, grp in dashboard._GLOSSARY_GROUPS for item in grp]
+    recv_keys = [item[0] for _, grp in receiver._GLOSSARY_GROUPS for item in grp]
+    assert dash_keys == recv_keys
+    assert len(dash_keys) == len(set(dash_keys)) and len(dash_keys) >= 15
+
+    # Local dashboard generation includes bilingual subtitles, chart hints, ? buttons, and side drawer
+    run_dir = tmp_path / "runs" / "bilingual_demo"
+    (run_dir / "evals" / "run1_step00000100").mkdir(parents=True)
+    rows = _make_pfsp_metrics_rows(n_iters=4)
+    (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    (run_dir / "evals" / "run1_step00000100" / "summary.json").write_text(
+        json.dumps(_make_eval_summary("run1_step00000100", t3_s=3.15, t4_s=5.90, r3_vs_l575=7.20)),
+        encoding="utf-8",
+    )
+    _, doc, _ = dashboard.write_dashboard(run_dir)
+    assert 'id="metric-glossary-drawer"' in doc
+    assert 'id="glossary-fab-btn"' in doc
+    assert 'id="glossary-search"' in doc
+    assert 'id="metric-glossary-pop"' in doc
+    assert 'class="chart-hint"' in doc
+    assert 'class="help-dot"' in doc
+    assert "外部考官成绩" in doc
+    assert "强档名次↓" in doc
+    assert "直接选牌80题↑" in doc
+    assert "指标白话解说" in doc
+
+    checker = _AnchorNestingChecker()
+    checker.feed(doc)
+    assert not checker.nested_found
+
+    # Idempotency: injecting glossary into modern HTML must NOT duplicate drawer/script/style
+    once = receiver._inject_glossary_into_html(doc)
+    assert once == doc
+    assert once.count('id="metric-glossary-drawer"') == 1
+
+    # Legacy HTML (pre-glossary) gets CSS + drawer + progressive annotator injected exactly once
+    legacy_html = (
+        "<!doctype html><html><head><title>Old</title></head><body>"
+        '<div class="wrap"><div class="kpi"><div class="lbl">Avg Placement</div></div>'
+        '<div class="card"><h3>Normalized Entropy (H / ln(K_valid), K>=2)</h3></div></div>'
+        "</body></html>"
+    )
+    enhanced = receiver._inject_glossary_into_html(legacy_html)
+    assert enhanced.count('id="metric-glossary-drawer"') == 1
+    assert enhanced.count('id="metric-glossary-style"') == 1
+    assert enhanced.count('id="metric-glossary-script"') == 1
+    assert receiver._inject_glossary_into_html(enhanced) == enhanced
+
+    # Receiver endpoints (/, /runs/<name>.html, /runs/<name>/evals.html, /runs/<name>/gpu.html) all include drawer
+    data_dir = tmp_path / "vps_gl"
+    data_dir.mkdir()
+    (data_dir / "old_run.json").write_text(
+        json.dumps({"run_name": "old_run", "status": "completed", "iteration": 50, "received_at": 1000.0}),
+        encoding="utf-8",
+    )
+    (data_dir / "old_run.html").write_text(legacy_html, encoding="utf-8")
+    (data_dir / "old_run.metrics.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    ev_dir = data_dir / "files" / "old_run" / "evals"
+    ev_dir.mkdir(parents=True)
+    (ev_dir / "run1_step00000050__summary.json").write_text(
+        json.dumps(_make_eval_summary("run1_step00000050", t3_s=3.40, r3_vs_l575=5.10)),
+        encoding="utf-8",
+    )
+
+    srv = receiver.create_server("127.0.0.1", 0, data_dir, upload_token="up", view_token="vk")
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        for path in (
+            "/?key=vk",
+            "/runs/old_run.html?key=vk",
+            "/runs/old_run/evals.html?key=vk",
+            "/runs/old_run/gpu.html?key=vk",
+        ):
+            with opener.open(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+                assert resp.status == 200
+                body = resp.read().decode("utf-8")
+            assert body.count('id="metric-glossary-drawer"') == 1, f"Missing/dup drawer on {path}"
+            assert 'id="glossary-fab-btn"' in body
+            chk = _AnchorNestingChecker()
+            chk.feed(body)
+            assert not chk.nested_found, f"Nested <a> on {path}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
