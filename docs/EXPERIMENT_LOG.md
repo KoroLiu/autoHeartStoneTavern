@@ -266,5 +266,23 @@ Archived in `results/stage2c_run1/run1_eval_summary.json`, `results/stage2c_audi
   - **`sample` (`ctrl -> no_immediate_move_undo`)**: T4 placement `5.586 -> 5.133` (`-0.453 [-1.023, +0.094]`), Turn 8/10/12 alive `119/68/49 -> 119/72/58`, `decisions_per_game` `226.12 -> 239.06` (`+5.72%`), Turn 10/12 `actions_this_turn` `29.68/28.55 -> 29.53/30.50`, Turn 10/12 `move_undo` `0.941/0.898 -> 0.125/0.190` (`-86.7% / -78.9%`), `move_cap` hits `3,923 -> 4,680`.
 - **Double-blind cross-model verdict (`docs/audits/2026-12-07_cross_model_stage2d_mA_diag.md`)**: **Skip Stage 2D-A dual-arm training** (`no_immediate_move_undo` kept at `False`). Under the 14-group factored action head (`model.py:343-353`, `eval_r1.py:211-215`), masking 1–2 inverse Move targets out of ~40 legal Moves leaves `exp(type_logits[MOVE])` mathematically invariant in `sample` and routes probability mass to substitute Moves until `move_cap=6` fires. Pivoted directly to **Stage 2D Mechanism B (`75% T3.25 + 25% T3.75` vs `100% T3.25` dual-arm 100-iter matched experiment)** before transitioning to Stage 3 (37.2 Season 15).
 
+### 8.5 Stage 2D Mechanism B Dual-Arm 100-Iter Experiment & 37.0.2 Closure (`results/stage2d_mB/stage2d_mB_summary.json`, 2026-12-07)
+- **Strict single-variable setup (`init_from = 2C-800`, 4 × RTX 4090 FP32, 100 iters = 6.55M aligned decisions/arm, `lr=3.0e-5`, `kl_anchor=0.03 (hold=25, end=100)`, `seed=42`)**:
+  - Manifest diff verified bit-identical except `mix_library_rung_mix` (`75% T3.25 + 25% T3.75` vs `100% T3.25`) and `mix_library_initial_rung` (`3.375` vs `3.25`).
+  - Telemetry parity: `100/100` unique iters each (`mix` resumed cleanly at iter 50 after GPU preemption), `non_exact_iters = 0` (`9,600/3,200` vs `12,800/0`), `max_first_mb_ratio_err <= 9.54e-6`, `0` NaN, `0` KL aborts, `0` inject_fail, `0` empty_fallback.
+- **Frozen 3-Ruler Paired Results (`SEEDSET_SELECT`, `n=512`/tier R1, 288-task R2 `network`, 256-table R3, 100% eval config parity across `2C-800`, `ctrl325`, `mix325_375`)**:
+
+| Arm | R1 T3 (s / g) | R1 T4 (s / g) | T4 Turn-10 Alive (s / g) | T4 Turn-12 Tier (s / g) | R2 Dec% / Micro% (`VR` / `PM`) | R3 Cand Mean (vs `L-575`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`2C-800` (Parent & 37.0.2 Champion)** | `2.350 /` **`2.229`** | `5.252 /` **`5.092`** | `292 /` **`311`** | `3.52 / 3.34` | **`37.46%` / `49.31%`** (`57` / `29`) | `2.479` (**`-1.709`**) |
+| `ctrl325` (`100% T3.25`, step 100) | `2.332 / 2.238` | `5.324 / 5.184` | `299 / 300` | `3.55 / 3.41` | `36.41%` / `49.31%` (`54` / `32`) | `2.449` (`-1.490`) |
+| `mix325_375` (`75/25`, step 100) | **`2.238`** `/ 2.230` | **`5.242`** `/ 5.283` | `288 / 300` | `3.45 / 3.25` | `34.63%` / `47.57%` (`52` / `29`) | **`2.424`** (`-1.633`) |
+
+- **Double-blind cross-model verdict (`docs/audits/2026-12-07_cross_model_stage2d_mB.md`)**:
+  1. **Null primary result**: All 4 T3/T4 paired CIs (`mix − ctrl` and `mix − 2C-800`) cross zero (`T4_greedy +0.100 [-0.227, +0.414]`, `T4_sample -0.082 [-0.398, +0.232]`, `T3_greedy -0.008 [-0.231, +0.213]`, `T3_sample -0.094 [-0.332, +0.141]`); R2 McNemar NS (`p=0.473` / `p=0.359`, net `-5` vs `2C-800` all in `value_rank`); R3 paired cross-arm diffs cross zero (`-0.025 [-0.182, +0.131]`).
+  2. **Consistent behavioral shift without scaling breakthrough**: `mix325_375` stayed lower-tier at Turn 12 across all 4 T3/T4 cells (`-0.073` to `-0.155` tier vs `ctrl325`), confirming that a 100-iter (6.55M decisions) difficulty bump on an un-scaled `text_emb=0` baseline nudges low-tier tempo rather than unlocking Tier 5–6 late-game scaling.
+  3. **37.0.2 Closure Decision**: Freeze `stage2c_run1_paper18m slim_step_00000800.pt` (`2C-800`) as the canonical 37.0.2 baseline; skip high-power `SEEDSET_ACCEPT` follow-up and close 37.0.2 experimentation in favor of Stage 3 (`37.2` foundation overhaul — see `docs/PROJECT_GUIDE_ZH.md` and `docs/STAGE3_BLUEPRINT_37_2.md`).
+
+
 
 
