@@ -170,7 +170,7 @@ def run_paired_diagnostic(
             "wall_s": round(float((treat_res.get("timing") or {}).get("wall_s") or 0.0), 2),
         },
         "paired_diff_treat_minus_ctrl": {
-            "mean": paired.get("mean"),
+            "mean": paired.get("mean_diff"),
             "lo": paired.get("lo"),
             "hi": paired.get("hi"),
             "n": paired.get("n"),

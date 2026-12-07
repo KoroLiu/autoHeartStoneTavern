@@ -380,6 +380,9 @@ def test_eval_r1_override_merge_and_diagnose_script_t0_smoke(tmp_path: Path) -> 
     )
     assert report["n_games"] == 4
     assert report["paired_diff_treat_minus_ctrl"]["n"] == 4
+    assert isinstance(report["paired_diff_treat_minus_ctrl"]["mean"], float)
+    assert isinstance(report["paired_diff_treat_minus_ctrl"]["lo"], float)
+    assert isinstance(report["paired_diff_treat_minus_ctrl"]["hi"], float)
     for arm in ("control", "treatment_no_immediate_move_undo"):
         assert report[arm]["decisions_per_game"] is not None and report[arm]["decisions_per_game"] > 0
         assert set(report[arm]["filter_hits"].keys()) == {"total", "freeze", "cancel", "move_cap", "move_undo", "empty_fallback"}
