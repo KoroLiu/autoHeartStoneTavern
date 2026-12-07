@@ -14,12 +14,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
+_SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
 import torch
 
+from autotavern_rl import artifact_sync
 from autotavern_rl.arena import load_policy
 from autotavern_rl.eval_r1 import compare_r1, evaluate_r1
 from autotavern_rl.firestone_curves import load_curves
@@ -85,9 +91,8 @@ def run_paired_diagnostic(
     if tier != "T0":
         if library_path is None or curves_path is None:
             raise ValueError(f"tier {tier} requires --library and --curves")
-        curves_raw = load_curves(curves_path)
-        curves = curves_raw["curves"]
-        curve_source = str(curves_raw.get("curve_source") or curves_path.stem)
+        curves, curve_meta = load_curves(curves_path)
+        curve_source = str(curve_meta.get("curve_source") or curves_path.stem)
 
     condition = f"diag_move_undo_{tier}_{decoding}_{n_games}"
     with tempfile.TemporaryDirectory(prefix="diag_move_undo_") as tmp_dir:
@@ -196,6 +201,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--out", default=None, help="Optional output JSON file path")
+    ap.add_argument("--push-run", default=None, help="Optional VPS run name to upload --out JSON under evals")
     args = ap.parse_args(argv)
 
     seedset_val = SEEDSETS[args.seedset]
@@ -218,6 +224,9 @@ def main(argv: list[str] | None = None) -> None:
         tmp.write_text(rendered, encoding="utf-8")
         os.replace(tmp, out_p)
         print(f"[diagnose_move_undo] Wrote report: {out_p}", flush=True)
+        if args.push_run and artifact_sync.is_configured():
+            ok = artifact_sync.upload_file(out_p, run=args.push_run, category="evals")
+            print(f"[diagnose_move_undo] VPS upload ({args.push_run}/evals/{out_p.name}): {ok}", flush=True)
     print(rendered, flush=True)
 
 
