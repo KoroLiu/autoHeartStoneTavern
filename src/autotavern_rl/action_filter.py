@@ -287,3 +287,14 @@ class ActionFilter:
                 rel = a[is_move] - A_MOVE_START
                 self.last_move_from[move_slots] = rel // N_BOARD
                 self.last_move_to[move_slots] = rel % N_BOARD
+
+    def reset_slots(self, slots: np.ndarray | list[int] | tuple[int, ...]) -> None:
+        """Reset per-turn counters and turn tracker for slots starting a fresh episode."""
+        idx = np.asarray(slots, dtype=np.int64).reshape(-1)
+        if idx.size == 0:
+            return
+        self.turn[idx] = -1.0
+        self.moves[idx] = 0
+        self.cancels[idx] = 0
+        self.last_move_from[idx] = -1
+        self.last_move_to[idx] = -1
