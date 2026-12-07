@@ -187,11 +187,16 @@ def test_init_from_zero_to_nonzero_text_emb_zero_inits_text_proj(tmp_path, tiny_
     emb_cache = tmp_path / "card_text_emb.npy"
     np.save(emb_cache, nonzero_emb)
 
-    from autotavern_rl import ppo_train
+    from autotavern_rl.card_text_emb import canonical_text_emb_sha256
 
     model_cfg_text = ModelConfig(**{**asdict(tiny_model_cfg), "use_text_emb": True})
     dst_dir = tmp_path / "runs" / "dst_nonzero_emb"
-    dst_cfg = _base_tiny_train_cfg(total_iterations=1, lr=0.0, init_from=str(src_ckpt_path))
+    dst_cfg = _base_tiny_train_cfg(
+        total_iterations=1,
+        lr=0.0,
+        init_from=str(src_ckpt_path),
+        text_emb_sha256=canonical_text_emb_sha256(nonzero_emb),
+    )
     run_training(model_cfg_text, dst_cfg, dst_dir, text_emb_cache=emb_cache, device_override="cpu")
 
     dst_ckpt = torch.load(CheckpointManager(dst_dir).latest_path(), map_location="cpu", weights_only=False)
