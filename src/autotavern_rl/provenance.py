@@ -34,6 +34,7 @@ MODEL_CFG_ALLOWLIST: frozenset[str] = frozenset(
         "move_cap",
         "no_refreeze",
         "cancel_cap",
+        "no_immediate_move_undo",
     }
 )
 
@@ -106,6 +107,8 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "n_games",
         "n_tables",
         "curve_source",
+        "no_immediate_move_undo",
+        "no_immediate_move_undo_override",
         "seedset_name",
         "iteration",
         "step",

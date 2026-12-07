@@ -30,6 +30,7 @@ class ModelConfig:
     move_cap: int = 6
     no_refreeze: bool = True
     cancel_cap: int = 2
+    no_immediate_move_undo: bool = False
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "ModelConfig":

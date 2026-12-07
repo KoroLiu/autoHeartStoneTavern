@@ -22,9 +22,10 @@ F_FROZEN: int = 15
 A_FREEZE: int = 2
 A_CANCEL: int = 7
 A_MOVE_START: int = 196
+N_BOARD: int = 7
 
 
-def filter_mask(
+def _filter_mask_with_stats(
     features: np.ndarray,
     mask: np.ndarray,
     moves_this_turn: np.ndarray | int,
@@ -32,11 +33,19 @@ def filter_mask(
     no_refreeze: bool = True,
     cancels_this_turn: np.ndarray | int = 0,
     cancel_cap: int = 2,
-) -> np.ndarray:
-    """Narrow `[B, 245]` boolean action mask to block reversible no-op loops.
+    no_immediate_move_undo: bool = False,
+    last_move_from: np.ndarray | int = -1,
+    last_move_to: np.ndarray | int = -1,
+) -> tuple[np.ndarray, dict[str, int]]:
+    """Narrow `[B, 245]` boolean action mask to block reversible no-op loops, returning per-family hit counts.
 
-    Guarantees that any row with at least one legal action in `mask` keeps at least one
-    legal action in the returned mask (falls back to the original row if filtering empties it).
+    In TavernGym (`crates/taverngym/src/recruit.rs::move_minion`), `Move(from, to)` executes:
+        `let m = b.remove(from); b.insert(to, m);`
+    With zero intervening non-Move actions on the same turn:
+      - `Move(to, from)` always restores the exact pre-Move board permutation.
+      - When `|from - to| == 1` (adjacent swap), `Move(from, to)` is identical to `Move(to, from)`
+        and also restores the exact pre-Move board permutation.
+      - No other `Move(u, v)` restores the prior board permutation.
     """
     out = np.array(mask, dtype=bool, copy=True)
     if out.ndim == 1:
@@ -47,26 +56,105 @@ def filter_mask(
         feats = np.asarray(features, dtype=np.float32)
         squeeze = False
 
+    orig = np.asarray(mask, dtype=bool)
+    orig_2d = orig[None, :] if squeeze else orig
     bsz = out.shape[0]
+
+    freeze_mask = np.zeros(bsz, dtype=bool)
+    cancel_mask = np.zeros(bsz, dtype=bool)
+    move_cap_mask = np.zeros(bsz, dtype=bool)
+    move_undo_mask = np.zeros(bsz, dtype=bool)
+
     if no_refreeze:
         frozen_rows = feats[:, F_FROZEN] > 0.5
+        freeze_mask = frozen_rows & out[:, A_FREEZE]
         out[frozen_rows, A_FREEZE] = False
 
     if move_cap > 0:
         moves_arr = np.broadcast_to(np.asarray(moves_this_turn, dtype=np.int64), (bsz,))
-        out[moves_arr >= int(move_cap), A_MOVE_START:] = False
+        capped = moves_arr >= int(move_cap)
+        move_cap_mask = capped & out[:, A_MOVE_START:].any(axis=1)
+        out[capped, A_MOVE_START:] = False
+
+    if no_immediate_move_undo:
+        lf = np.broadcast_to(np.asarray(last_move_from, dtype=np.int64), (bsz,))
+        lt = np.broadcast_to(np.asarray(last_move_to, dtype=np.int64), (bsz,))
+        valid_last = (lf >= 0) & (lf < N_BOARD) & (lt >= 0) & (lt < N_BOARD) & (lf != lt)
+        if bool(valid_last.any()):
+            rows_idx = np.flatnonzero(valid_last)
+            for ri in rows_idx:
+                f_i = int(lf[ri])
+                t_i = int(lt[ri])
+                hit = False
+                inv_act = A_MOVE_START + t_i * N_BOARD + f_i
+                if out[ri, inv_act]:
+                    out[ri, inv_act] = False
+                    hit = True
+                if abs(f_i - t_i) == 1:
+                    same_act = A_MOVE_START + f_i * N_BOARD + t_i
+                    if out[ri, same_act]:
+                        out[ri, same_act] = False
+                        hit = True
+                if hit:
+                    move_undo_mask[ri] = True
 
     if cancel_cap > 0:
         cancels_arr = np.broadcast_to(np.asarray(cancels_this_turn, dtype=np.int64), (bsz,))
-        out[cancels_arr >= int(cancel_cap), A_CANCEL] = False
+        c_capped = cancels_arr >= int(cancel_cap)
+        cancel_mask = c_capped & out[:, A_CANCEL]
+        out[c_capped, A_CANCEL] = False
 
     # Safety fallback: never turn a valid mask into an all-False row
-    orig = mask[None, :] if squeeze else mask
-    empty = ~out.any(axis=1)
-    if bool(empty.any()):
-        out[empty] = orig[empty]
+    empty = ~out.any(axis=1) & orig_2d.any(axis=1)
+    empty_fallback = int(empty.sum())
+    if empty_fallback > 0:
+        out[empty] = orig_2d[empty]
+        # Rows restored to orig had no net removals
+        freeze_mask[empty] = False
+        cancel_mask[empty] = False
+        move_cap_mask[empty] = False
+        move_undo_mask[empty] = False
 
-    return out[0] if squeeze else out
+    stats = {
+        "freeze": int(freeze_mask.sum()),
+        "cancel": int(cancel_mask.sum()),
+        "move_cap": int(move_cap_mask.sum()),
+        "move_undo": int(move_undo_mask.sum()),
+        "empty_fallback": empty_fallback,
+    }
+    return (out[0] if squeeze else out), stats
+
+
+def filter_mask(
+    features: np.ndarray,
+    mask: np.ndarray,
+    moves_this_turn: np.ndarray | int,
+    move_cap: int = 6,
+    no_refreeze: bool = True,
+    cancels_this_turn: np.ndarray | int = 0,
+    cancel_cap: int = 2,
+    no_immediate_move_undo: bool = False,
+    last_move_from: np.ndarray | int = -1,
+    last_move_to: np.ndarray | int = -1,
+) -> np.ndarray:
+    """Narrow `[B, 245]` boolean action mask to block reversible no-op loops.
+
+    Guarantees that any row with at least one legal action in `mask` keeps at least one
+    legal action in the returned mask (falls back to the original row if filtering empties it).
+    """
+    out, _ = _filter_mask_with_stats(
+        features=features,
+        mask=mask,
+        moves_this_turn=moves_this_turn,
+        move_cap=move_cap,
+        no_refreeze=no_refreeze,
+        cancels_this_turn=cancels_this_turn,
+        cancel_cap=cancel_cap,
+        no_immediate_move_undo=no_immediate_move_undo,
+        last_move_from=last_move_from,
+        last_move_to=last_move_to,
+    )
+    return out
 
 
 def _count_family_removals(orig: np.ndarray, out: np.ndarray) -> int:
@@ -89,33 +177,64 @@ class ActionFilter:
         move_cap: int = 6,
         no_refreeze: bool = True,
         cancel_cap: int = 2,
+        no_immediate_move_undo: bool = False,
     ) -> None:
         self.n_slots = int(n_slots)
         self.move_cap = int(move_cap)
         self.no_refreeze = bool(no_refreeze)
         self.cancel_cap = int(cancel_cap)
+        self.no_immediate_move_undo = bool(no_immediate_move_undo)
         self.turn = np.full(self.n_slots, -1.0, dtype=np.float32)
         self.moves = np.zeros(self.n_slots, dtype=np.int64)
         self.cancels = np.zeros(self.n_slots, dtype=np.int64)
-        # Telemetry: number of (row, action-family) pairs where a cap/no-refreeze rule removed
-        # at least one otherwise-legal action from the mask (Stage 2A `filter_cap_hits`).
+        self.last_move_from = np.full(self.n_slots, -1, dtype=np.int64)
+        self.last_move_to = np.full(self.n_slots, -1, dtype=np.int64)
+        # Telemetry: number of (row, action-family) pairs where a cap/no-refreeze/no-undo rule removed
+        # at least one otherwise-legal action from the mask (Stage 2A `filter_cap_hits`), plus per-family counts.
         self.cap_hits = 0
+        self.freeze_hits = 0
+        self.cancel_hits = 0
+        self.move_cap_hits = 0
+        self.move_undo_hits = 0
+        self.empty_fallback_hits = 0
 
     @classmethod
-    def from_model(cls, n_slots: int, model: torch.nn.Module) -> "ActionFilter":
+    def from_model(
+        cls,
+        n_slots: int,
+        model: torch.nn.Module,
+        *,
+        no_immediate_move_undo_override: bool | None = None,
+    ) -> "ActionFilter":
         """Build an ActionFilter matching `model.cfg` (or disabled defaults if absent)."""
         raw_model = model.module if hasattr(model, "module") else model
         cfg = getattr(raw_model, "cfg", None)
+        no_undo = (
+            bool(no_immediate_move_undo_override)
+            if no_immediate_move_undo_override is not None
+            else (bool(getattr(cfg, "no_immediate_move_undo", False)) if cfg is not None else False)
+        )
         return cls(
             n_slots=n_slots,
             move_cap=int(getattr(cfg, "move_cap", 0)) if cfg is not None else 0,
             no_refreeze=bool(getattr(cfg, "no_refreeze", False)) if cfg is not None else False,
             cancel_cap=int(getattr(cfg, "cancel_cap", 0)) if cfg is not None else 0,
+            no_immediate_move_undo=no_undo,
         )
 
     @property
     def active(self) -> bool:
-        return bool(self.move_cap > 0 or self.no_refreeze or self.cancel_cap > 0)
+        return bool(self.move_cap > 0 or self.no_refreeze or self.cancel_cap > 0 or self.no_immediate_move_undo)
+
+    def filter_stats(self) -> dict[str, int]:
+        return {
+            "total": int(self.cap_hits),
+            "freeze": int(self.freeze_hits),
+            "cancel": int(self.cancel_hits),
+            "move_cap": int(self.move_cap_hits),
+            "move_undo": int(self.move_undo_hits),
+            "empty_fallback": int(self.empty_fallback_hits),
+        }
 
     def apply(self, features: np.ndarray, mask: np.ndarray, idx: np.ndarray) -> np.ndarray:
         """Apply filter to rows corresponding to slot indices `idx`."""
@@ -127,8 +246,10 @@ class ActionFilter:
             reset_slots = idx[new_turn]
             self.moves[reset_slots] = 0
             self.cancels[reset_slots] = 0
+            self.last_move_from[reset_slots] = -1
+            self.last_move_to[reset_slots] = -1
             self.turn[reset_slots] = turns[new_turn]
-        out = filter_mask(
+        out, st = _filter_mask_with_stats(
             features=features,
             mask=mask,
             moves_this_turn=self.moves[idx],
@@ -136,14 +257,33 @@ class ActionFilter:
             no_refreeze=self.no_refreeze,
             cancels_this_turn=self.cancels[idx],
             cancel_cap=self.cancel_cap,
+            no_immediate_move_undo=self.no_immediate_move_undo,
+            last_move_from=self.last_move_from[idx],
+            last_move_to=self.last_move_to[idx],
         )
         self.cap_hits += _count_family_removals(np.asarray(mask, dtype=bool), out)
+        self.freeze_hits += st["freeze"]
+        self.cancel_hits += st["cancel"]
+        self.move_cap_hits += st["move_cap"]
+        self.move_undo_hits += st["move_undo"]
+        self.empty_fallback_hits += st["empty_fallback"]
         return out
 
     def record(self, idx: np.ndarray, actions: np.ndarray) -> None:
-        """Update per-slot Move and Cancel counters after actions are chosen."""
+        """Update per-slot Move/Cancel counters and immediate last-Move state after accepted actions."""
         if not self.active or len(idx) == 0:
             return
         a = np.asarray(actions, dtype=np.int64)
-        self.moves[idx] += (a >= A_MOVE_START).astype(np.int64)
+        is_move = a >= A_MOVE_START
+        self.moves[idx] += is_move.astype(np.int64)
         self.cancels[idx] += (a == A_CANCEL).astype(np.int64)
+        if self.no_immediate_move_undo:
+            non_move_slots = idx[~is_move]
+            if non_move_slots.size:
+                self.last_move_from[non_move_slots] = -1
+                self.last_move_to[non_move_slots] = -1
+            if bool(is_move.any()):
+                move_slots = idx[is_move]
+                rel = a[is_move] - A_MOVE_START
+                self.last_move_from[move_slots] = rel // N_BOARD
+                self.last_move_to[move_slots] = rel % N_BOARD
