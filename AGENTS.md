@@ -17,6 +17,7 @@ Canonical project guide for all AI coding agents (Claude Code, Antigravity, Code
   - Remote GPU runs auto-push gzipped `metrics.jsonl` and `--push-run` `eval.json` to the user's private VPS.
   - Pull locally via `python scripts/pull_vps_data.py --list` or `--all` (reads gitignored `.env.vps.local` in repo root).
   - Large `.pt` weights (~72 MB slim / ~215 MB full) stay off Git history (use GitHub Releases for milestone weights).
+- **Plain-Chinese task guide cards (Dashboard UX)**: Every new training config (`configs/*.yaml`) should define `task_brief` (`tag`, `what`, `why`, `watch` in plain Chinese, no local paths), every new side worker (`lab_guard.py --side-worker`) should pass `--summary` or register an auto-summary rule, and every VPS monitoring page must render a top-level `#task-brief-section` guide card explaining what is running, why it is running, and the 1–2 key metrics to watch (covered by unit tests).
 
 ## 3. Core RL & Distributed Invariants (Do Not Break)
 - **Action Space**: Keep `factored: true` (14 action-type groups in `model.py`) + `ActionFilter` (`action_filter.py`: `move_cap=6, no_refreeze=True, cancel_cap=2`) applied identically in rollout and evaluation, with `record()` called strictly **after** `env.step()` on non-rejected actions.

@@ -772,6 +772,378 @@ def _inject_glossary_into_html(html_text: str) -> str:
         out = out + widget
     return out
 
+
+_TASK_BRIEF_CSS = """
+  .tb-panel { background:linear-gradient(135deg,#132236 0%,#111927 100%); border:1px solid #274163; border-left:3px solid #38bdf8; border-radius:12px; padding:12px 14px; margin-bottom:14px; }
+  .tb-panel-hd { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:9px; }
+  .tb-panel-title { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .tb-panel-title h2 { font-size:14.5px; margin:0; color:#f8fafc; }
+  .tb-tag { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; background:#163452; color:#7dd3fc; border:1px solid #295885; }
+  .tb-src { font-size:11px; color:#94a3b8; }
+  .tb-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:10px; }
+  .tb-item { background:#101725; border:1px solid #213149; border-radius:8px; padding:9px 11px; }
+  .tb-item-watch { background:#0f2024; border-color:#1f5856; }
+  .tb-k { font-size:11px; font-weight:700; color:#7dd3fc; margin-bottom:4px; }
+  .tb-item-watch .tb-k { color:#4ade80; }
+  .tb-v { font-size:12.5px; line-height:1.55; color:#e2e8f0; margin:0; }
+  .tb-compact { background:#111a2b; border:1px solid #22344f; border-left:3px solid #38bdf8; border-radius:8px; padding:8px 10px; margin:6px 0 8px 0; font-size:12px; line-height:1.5; }
+  .tb-c-top { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:4px; }
+  .tb-c-row { margin:2px 0; color:#dbeafe; }
+  .tb-c-lbl { display:inline-block; font-size:11px; font-weight:700; color:#7dd3fc; margin-right:5px; }
+  .tb-c-watch { color:#bbf7d0; }
+  .tb-c-watch .tb-c-lbl { color:#4ade80; }
+  .sw-plain { display:block; font-size:11.5px; color:#93c5fd; margin-top:2px; line-height:1.45; }
+"""
+
+_TASK_BRIEF_LIMITS: dict[str, int] = {
+    "tag": 48,
+    "what": 240,
+    "why": 240,
+    "watch": 240,
+}
+
+
+_LOCAL_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"'<>|、，,；;：:）\]」]+|(?:(?<=^)|(?<=[\s(\[「（、，,；;：:]))(?:~/[^\s\"'<>|、，,；;：:）\]」]+|/[A-Za-z0-9._-]+(?:/[^\s\"'<>|）\]」]+)+))"
+)
+
+
+def _redact_local_paths(text: str) -> str:
+    return _LOCAL_PATH_RE.sub("[path]", text)
+
+
+def _clean_brief_text(raw: Any, max_len: int) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = _redact_local_paths(re.sub(r"\s+", " ", raw).strip())
+    if not cleaned:
+        return None
+    cleaned = cleaned[:max_len]
+    try:
+        cleaned.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return None
+    return cleaned
+
+
+def _normalize_task_brief(raw: Any) -> dict[str, str] | None:
+    """Validate and sanitize a Chinese task brief using a strict field allowlist."""
+    if isinstance(raw, str):
+        what = _clean_brief_text(raw, _TASK_BRIEF_LIMITS["what"])
+        return {"what": what} if what else None
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, str] = {}
+    for key, limit in _TASK_BRIEF_LIMITS.items():
+        val = _clean_brief_text(raw.get(key), limit)
+        if val:
+            out[key] = val
+    if not out:
+        return None
+    src = raw.get("source")
+    if isinstance(src, str) and src.strip().lower() in ("explicit", "auto"):
+        out["source"] = src.strip().lower()
+    return out
+
+
+def _auto_task_brief_from_name(
+    run_name: str,
+    *,
+    metrics_rows: Sequence[dict[str, Any]] | None = None,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    rn = (run_name or "").strip().lower()
+    m = meta or {}
+    rows = metrics_rows or ()
+    has_lib = _is_finite(m.get("library_rung")) or any(
+        isinstance(r, dict) and (_is_finite(r.get("library_rung")) or _is_finite(r.get("library_rung_used")))
+        for r in rows[-5:]
+    )
+    has_pfsp = _is_finite(m.get("pfsp_init_win_rate")) or any(
+        isinstance(r, dict) and isinstance(r.get("pfsp"), dict) for r in rows[-5:]
+    )
+
+    if "smoke" in rn:
+        stage_lbl = "Stage 2B" if "stage2b" in rn else ("Stage 2A" if "stage2a" in rn else "工程")
+        return {
+            "tag": f"{stage_lbl} 冒烟验证",
+            "what": "短轮次冒烟测试（约 20 轮），专门跑通新代码的热启、断点续训、数值精度、监控与 VPS 回传链路。",
+            "why": "在砸 4 张显卡跑几百轮正式训练前，先用几分钟确认代码不崩、不出现 NaN、存档与断点续训严丝合缝。",
+            "watch": "重点看「是否 0 告警/0 异常跑完」和「训练名次、EV 裁判准度、吞吐速度是否正常启动」。",
+        }
+    if "stage2c" in rn or has_lib:
+        return {
+            "tag": "主线训练 · Stage 2C",
+            "what": "18M 大模型 4 卡主线训练，采用 2/2/1/3 席位（2 己方 + 2 历史强档 + 1 电脑 + 3 席自适应标定对手库），接续 2B 第 800 轮权重继续冲刺。",
+            "why": "Stage 2B 在 T3/T4 外考撞到了上限，因为训练桌缺高强度外部压力；本轮引入会自动升难度的标定库，逼模型学会中后期提战力。",
+            "watch": "重点看「R1 T3 / T4 外考名次（越低越好，能否跌破 2B 的 2.70 / 5.54）」和「自适应库难度档位（能否稳步突破 T3.25）」。",
+        }
+    if "ctrl_4v4" in rn:
+        return {
+            "tag": "18M 因果对照 · 无 PFSP",
+            "what": "18M 大模型 4 卡对照组（100 轮），保持 4v4 弱电脑环境、不开 PFSP 历史池（保留热启与 KL 锚点）。",
+            "why": "和 Stage 2B 主线做单变量对照，专门确认实力上涨究竟是不是 PFSP 自博弈池带来的，还是单纯多训 100 轮的红利。",
+            "watch": "重点看「第 100 轮 R1 T3 名次与 R2 选牌率」对比 Stage 2B 主线同轮次的差距。",
+        }
+    if "ctrl_no_anchor" in rn:
+        return {
+            "tag": "18M 因果对照 · 无 KL 锚点",
+            "what": "18M 大模型 4 卡对照组（100 轮），开 PFSP 历史对手池但关闭前 100 轮 KL Anchor 锚点约束。",
+            "why": "验证关掉 KL 锚点后，模型刚切入新环境时会不会把第一阶段学到的基础选牌能力洗掉或引发策略大抖动。",
+            "watch": "重点看「R2 Policy-Map 选牌准确率（是否守住 25% 底线）」和「前 50 轮 Approx KL 更新步幅是否飙升」。",
+        }
+    if "abl_small_base" in rn:
+        return {
+            "tag": "小模型消融 · 基准组",
+            "what": "3M 小模型 2 卡单变量消融基准组（200 轮，沿用 gae_lambda=0.995 与联合熵 joint）。",
+            "why": "用便宜快速的小模型给消融实验定基准尺子，用来和改 GAE（lam1）或改熵公式（type_ent）的变体直接比输赢。",
+            "watch": "重点看「尾段训练名次（越低越好）」和「EV 裁判准度（越高越稳）」，作为其余消融组的对照基线。",
+        }
+    if "abl_small_lam1" in rn:
+        return {
+            "tag": "小模型消融 · GAE λ=1.0",
+            "what": "3M 小模型 2 卡消融实验（200 轮），仅把信用分配参数 gae_lambda 从 0.995 改成 1.0（纯整局蒙特卡洛回报）。",
+            "why": "测试长对局里去掉时间折扣会不会帮模型更好学会后期发力，还是会让裁判估值方差变大、拖垮学习。",
+            "watch": "重点看「尾段平均名次」和「EV 裁判准度」——若明显劣于 base 组就果断否决 λ=1.0。",
+        }
+    if "abl_small_type_ent" in rn:
+        return {
+            "tag": "小模型消融 · 仅动作类型熵",
+            "what": "3M 小模型 2 卡消融实验（200 轮），仅把熵正则从联合熵（joint）改成仅算动作大类熵（type_only）。",
+            "why": "验证去掉子目标数量偏置后，能不能减少冗余挪位置操作同时保住探索多样性、提升平均名次。",
+            "watch": "重点看「尾段平均名次」和「Norm Entropy 探索多样性（避免跌破 0.12 僵化红线）」。",
+        }
+    if "stage2b" in rn:
+        return {
+            "tag": "主线训练 · Stage 2B",
+            "what": "18M 大模型 4 卡 PFSP 自博弈主线训练（2 己方 + 4 历史快照 + 2 电脑），从第一阶段 L-600 热启并带前 100 轮 KL 锚点。",
+            "why": "解决第一阶段只打弱电脑导致的过拟合和残局选牌退化，让模型和不断变强的历史自己互打来拉升实战上限。",
+            "watch": "重点看「R1 T3 名次（越低越强，基准 3.68）」和「PFSP 对起跑线 L-600 胜率（稳居 50% 以上持续上涨）」。",
+        }
+    if "paper18m_stage1" in rn or "stage1" in rn:
+        return {
+            "tag": "Stage 1 主线 · 18M 基线",
+            "what": "18M 论文规格大模型第一阶段训练（600 轮，4v4 混合电脑桌，启用 14 类分解动作头与 ActionFilter 防刷步）。",
+            "why": "从零把大模型先在规则电脑桌里训到稳定吃鸡，产出 Stage 2 的热启起跑线 L-600 与留出考官 L-575。",
+            "watch": "重点看「1打7 实战名次（压到 1.77、前四率 96.5%）」和「TavernBench 残局考分（暴露后期过拟合弱电脑）」。",
+        }
+    if "small_factored" in rn:
+        return {
+            "tag": "架构验证 · 分解动作头",
+            "what": "3M 小模型架构验证跑（200 轮，4v4 混合电脑），首次启用 14 类分解动作头 + ActionFilter。",
+            "why": "验证新动作空间能不能彻底治好旧版的「疯狂挪位置死循环」顽疾，为 18M 大模型铺路。",
+            "watch": "重点看「Dec / Game 每局步数（降回 300 左右的正常区间）」和「1打7 名次（是否冲进 2.50 以内）」。",
+        }
+    if "rung1_small_v2" in rn:
+        return {
+            "tag": "早期基线 · 扁平动作头 v2",
+            "what": "早期 3M 小模型（旧版扁平 245 动作头，1打7 规则电脑），加上了每回合操作次数上限。",
+            "why": "摸底旧版扁平动作头加上步数上限后，能不能摆脱刷免费动作、学会正常买卖打牌。",
+            "watch": "重点看「动作拆解里的 Move 占比（仍高达 80%+，直接证明必须升级分解动作头）」。",
+        }
+    if "rung1_small_v1" in rn:
+        return {
+            "tag": "早期试探 · 无上限扁平头",
+            "what": "最早的 3M 小模型首跑（旧版扁平 245 动作头，无回合步数上限，第 101 轮触发异常熔断）。",
+            "why": "首次跑通模拟器与 PPO 闭环，暴露了免费挪位置/冻结会被模型刷成 15,000 步/局的致命问题。",
+            "watch": "重点看「Dec / Game 每局步数（飙到 15,000+ 触发熔断）」，这是后来设计 ActionFilter 的直接原因。",
+        }
+
+    model_lbl = "18M 大模型" if ("18m" in rn or "paper" in rn) else ("3M 小模型" if "small" in rn else "RL 策略模型")
+    ws_val = _safe_int(m.get("world_size"), 0)
+    gpu_lbl = f" {ws_val} 卡" if ws_val > 0 else ""
+    if "stage3" in rn:
+        tag = "主线训练 · Stage 3"
+    elif "stage2d" in rn:
+        tag = "主线训练 · Stage 2D"
+    elif "ctrl" in rn:
+        tag = "对照实验"
+    elif "abl" in rn:
+        tag = "消融实验"
+    else:
+        tag = "强化学习训练任务"
+
+    mode_str = str(m.get("mode") or (rows[-1].get("mode") if rows and isinstance(rows[-1], dict) else "") or "")
+    if has_pfsp:
+        mode_desc = "PFSP 历史自博弈池"
+        watch = "重点看「R1 T3 / T4 外考名次（越低越强）」和「PFSP 对基准胜率（稳居 50% 以上上涨）」。"
+    elif mode_str == "mixed":
+        mode_desc = "4v4 混合电脑桌"
+        watch = "重点看「训练平均名次（越低越好，目标 ≤ 3.5）」和「前四率 / EV 裁判准度」。"
+    elif mode_str == "selfplay":
+        mode_desc = "8 席纯自博弈桌"
+        watch = "重点看「外部 R1/R2/R3 考分」和「EV 裁判准度 / 探索多样性（避免跌破 0.12）」。"
+    else:
+        mode_desc = "酒馆战棋离线仿真训练"
+        watch = "重点看「R1 外考平均名次（越低越好）」和「EV 裁判准度 / 每局步数（正常 250～380）」。"
+
+    return {
+        "tag": tag,
+        "what": f"{model_lbl}{gpu_lbl}训练任务，当前模式为{mode_desc}。",
+        "why": "验证该阶段策略/超参方案在酒馆战棋离线环境里的真实上分能力与稳定性。",
+        "watch": watch,
+    }
+
+
+def _infer_task_brief(
+    run_name: str,
+    *,
+    meta: dict[str, Any] | None = None,
+    metrics_rows: Sequence[dict[str, Any]] | None = None,
+    page_kind: str = "train",
+) -> dict[str, str]:
+    base = _auto_task_brief_from_name(run_name, metrics_rows=metrics_rows, meta=meta)
+    explicit = _normalize_task_brief((meta or {}).get("task_brief"))
+    out = dict(base)
+    if explicit:
+        explicit_src = explicit.get("source")
+        for key in ("tag", "what", "why", "watch"):
+            if key in explicit:
+                out[key] = explicit[key]
+        out["source"] = "auto" if explicit_src == "auto" else "explicit"
+    else:
+        out["source"] = "auto"
+
+    if page_kind == "eval":
+        out["what"] = (
+            f"这是 {run_name} 的离线三把考官尺子成绩单（R1 实战五档名次 / R2 288 题残局笔试 / R3 天梯互打）。"
+            f"原任务：{out['what']}"
+        )
+        out["why"] = (
+            "训练桌名次会随对手同步变强而看起来走平，只有用永不进训练池的固定考官尺子，才能客观判断模型到底变强了多少。"
+        )
+        out["watch"] = (
+            "重点看「R1 T3 / T4 平均名次（越低越强，低于虚线即超过起跑线 L-600）」和「R2 Policy-Map 选牌率（守住 25% 底线）与 R3 vs L-575 天梯差（>0 算赢）」。"
+        )
+    elif page_kind == "gpu":
+        out["what"] = f"这是 {run_name} 独占物理显卡的实时体检页（已自动剔除别人占用的卡）。原任务：{out['what']}"
+        out["why"] = "用来一眼确认训练有没有真正吃满显卡算力、有没有显存泄漏或过热降频，避免白烧机时。"
+        out["watch"] = (
+            "重点看「显存 VRAM 曲线（平稳不持续爬升 = 无泄漏）」和「核心温度（<72°C 凉爽，>82°C 偏热）」；算力利用率在 20%～100% 呈锯齿波属于正常同步 PPO 节奏。"
+        )
+    return out
+
+
+def _infer_worker_plain_summary(worker: dict[str, Any]) -> str:
+    explicit = _clean_brief_text(worker.get("summary"), 240)
+    if explicit:
+        return explicit
+    wname = str(worker.get("worker_name") or "").lower()
+    kind = str(worker.get("kind") or "task").lower()
+    target = str(worker.get("target_run") or "")
+    detail = str(worker.get("detail") or "")
+    if kind == "eval" or wname.startswith("eval_"):
+        shard_m = re.search(r"shard\s*(\d+/\d+)", detail, re.IGNORECASE)
+        stride_m = re.search(r"stride\s*(\d+)", detail, re.IGNORECASE)
+        shard_txt = f"（第 {shard_m.group(1)} 路并行分片）" if shard_m else ""
+        stride_txt = f"每隔 {stride_m.group(1)} 轮抽考一次，" if stride_m else ""
+        return (
+            f"正在给 {target or '主线模型'} 跑离线三把尺子外考{shard_txt}："
+            f"{stride_txt}考完自动把 R1/R2/R3 成绩汇总到右侧评估页。"
+        )
+    if "build_r2c" in wname or "library" in wname:
+        return "离线构建 Stage 2C 混合标定对手库（规则电脑 + 2B 强策略轨迹），用来给模型提供高强度中后期对手。"
+    if "ctrl_4v4" in wname:
+        return "跑 18M 无 PFSP 对照实验，验证实力提升是不是来自历史自博弈池。"
+    if "ctrl_no_anchor" in wname:
+        return "跑 18M 无 KL 锚点对照实验，验证关掉锚点会不会洗掉前期基础选牌能力。"
+    if kind == "train":
+        return f"礼让式后台训练任务（关联 {target or '实验'}），空闲显卡就绪后自动跑并同步看板。"
+    return "实验室空闲显卡上的礼让式后台任务（遇他人用卡自动暂停，空闲后自动续跑）。"
+
+
+def _render_task_brief_compact(brief: dict[str, str]) -> str:
+    tag = html.escape(str(brief.get("tag") or "训练任务"))
+    what = html.escape(str(brief.get("what") or "-"))
+    why = html.escape(str(brief.get("why") or "-"))
+    watch = html.escape(str(brief.get("watch") or "-"))
+    src = str(brief.get("source") or "auto")
+    src_lbl = "自带摘要" if src == "explicit" else "自动识别"
+    return (
+        f'<div class="tb-compact" data-source="{html.escape(src)}">'
+        f'<div class="tb-c-top"><span class="tb-tag">{tag}</span><span class="tb-src">{html.escape(src_lbl)}</span></div>'
+        f'<div class="tb-c-row"><span class="tb-c-lbl">在跑什么</span>{what}</div>'
+        f'<div class="tb-c-row"><span class="tb-c-lbl">为什么跑</span>{why}</div>'
+        f'<div class="tb-c-row tb-c-watch"><span class="tb-c-lbl">重点看</span>{watch}</div>'
+        f'</div>'
+    )
+
+
+def _render_task_brief_panel(
+    run_name: str,
+    brief: dict[str, str],
+    *,
+    page_kind: str = "train",
+) -> str:
+    tag = html.escape(str(brief.get("tag") or "训练任务"))
+    what = html.escape(str(brief.get("what") or "-"))
+    why = html.escape(str(brief.get("why") or "-"))
+    watch = html.escape(str(brief.get("watch") or "-"))
+    src = str(brief.get("source") or "auto")
+    src_lbl = "新任务自带中文摘要" if src == "explicit" else "自动识别任务说明"
+    heading = {
+        "eval": "🧭 评估页任务说明卡（一眼看懂）",
+        "gpu": "🧭 显卡监控说明卡（一眼看懂）",
+    }.get(page_kind, "🧭 任务说明卡（一眼看懂）")
+    return (
+        f'<section id="task-brief-section" class="tb-panel" data-source="{html.escape(src)}">'
+        f'<div class="tb-panel-hd">'
+        f'<div class="tb-panel-title"><h2>{html.escape(heading)}</h2>'
+        f'<span class="tb-tag">{tag}</span></div>'
+        f'<span class="tb-src">{html.escape(src_lbl)}</span>'
+        f'</div>'
+        f'<div class="tb-grid">'
+        f'<div class="tb-item"><div class="tb-k">📌 在跑什么</div><p class="tb-v">{what}</p></div>'
+        f'<div class="tb-item"><div class="tb-k">🎯 为什么要跑</div><p class="tb-v">{why}</p></div>'
+        f'<div class="tb-item tb-item-watch"><div class="tb-k">👀 重点看这 1～2 个指标</div><p class="tb-v">{watch}</p></div>'
+        f'</div>'
+        f'</section>'
+    )
+
+
+_TASK_BRIEF_SECTION_RE = re.compile(
+    r"""<section\b[^>]*\bid\s*=\s*(?:"task-brief-section"|'task-brief-section')[^>]*>.*?</section>""",
+    re.IGNORECASE | re.DOTALL,
+)
+_BODY_OPEN_RE = re.compile(r"<body\b[^>]*>", re.IGNORECASE)
+
+
+def _inject_task_brief_into_run_html(html_text: str, data_dir: Path, run_name: str) -> str:
+    """Idempotently inject or refresh top-of-page plain-Chinese task guide card in `<run>.html`."""
+    try:
+        meta = _read_json(data_dir / f"{run_name}.json") or {}
+        tail_rows = _load_run_metrics(data_dir, run_name, max_lines=5, max_read_bytes=128 * 1024)
+        brief = _infer_task_brief(run_name, meta=meta, metrics_rows=tail_rows, page_kind="train")
+        panel_html = _render_task_brief_panel(run_name, brief, page_kind="train")
+    except Exception as exc:
+        print(f"[dashboard_receiver] Task brief injection skipped for {run_name} (non-fatal): {exc}", flush=True)
+        return html_text
+
+    out = html_text
+    if 'id="task-brief-style"' not in out and ".tb-panel {" not in out:
+        style_tag = f'<style id="task-brief-style">{_TASK_BRIEF_CSS}</style>'
+        if "</head>" in out:
+            out = out.replace("</head>", f"{style_tag}\n</head>", 1)
+        else:
+            panel_html = style_tag + panel_html
+
+    # If the uploaded HTML already has a task-brief section (e.g. an auto fallback on a later status push),
+    # replace it in-place so the detail page always stays in sync with the canonical saved brief in `<run>.json`.
+    if _TASK_BRIEF_SECTION_RE.search(out):
+        return _TASK_BRIEF_SECTION_RE.sub(lambda _m: panel_html, out, count=1)
+
+    hdr_end = out.find("</header>")
+    if hdr_end != -1:
+        pos = hdr_end + len("</header>")
+        return out[:pos] + f"\n  {panel_html}" + out[pos:]
+    if '<div class="wrap">' in out:
+        return out.replace('<div class="wrap">', f'<div class="wrap">\n  {panel_html}', 1)
+    body_m = _BODY_OPEN_RE.search(out)
+    if body_m:
+        pos = body_m.end()
+        return out[:pos] + f"\n{panel_html}" + out[pos:]
+    return panel_html + out
+
 _GPU_MONITOR_CSS = """
   .gpu-section { margin-bottom:16px; background:#121824; border:1px solid #243044; border-radius:12px; padding:14px; }
   .gpu-sec-hd { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
@@ -1929,6 +2301,11 @@ def render_gpu_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> by
         )
 
     reason_html = f'<div class="sub-reason">{html.escape(reason)}</div>' if reason else ""
+    gpu_brief_html = _render_task_brief_panel(
+        run_name,
+        _infer_task_brief(run_name, meta=meta, metrics_rows=metrics_rows, page_kind="gpu"),
+        page_kind="gpu",
+    )
     page = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1949,6 +2326,7 @@ def render_gpu_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> by
   .pill {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; background:#1e3a5f; color:#7dd3fc; }}
   .sub-reason {{ color:#93c5fd; }}
   a {{ color:#38bdf8; text-decoration:none; }}
+  {_TASK_BRIEF_CSS}
   {_GPU_MONITOR_CSS}
   {_GLOSSARY_CSS}
 </style>
@@ -1968,6 +2346,7 @@ def render_gpu_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> by
     <span>iter <b>{iteration}</b></span>
     {reason_html}
   </div>
+  {gpu_brief_html}
   {body_section}
 </div>
 {_render_glossary_widget()}
@@ -3173,6 +3552,11 @@ def render_evals_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> 
         )
 
     reason_html = f'<div class="sub-reason">{html.escape(reason)}</div>' if reason else ""
+    eval_brief_html = _render_task_brief_panel(
+        run_name,
+        _infer_task_brief(run_name, meta=meta, metrics_rows=metrics_rows, page_kind="eval"),
+        page_kind="eval",
+    )
     page = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -3193,6 +3577,7 @@ def render_evals_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> 
   .pill {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; background:#143828; color:#4ade80; }}
   .sub-reason {{ color:#93c5fd; }}
   a {{ color:#38bdf8; text-decoration:none; }}
+  {_TASK_BRIEF_CSS}
   {_EVAL_PROGRESS_CSS}
   {_GLOSSARY_CSS}
 </style>
@@ -3213,6 +3598,7 @@ def render_evals_page_html(data_dir: Path, run_name: str, view_qs: str = "") -> 
     <span>iter <b>{iteration}</b></span>
     {reason_html}
   </div>
+  {eval_brief_html}
   {body_section}
 </div>
 {_render_glossary_widget()}
@@ -3488,6 +3874,10 @@ def _validate_worker_payload(body: Any) -> tuple[dict[str, Any] | None, str]:
     detail, err_d = _clean_utf8_text(body.get("detail"), 200)
     if detail is None:
         return None, f"Invalid detail: {err_d}"
+    summary_txt, err_s = _clean_utf8_text(body.get("summary"), 240)
+    if summary_txt is None:
+        return None, f"Invalid summary: {err_s}"
+    summary_txt = _redact_local_paths(summary_txt)
     reason, err_r = _clean_utf8_text(body.get("reason"), 200)
     if reason is None:
         return None, f"Invalid reason: {err_r}"
@@ -3504,6 +3894,7 @@ def _validate_worker_payload(body: Any) -> tuple[dict[str, Any] | None, str]:
         "kind": kind,
         "target_run": target_run,
         "detail": detail,
+        "summary": summary_txt,
         "reason": reason,
         "launch": launch,
         "rc": rc,
@@ -3679,6 +4070,8 @@ def _render_side_workers_section(
             detail = str(w.get("detail") or "")
             reason = str(w.get("reason") or "")
             note = f"{detail} · {reason}" if (detail and reason) else (detail or reason or "-")
+            plain_sum = _infer_worker_plain_summary(w)
+            plain_html = f'<span class="sw-plain">{html.escape(plain_sum)}</span>' if plain_sum else ""
             target = w.get("target_run")
             if isinstance(target, str) and _RUN_NAME_RE.match(target) and not target.startswith(".") and _run_exists(data_dir, target):
                 t_href = (
@@ -3697,7 +4090,7 @@ def _render_side_workers_section(
                 f"<td><b>{html.escape(wname)}</b></td>"
                 f'<td><span class="pill {pill_cls}">{html.escape(pill_txt)}</span></td>'
                 f"<td>{html.escape(gpu_str)}</td>"
-                f'<td class="sw-detail">{html.escape(note)}</td>'
+                f'<td class="sw-detail">{html.escape(note)}{plain_html}</td>'
                 f"<td>{target_html}</td>"
                 f'<td class="sw-ts">{updated}</td>'
                 f"</tr>"
@@ -3901,12 +4294,19 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
             badges += f'<span class="pill p-eval">2C T{lr_f:.2f}</span>'
             lib_stat_html = f" | lib <b>T{lr_f:.2f}</b>"
 
+        meta_for_brief = dict(r)
+        if _is_finite(lib_rung_val) and meta_for_brief.get("library_rung") is None:
+            meta_for_brief["library_rung"] = float(lib_rung_val)
+        brief_obj = _infer_task_brief(name, meta=meta_for_brief, page_kind="train")
+        brief_card_html = _render_task_brief_compact(brief_obj)
+
         cards.append(
             f'<div class="row">'
             f'<div class="hd">'
             f'<a class="name" href="{html.escape(href)}">{html.escape(name)}</a>'
             f'<span class="pills">{badges}</span>'
             f'</div>'
+            f'{brief_card_html}'
             f'<div class="stats">iter <b>{_safe_int(r.get("iteration"), 0)}</b> | '
             f'place <b>{place}</b> (best {best}) | top4 <b>{top4}</b> | '
             f'dec/g <b>{dpg}</b>{nent}{tb}{lib_stat_html}{gpu_stat_html}{eval_stat_html} | fps {fps} | elapsed {elapsed}</div>'
@@ -3975,8 +4375,9 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
   .act-eval:hover {{ border-color:#4ade80; color:#dcfce7; }}
   .empty {{ padding:40px; text-align:center; color:#64748b; background:#161d2b; border-radius:10px; }}
   .idx-sub {{ font-size:12px; color:#93c5fd; margin:-8px 0 14px 0; }}
+  {_TASK_BRIEF_CSS}
   {_GLOSSARY_CSS}
-</style></head><body><div class="wrap"><h1>AutoTavern RL Training Runs</h1><div class="idx-sub">训练与评估总览 · 陌生缩写可随时点击右下角「📖 指标白话解说」对照查看</div>{workers_html}{body_html}</div>{_render_glossary_widget()}</body></html>"""
+</style></head><body><div class="wrap"><h1>AutoTavern RL Training Runs</h1><div class="idx-sub">训练与评估总览 · 每张任务卡都附带大白话中文说明，陌生缩写也可随时点右下角「📖 指标白话解说」</div>{workers_html}{body_html}</div>{_render_glossary_widget()}</body></html>"""
     return page.encode("utf-8")
 
 
@@ -4309,7 +4710,8 @@ def make_handler(
                     and (data_dir / f"{full_name}.html").is_file()
                 ):
                     raw_html = (data_dir / f"{full_name}.html").read_text(encoding="utf-8", errors="replace")
-                    injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, full_name, view_qs)
+                    injected_html = _inject_task_brief_into_run_html(raw_html, data_dir, full_name)
+                    injected_html = _inject_gpu_into_legacy_html(injected_html, data_dir, full_name, view_qs)
                     injected_html = _inject_eval_into_legacy_html(injected_html, data_dir, full_name, view_qs)
                     injected_html = _inject_stage2c_into_run_html(injected_html, data_dir, full_name)
                     injected_html = _upgrade_action_breakdown_in_html(injected_html, data_dir, full_name)
@@ -4344,7 +4746,8 @@ def make_handler(
                     and (data_dir / f"{full_name}.html").is_file()
                 ):
                     raw_html = (data_dir / f"{full_name}.html").read_text(encoding="utf-8", errors="replace")
-                    injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, full_name, view_qs)
+                    injected_html = _inject_task_brief_into_run_html(raw_html, data_dir, full_name)
+                    injected_html = _inject_gpu_into_legacy_html(injected_html, data_dir, full_name, view_qs)
                     injected_html = _inject_eval_into_legacy_html(injected_html, data_dir, full_name, view_qs)
                     injected_html = _inject_stage2c_into_run_html(injected_html, data_dir, full_name)
                     injected_html = _upgrade_action_breakdown_in_html(injected_html, data_dir, full_name)
@@ -4369,7 +4772,8 @@ def make_handler(
                     self._send(HTTPStatus.NOT_FOUND, b"Run not found\n")
                     return
                 raw_html = target.read_text(encoding="utf-8", errors="replace")
-                injected_html = _inject_gpu_into_legacy_html(raw_html, data_dir, name, view_qs)
+                injected_html = _inject_task_brief_into_run_html(raw_html, data_dir, name)
+                injected_html = _inject_gpu_into_legacy_html(injected_html, data_dir, name, view_qs)
                 injected_html = _inject_eval_into_legacy_html(injected_html, data_dir, name, view_qs)
                 injected_html = _inject_stage2c_into_run_html(injected_html, data_dir, name)
                 injected_html = _upgrade_action_breakdown_in_html(injected_html, data_dir, name)
@@ -4515,6 +4919,18 @@ def make_handler(
                         was_alerted = False
 
                 meta = dict(summary)
+                incoming_brief = _normalize_task_brief(meta.get("task_brief"))
+                prev_brief = _normalize_task_brief(prev.get("task_brief"))
+                if incoming_brief is not None:
+                    # Keep prior explicit brief when a later status upload only sends an auto fallback
+                    if incoming_brief.get("source") == "auto" and prev_brief and prev_brief.get("source") != "auto":
+                        meta["task_brief"] = prev_brief
+                    else:
+                        meta["task_brief"] = incoming_brief
+                elif prev_brief is not None:
+                    meta["task_brief"] = prev_brief
+                else:
+                    meta.pop("task_brief", None)
                 status_lower = str(meta.get("status", "running")).lower()
                 if status_lower == "waiting_gpu":
                     meta["allocated_gpu_ids"] = None
