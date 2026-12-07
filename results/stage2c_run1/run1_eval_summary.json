@@ -1,0 +1,5067 @@
+{
+  "run": "stage2c_run1_paper18m",
+  "model": "paper18m (fp32_eager)",
+  "seat_mix": "2/2/1/3 (2 learners + 2 PFSP snapshots + 1 engine bot + 3 adaptive calibrated library)",
+  "init_from": "stage2b_run1_paper18m slim_step_00000800.pt",
+  "total_iterations": 800,
+  "total_decisions": 52428800,
+  "elapsed_s": 25974.7,
+  "nan_count": 0,
+  "kl_abort_iters": [],
+  "max_first_mb_ratio_max_err": 1.424551010131836e-05,
+  "kl_anchor_first_mb_iter1": 4.794815655628781e-09,
+  "total_library_inject_fail": 0,
+  "min_library_scale_in_half_to_two_rate": 0.9983,
+  "rung_transitions": [
+    {
+      "iteration": 4,
+      "window_index": 2,
+      "old_rung": 2.0,
+      "new_rung": 2.25,
+      "mean": 2.8301,
+      "ci": [
+        2.7266,
+        2.9375
+      ],
+      "verdict": "up"
+    },
+    {
+      "iteration": 8,
+      "window_index": 4,
+      "old_rung": 2.25,
+      "new_rung": 2.5,
+      "mean": 2.8496,
+      "ci": [
+        2.7305,
+        2.9727
+      ],
+      "verdict": "up"
+    },
+    {
+      "iteration": 12,
+      "window_index": 6,
+      "old_rung": 2.5,
+      "new_rung": 2.75,
+      "mean": 3.1406,
+      "ci": [
+        3.0039,
+        3.2852
+      ],
+      "verdict": "up"
+    },
+    {
+      "iteration": 20,
+      "window_index": 10,
+      "old_rung": 2.75,
+      "new_rung": 3.0,
+      "mean": 3.2383,
+      "ci": [
+        3.0938,
+        3.3789
+      ],
+      "verdict": "up"
+    },
+    {
+      "iteration": 134,
+      "window_index": 67,
+      "old_rung": 3.0,
+      "new_rung": 3.25,
+      "mean": 3.2422,
+      "ci": [
+        3.0859,
+        3.4083
+      ],
+      "verdict": "up"
+    }
+  ],
+  "t325_windows_summary": {
+    "total_windows": 332,
+    "up_verdicts": 1,
+    "hold_verdicts": 331,
+    "down_verdicts": 0,
+    "mean_of_window_means": 3.5489,
+    "min_window_mean": 3.2422,
+    "max_window_mean": 3.8398,
+    "first_5": [
+      {
+        "iteration": 136,
+        "mean": 3.7598,
+        "ci": [
+          3.582,
+          3.9317
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 138,
+        "mean": 3.5723,
+        "ci": [
+          3.4043,
+          3.7403
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 140,
+        "mean": 3.6602,
+        "ci": [
+          3.5,
+          3.8321
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 142,
+        "mean": 3.5352,
+        "ci": [
+          3.3672,
+          3.7012
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 144,
+        "mean": 3.5723,
+        "ci": [
+          3.3984,
+          3.75
+        ],
+        "verdict": "hold"
+      }
+    ],
+    "last_10": [
+      {
+        "iteration": 781,
+        "mean": 3.5684,
+        "ci": [
+          3.4043,
+          3.7402
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 783,
+        "mean": 3.5254,
+        "ci": [
+          3.3633,
+          3.6895
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 785,
+        "mean": 3.4883,
+        "ci": [
+          3.3223,
+          3.6562
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 787,
+        "mean": 3.5059,
+        "ci": [
+          3.3477,
+          3.6719
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 789,
+        "mean": 3.4629,
+        "ci": [
+          3.2891,
+          3.6348
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 791,
+        "mean": 3.5273,
+        "ci": [
+          3.3651,
+          3.6915
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 793,
+        "mean": 3.3887,
+        "ci": [
+          3.2129,
+          3.5665
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 795,
+        "mean": 3.5957,
+        "ci": [
+          3.4238,
+          3.7637
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 797,
+        "mean": 3.6035,
+        "ci": [
+          3.4316,
+          3.7793
+        ],
+        "verdict": "hold"
+      },
+      {
+        "iteration": 799,
+        "mean": 3.3848,
+        "ci": [
+          3.2344,
+          3.5391
+        ],
+        "verdict": "hold"
+      }
+    ]
+  },
+  "diag_turns_by_phase": {
+    "it_001_100": {
+      "1": {
+        "n": 1200,
+        "tier_mean": 1.0,
+        "board_stats_mean": 0.1,
+        "unspent_gold_mean": 0.028,
+        "actions_this_turn_mean": 5.13,
+        "move_undo_mean": 0.0,
+        "sell_utilization": 0.0
+      },
+      "2": {
+        "n": 1200,
+        "tier_mean": 1.0,
+        "board_stats_mean": 4.9,
+        "unspent_gold_mean": 0.046,
+        "actions_this_turn_mean": 8.84,
+        "move_undo_mean": 0.0,
+        "sell_utilization": 0.0
+      },
+      "3": {
+        "n": 1200,
+        "tier_mean": 1.019,
+        "board_stats_mean": 12.8,
+        "unspent_gold_mean": 0.167,
+        "actions_this_turn_mean": 11.63,
+        "move_undo_mean": 0.0,
+        "sell_utilization": 0.0025
+      },
+      "4": {
+        "n": 1200,
+        "tier_mean": 1.028,
+        "board_stats_mean": 27.8,
+        "unspent_gold_mean": 0.039,
+        "actions_this_turn_mean": 11.63,
+        "move_undo_mean": 0.0,
+        "sell_utilization": 0.0025
+      },
+      "5": {
+        "n": 1200,
+        "tier_mean": 1.466,
+        "board_stats_mean": 47.3,
+        "unspent_gold_mean": 0.194,
+        "actions_this_turn_mean": 17.14,
+        "move_undo_mean": 0.001,
+        "sell_utilization": 0.0542
+      },
+      "6": {
+        "n": 1200,
+        "tier_mean": 1.898,
+        "board_stats_mean": 81.8,
+        "unspent_gold_mean": 0.194,
+        "actions_this_turn_mean": 19.23,
+        "move_undo_mean": 0.021,
+        "sell_utilization": 0.1567
+      },
+      "7": {
+        "n": 1200,
+        "tier_mean": 2.449,
+        "board_stats_mean": 127.2,
+        "unspent_gold_mean": 0.273,
+        "actions_this_turn_mean": 19.66,
+        "move_undo_mean": 0.027,
+        "sell_utilization": 0.27
+      },
+      "8": {
+        "n": 1199,
+        "tier_mean": 3.075,
+        "board_stats_mean": 180.1,
+        "unspent_gold_mean": 0.329,
+        "actions_this_turn_mean": 22.55,
+        "move_undo_mean": 0.037,
+        "sell_utilization": 0.3803
+      },
+      "9": {
+        "n": 1192,
+        "tier_mean": 3.497,
+        "board_stats_mean": 264.5,
+        "unspent_gold_mean": 0.217,
+        "actions_this_turn_mean": 28.24,
+        "move_undo_mean": 0.119,
+        "sell_utilization": 0.5889
+      },
+      "10": {
+        "n": 1166,
+        "tier_mean": 3.569,
+        "board_stats_mean": 460.7,
+        "unspent_gold_mean": 0.217,
+        "actions_this_turn_mean": 27.67,
+        "move_undo_mean": 0.105,
+        "sell_utilization": 0.4708
+      },
+      "11": {
+        "n": 1121,
+        "tier_mean": 3.641,
+        "board_stats_mean": 690.9,
+        "unspent_gold_mean": 0.172,
+        "actions_this_turn_mean": 27.2,
+        "move_undo_mean": 0.111,
+        "sell_utilization": 0.3934
+      },
+      "12": {
+        "n": 1053,
+        "tier_mean": 3.721,
+        "board_stats_mean": 973.0,
+        "unspent_gold_mean": 0.151,
+        "actions_this_turn_mean": 28.43,
+        "move_undo_mean": 0.166,
+        "sell_utilization": 0.3314
+      },
+      "13": {
+        "n": 966,
+        "tier_mean": 3.785,
+        "board_stats_mean": 1356.2,
+        "unspent_gold_mean": 0.18,
+        "actions_this_turn_mean": 27.62,
+        "move_undo_mean": 0.187,
+        "sell_utilization": 0.2516
+      },
+      "14": {
+        "n": 849,
+        "tier_mean": 3.872,
+        "board_stats_mean": 1908.9,
+        "unspent_gold_mean": 0.173,
+        "actions_this_turn_mean": 27.93,
+        "move_undo_mean": 0.232,
+        "sell_utilization": 0.1885
+      },
+      "15": {
+        "n": 724,
+        "tier_mean": 3.975,
+        "board_stats_mean": 2799.7,
+        "unspent_gold_mean": 0.206,
+        "actions_this_turn_mean": 28.44,
+        "move_undo_mean": 0.316,
+        "sell_utilization": 0.116
+      }
+    },
+    "it_151_350": {
+      "1": {
+        "n": 2400,
+        "tier_mean": 1.0,
+        "board_stats_mean": 0.2,
+        "unspent_gold_mean": 0.019,
+        "actions_this_turn_mean": 4.94,
+        "move_undo_mean": 0.0,
+        "sell_utilization": 0.0
+      },
+      "2": {
+        "n": 2400,
+        "tier_mean": 1.0,
+        "board_stats_mean": 5.0,
+        "unspent_gold_mean": 0.034,
+        "actions_this_turn_mean": 9.17,
+        "move_undo_mean": 0.001,
+        "sell_utilization": 0.0008
+      },
+      "3": {
+        "n": 2400,
+        "tier_mean": 1.012,
+        "board_stats_mean": 13.1,
+        "unspent_gold_mean": 0.163,
+        "actions_this_turn_mean": 11.6,
+        "move_undo_mean": 0.0,
+        "sell_utilization": 0.0029
+      },
+      "4": {
+        "n": 2400,
+        "tier_mean": 1.02,
+        "board_stats_mean": 27.7,
+        "unspent_gold_mean": 0.04,
+        "actions_this_turn_mean": 11.95,
+        "move_undo_mean": 0.0,
+        "sell_utilization": 0.0017
+      },
+      "5": {
+        "n": 2400,
+        "tier_mean": 1.435,
+        "board_stats_mean": 47.3,
+        "unspent_gold_mean": 0.165,
+        "actions_this_turn_mean": 17.2,
+        "move_undo_mean": 0.003,
+        "sell_utilization": 0.0579
+      },
+      "6": {
+        "n": 2400,
+        "tier_mean": 1.898,
+        "board_stats_mean": 81.8,
+        "unspent_gold_mean": 0.205,
+        "actions_this_turn_mean": 19.56,
+        "move_undo_mean": 0.04,
+        "sell_utilization": 0.2046
+      },
+      "7": {
+        "n": 2399,
+        "tier_mean": 2.432,
+        "board_stats_mean": 127.9,
+        "unspent_gold_mean": 0.285,
+        "actions_this_turn_mean": 20.02,
+        "move_undo_mean": 0.048,
+        "sell_utilization": 0.3293
+      },
+      "8": {
+        "n": 2397,
+        "tier_mean": 3.086,
+        "board_stats_mean": 180.4,
+        "unspent_gold_mean": 0.307,
+        "actions_this_turn_mean": 22.94,
+        "move_undo_mean": 0.073,
+        "sell_utilization": 0.4422
+      },
+      "9": {
+        "n": 2372,
+        "tier_mean": 3.557,
+        "board_stats_mean": 263.6,
+        "unspent_gold_mean": 0.26,
+        "actions_this_turn_mean": 29.19,
+        "move_undo_mean": 0.186,
+        "sell_utilization": 0.6573
+      },
+      "10": {
+        "n": 2309,
+        "tier_mean": 3.636,
+        "board_stats_mean": 465.0,
+        "unspent_gold_mean": 0.247,
+        "actions_this_turn_mean": 28.27,
+        "move_undo_mean": 0.194,
+        "sell_utilization": 0.4911
+      },
+      "11": {
+        "n": 2175,
+        "tier_mean": 3.718,
+        "board_stats_mean": 708.5,
+        "unspent_gold_mean": 0.229,
+        "actions_this_turn_mean": 28.0,
+        "move_undo_mean": 0.232,
+        "sell_utilization": 0.3908
+      },
+      "12": {
+        "n": 2000,
+        "tier_mean": 3.775,
+        "board_stats_mean": 1017.8,
+        "unspent_gold_mean": 0.186,
+        "actions_this_turn_mean": 28.82,
+        "move_undo_mean": 0.302,
+        "sell_utilization": 0.302
+      },
+      "13": {
+        "n": 1804,
+        "tier_mean": 3.811,
+        "board_stats_mean": 1420.8,
+        "unspent_gold_mean": 0.157,
+        "actions_this_turn_mean": 28.87,
+        "move_undo_mean": 0.409,
+        "sell_utilization": 0.2195
+      },
+      "14": {
+        "n": 1606,
+        "tier_mean": 3.846,
+        "board_stats_mean": 1998.9,
+        "unspent_gold_mean": 0.171,
+        "actions_this_turn_mean": 29.4,
+        "move_undo_mean": 0.489,
+        "sell_utilization": 0.1656
+      },
+      "15": {
+        "n": 1364,
+        "tier_mean": 3.911,
+        "board_stats_mean": 2952.9,
+        "unspent_gold_mean": 0.188,
+        "actions_this_turn_mean": 30.05,
+        "move_undo_mean": 0.54,
+        "sell_utilization": 0.1364
+      }
+    },
+    "it_401_600": {
+      "1": {
+        "n": 2400,
+        "tier_mean": 1.0,
+        "board_stats_mean": 0.1,
+        "unspent_gold_mean": 0.029,
+        "actions_this_turn_mean": 5.27,
+        "move_undo_mean": 0.0,
+        "sell_utilization": 0.0004
+      },
+      "2": {
+        "n": 2400,
+        "tier_mean": 1.0,
+        "board_stats_mean": 4.9,
+        "unspent_gold_mean": 0.043,
+        "actions_this_turn_mean": 9.5,
+        "move_undo_mean": 0.005,
+        "sell_utilization": 0.0008
+      },
+      "3": {
+        "n": 2400,
+        "tier_mean": 1.001,
+        "board_stats_mean": 13.2,
+        "unspent_gold_mean": 0.134,
+        "actions_this_turn_mean": 12.11,
+        "move_undo_mean": 0.001,
+        "sell_utilization": 0.0017
+      },
+      "4": {
+        "n": 2400,
+        "tier_mean": 1.004,
+        "board_stats_mean": 28.3,
+        "unspent_gold_mean": 0.028,
+        "actions_this_turn_mean": 12.33,
+        "move_undo_mean": 0.0,
+        "sell_utilization": 0.0033
+      },
+      "5": {
+        "n": 2400,
+        "tier_mean": 1.33,
+        "board_stats_mean": 48.6,
+        "unspent_gold_mean": 0.122,
+        "actions_this_turn_mean": 17.34,
+        "move_undo_mean": 0.002,
+        "sell_utilization": 0.0704
+      },
+      "6": {
+        "n": 2400,
+        "tier_mean": 1.857,
+        "board_stats_mean": 83.2,
+        "unspent_gold_mean": 0.205,
+        "actions_this_turn_mean": 19.88,
+        "move_undo_mean": 0.045,
+        "sell_utilization": 0.2096
+      },
+      "7": {
+        "n": 2400,
+        "tier_mean": 2.39,
+        "board_stats_mean": 129.4,
+        "unspent_gold_mean": 0.241,
+        "actions_this_turn_mean": 19.96,
+        "move_undo_mean": 0.075,
+        "sell_utilization": 0.3067
+      },
+      "8": {
+        "n": 2399,
+        "tier_mean": 3.061,
+        "board_stats_mean": 180.6,
+        "unspent_gold_mean": 0.302,
+        "actions_this_turn_mean": 23.23,
+        "move_undo_mean": 0.129,
+        "sell_utilization": 0.4106
+      },
+      "9": {
+        "n": 2374,
+        "tier_mean": 3.531,
+        "board_stats_mean": 264.1,
+        "unspent_gold_mean": 0.307,
+        "actions_this_turn_mean": 29.95,
+        "move_undo_mean": 0.303,
+        "sell_utilization": 0.6571
+      },
+      "10": {
+        "n": 2307,
+        "tier_mean": 3.601,
+        "board_stats_mean": 467.6,
+        "unspent_gold_mean": 0.27,
+        "actions_this_turn_mean": 29.07,
+        "move_undo_mean": 0.386,
+        "sell_utilization": 0.472
+      },
+      "11": {
+        "n": 2190,
+        "tier_mean": 3.679,
+        "board_stats_mean": 707.5,
+        "unspent_gold_mean": 0.257,
+        "actions_this_turn_mean": 29.16,
+        "move_undo_mean": 0.455,
+        "sell_utilization": 0.3726
+      },
+      "12": {
+        "n": 2025,
+        "tier_mean": 3.731,
+        "board_stats_mean": 1013.4,
+        "unspent_gold_mean": 0.235,
+        "actions_this_turn_mean": 30.2,
+        "move_undo_mean": 0.642,
+        "sell_utilization": 0.2785
+      },
+      "13": {
+        "n": 1820,
+        "tier_mean": 3.8,
+        "board_stats_mean": 1422.9,
+        "unspent_gold_mean": 0.205,
+        "actions_this_turn_mean": 30.22,
+        "move_undo_mean": 0.715,
+        "sell_utilization": 0.2093
+      },
+      "14": {
+        "n": 1634,
+        "tier_mean": 3.879,
+        "board_stats_mean": 2000.9,
+        "unspent_gold_mean": 0.226,
+        "actions_this_turn_mean": 30.23,
+        "move_undo_mean": 0.767,
+        "sell_utilization": 0.1714
+      },
+      "15": {
+        "n": 1423,
+        "tier_mean": 4.011,
+        "board_stats_mean": 2873.4,
+        "unspent_gold_mean": 0.327,
+        "actions_this_turn_mean": 30.05,
+        "move_undo_mean": 0.736,
+        "sell_utilization": 0.1511
+      }
+    },
+    "it_651_800": {
+      "1": {
+        "n": 1800,
+        "tier_mean": 1.0,
+        "board_stats_mean": 0.2,
+        "unspent_gold_mean": 0.013,
+        "actions_this_turn_mean": 5.12,
+        "move_undo_mean": 0.003,
+        "sell_utilization": 0.0
+      },
+      "2": {
+        "n": 1800,
+        "tier_mean": 1.0,
+        "board_stats_mean": 5.0,
+        "unspent_gold_mean": 0.039,
+        "actions_this_turn_mean": 10.09,
+        "move_undo_mean": 0.126,
+        "sell_utilization": 0.0017
+      },
+      "3": {
+        "n": 1800,
+        "tier_mean": 1.0,
+        "board_stats_mean": 13.1,
+        "unspent_gold_mean": 0.165,
+        "actions_this_turn_mean": 13.07,
+        "move_undo_mean": 0.243,
+        "sell_utilization": 0.0033
+      },
+      "4": {
+        "n": 1800,
+        "tier_mean": 1.001,
+        "board_stats_mean": 27.8,
+        "unspent_gold_mean": 0.02,
+        "actions_this_turn_mean": 12.51,
+        "move_undo_mean": 0.141,
+        "sell_utilization": 0.0022
+      },
+      "5": {
+        "n": 1800,
+        "tier_mean": 1.262,
+        "board_stats_mean": 47.9,
+        "unspent_gold_mean": 0.104,
+        "actions_this_turn_mean": 18.98,
+        "move_undo_mean": 0.343,
+        "sell_utilization": 0.1022
+      },
+      "6": {
+        "n": 1800,
+        "tier_mean": 1.843,
+        "board_stats_mean": 81.8,
+        "unspent_gold_mean": 0.158,
+        "actions_this_turn_mean": 22.6,
+        "move_undo_mean": 0.617,
+        "sell_utilization": 0.2867
+      },
+      "7": {
+        "n": 1800,
+        "tier_mean": 2.392,
+        "board_stats_mean": 128.8,
+        "unspent_gold_mean": 0.241,
+        "actions_this_turn_mean": 23.15,
+        "move_undo_mean": 0.778,
+        "sell_utilization": 0.3967
+      },
+      "8": {
+        "n": 1798,
+        "tier_mean": 3.063,
+        "board_stats_mean": 181.7,
+        "unspent_gold_mean": 0.314,
+        "actions_this_turn_mean": 26.25,
+        "move_undo_mean": 0.887,
+        "sell_utilization": 0.4583
+      },
+      "9": {
+        "n": 1780,
+        "tier_mean": 3.553,
+        "board_stats_mean": 267.0,
+        "unspent_gold_mean": 0.276,
+        "actions_this_turn_mean": 32.05,
+        "move_undo_mean": 0.985,
+        "sell_utilization": 0.6433
+      },
+      "10": {
+        "n": 1729,
+        "tier_mean": 3.645,
+        "board_stats_mean": 467.5,
+        "unspent_gold_mean": 0.248,
+        "actions_this_turn_mean": 31.16,
+        "move_undo_mean": 0.951,
+        "sell_utilization": 0.4488
+      },
+      "11": {
+        "n": 1640,
+        "tier_mean": 3.735,
+        "board_stats_mean": 714.3,
+        "unspent_gold_mean": 0.257,
+        "actions_this_turn_mean": 31.27,
+        "move_undo_mean": 0.969,
+        "sell_utilization": 0.3683
+      },
+      "12": {
+        "n": 1511,
+        "tier_mean": 3.811,
+        "board_stats_mean": 1014.2,
+        "unspent_gold_mean": 0.226,
+        "actions_this_turn_mean": 31.72,
+        "move_undo_mean": 0.961,
+        "sell_utilization": 0.3024
+      },
+      "13": {
+        "n": 1355,
+        "tier_mean": 3.885,
+        "board_stats_mean": 1406.7,
+        "unspent_gold_mean": 0.226,
+        "actions_this_turn_mean": 31.33,
+        "move_undo_mean": 0.901,
+        "sell_utilization": 0.2317
+      },
+      "14": {
+        "n": 1200,
+        "tier_mean": 3.973,
+        "board_stats_mean": 1943.9,
+        "unspent_gold_mean": 0.3,
+        "actions_this_turn_mean": 31.02,
+        "move_undo_mean": 0.826,
+        "sell_utilization": 0.2117
+      },
+      "15": {
+        "n": 1026,
+        "tier_mean": 4.093,
+        "board_stats_mean": 2740.1,
+        "unspent_gold_mean": 0.308,
+        "actions_this_turn_mean": 30.96,
+        "move_undo_mean": 0.692,
+        "sell_utilization": 0.1901
+      }
+    }
+  },
+  "train_milestones": [
+    {
+      "iteration": 1,
+      "elapsed_s": 25.9,
+      "iter_s": 25.91,
+      "lr": 1.5e-05,
+      "avg_placement": 2.8555,
+      "top1_rate": 0.2344,
+      "top4_rate": 0.8633,
+      "explained_variance": 0.6114,
+      "placement_acc": 0.4744,
+      "entropy": 0.5017,
+      "norm_entropy": 0.1487,
+      "approx_kl": 0.000842,
+      "kl_pre_step_max": 0.001484,
+      "kl_post_update": 0.001097,
+      "kl_anchor_total": 0.000826,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1916,
+      "clip_frac": 0.0099,
+      "first_mb_ratio_max_err": 2.86102294921875e-06,
+      "decisions_per_game": 331.55,
+      "filter_cap_hits": 26194.0,
+      "library_rung_used": 2.0,
+      "library_rung": 2.0,
+      "library_scale_in_half_to_two_rate": 1.0,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.4826,
+      "pfsp_pool_mean": 0.4826,
+      "pfsp_pool_min": 0.4826,
+      "action_fracs": {
+        "end_turn": 0.0474,
+        "refresh": 0.121,
+        "freeze": 0.0404,
+        "upgrade": 0.0101,
+        "hero_other": 0.1021,
+        "buy": 0.1034,
+        "sell": 0.0157,
+        "activate_choose": 0.2123,
+        "play_mag": 0.2771,
+        "move": 0.0705
+      },
+      "move_adv_mean": 0.02748,
+      "move_adv_std": 0.13998,
+      "move_cond_ent": 1.6871
+    },
+    {
+      "iteration": 4,
+      "elapsed_s": 102.6,
+      "iter_s": 26.96,
+      "lr": 3.5e-05,
+      "avg_placement": 2.7656,
+      "top1_rate": 0.2227,
+      "top4_rate": 0.8945,
+      "explained_variance": 0.6179,
+      "placement_acc": 0.4963,
+      "entropy": 0.5036,
+      "norm_entropy": 0.1499,
+      "approx_kl": 0.000753,
+      "kl_pre_step_max": 0.0014,
+      "kl_post_update": 0.001139,
+      "kl_anchor_total": 0.003761,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1538,
+      "clip_frac": 0.0086,
+      "first_mb_ratio_max_err": 3.4570693969726562e-06,
+      "decisions_per_game": 336.04,
+      "filter_cap_hits": 26911.0,
+      "library_rung_used": 2.0,
+      "library_rung": 2.25,
+      "library_scale_in_half_to_two_rate": 1.0,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.4807,
+      "pfsp_pool_mean": 0.4807,
+      "pfsp_pool_min": 0.4807,
+      "action_fracs": {
+        "end_turn": 0.0466,
+        "refresh": 0.1238,
+        "freeze": 0.0406,
+        "upgrade": 0.01,
+        "hero_other": 0.0967,
+        "buy": 0.1022,
+        "sell": 0.0172,
+        "activate_choose": 0.2161,
+        "play_mag": 0.2784,
+        "move": 0.0685
+      },
+      "move_adv_mean": 0.02196,
+      "move_adv_std": 0.1177,
+      "move_cond_ent": 1.6525
+    },
+    {
+      "iteration": 8,
+      "elapsed_s": 199.6,
+      "iter_s": 23.2,
+      "lr": 6.166666666666667e-05,
+      "avg_placement": 2.7734,
+      "top1_rate": 0.2695,
+      "top4_rate": 0.8711,
+      "explained_variance": 0.5793,
+      "placement_acc": 0.4829,
+      "entropy": 0.514,
+      "norm_entropy": 0.1548,
+      "approx_kl": 0.001203,
+      "kl_pre_step_max": 0.002083,
+      "kl_post_update": 0.002342,
+      "kl_anchor_total": 0.012242,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1544,
+      "clip_frac": 0.0101,
+      "first_mb_ratio_max_err": 3.814697265625e-06,
+      "decisions_per_game": 331.15,
+      "filter_cap_hits": 27501.0,
+      "library_rung_used": 2.25,
+      "library_rung": 2.5,
+      "library_scale_in_half_to_two_rate": 1.0,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.4945,
+      "pfsp_pool_mean": 0.4945,
+      "pfsp_pool_min": 0.4945,
+      "action_fracs": {
+        "end_turn": 0.0476,
+        "refresh": 0.1195,
+        "freeze": 0.0404,
+        "upgrade": 0.0103,
+        "hero_other": 0.1022,
+        "buy": 0.1045,
+        "sell": 0.0164,
+        "activate_choose": 0.2132,
+        "play_mag": 0.2778,
+        "move": 0.0679
+      },
+      "move_adv_mean": -0.00426,
+      "move_adv_std": 0.13298,
+      "move_cond_ent": 1.6732
+    },
+    {
+      "iteration": 10,
+      "elapsed_s": 253.5,
+      "iter_s": 26.66,
+      "lr": 7.5e-05,
+      "avg_placement": 3.1211,
+      "top1_rate": 0.2344,
+      "top4_rate": 0.7812,
+      "explained_variance": 0.6116,
+      "placement_acc": 0.4259,
+      "entropy": 0.5016,
+      "norm_entropy": 0.1489,
+      "approx_kl": 0.001281,
+      "kl_pre_step_max": 0.003189,
+      "kl_post_update": 0.003699,
+      "kl_anchor_total": 0.013937,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1625,
+      "clip_frac": 0.0126,
+      "first_mb_ratio_max_err": 2.86102294921875e-06,
+      "decisions_per_game": 327.18,
+      "filter_cap_hits": 26213.0,
+      "library_rung_used": 2.5,
+      "library_rung": 2.5,
+      "library_scale_in_half_to_two_rate": 1.0,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5046,
+      "pfsp_pool_mean": 0.5046,
+      "pfsp_pool_min": 0.5046,
+      "action_fracs": {
+        "end_turn": 0.0473,
+        "refresh": 0.1197,
+        "freeze": 0.0383,
+        "upgrade": 0.01,
+        "hero_other": 0.1025,
+        "buy": 0.1022,
+        "sell": 0.0173,
+        "activate_choose": 0.2183,
+        "play_mag": 0.2782,
+        "move": 0.0662
+      },
+      "move_adv_mean": -0.00128,
+      "move_adv_std": 0.12589,
+      "move_cond_ent": 1.6944
+    },
+    {
+      "iteration": 12,
+      "elapsed_s": 303.5,
+      "iter_s": 23.43,
+      "lr": 7.5e-05,
+      "avg_placement": 3.2461,
+      "top1_rate": 0.1914,
+      "top4_rate": 0.7578,
+      "explained_variance": 0.6002,
+      "placement_acc": 0.4305,
+      "entropy": 0.4986,
+      "norm_entropy": 0.1469,
+      "approx_kl": 0.001153,
+      "kl_pre_step_max": 0.001948,
+      "kl_post_update": 0.002167,
+      "kl_anchor_total": 0.015558,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1596,
+      "clip_frac": 0.0122,
+      "first_mb_ratio_max_err": 3.0994415283203125e-06,
+      "decisions_per_game": 316.02,
+      "filter_cap_hits": 24255.0,
+      "library_rung_used": 2.5,
+      "library_rung": 2.75,
+      "library_scale_in_half_to_two_rate": 1.0,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.4743,
+      "pfsp_pool_mean": 0.4743,
+      "pfsp_pool_min": 0.4743,
+      "action_fracs": {
+        "end_turn": 0.0484,
+        "refresh": 0.1247,
+        "freeze": 0.0399,
+        "upgrade": 0.0102,
+        "hero_other": 0.1021,
+        "buy": 0.1075,
+        "sell": 0.0163,
+        "activate_choose": 0.2037,
+        "play_mag": 0.2801,
+        "move": 0.0672
+      },
+      "move_adv_mean": -0.01496,
+      "move_adv_std": 0.14519,
+      "move_cond_ent": 1.7177
+    },
+    {
+      "iteration": 20,
+      "elapsed_s": 512.3,
+      "iter_s": 29.53,
+      "lr": 7.5e-05,
+      "avg_placement": 3.25,
+      "top1_rate": 0.1992,
+      "top4_rate": 0.7188,
+      "explained_variance": 0.6432,
+      "placement_acc": 0.4476,
+      "entropy": 0.5443,
+      "norm_entropy": 0.1616,
+      "approx_kl": 0.000959,
+      "kl_pre_step_max": 0.001895,
+      "kl_post_update": 0.001903,
+      "kl_anchor_total": 0.02764,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1681,
+      "clip_frac": 0.0097,
+      "first_mb_ratio_max_err": 2.6226043701171875e-06,
+      "decisions_per_game": 327.14,
+      "filter_cap_hits": 26588.0,
+      "library_rung_used": 2.75,
+      "library_rung": 3.0,
+      "library_scale_in_half_to_two_rate": 1.0,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.4835,
+      "pfsp_pool_mean": 0.4835,
+      "pfsp_pool_min": 0.4835,
+      "action_fracs": {
+        "end_turn": 0.0472,
+        "refresh": 0.1209,
+        "freeze": 0.0396,
+        "upgrade": 0.0101,
+        "hero_other": 0.0998,
+        "buy": 0.1013,
+        "sell": 0.0153,
+        "activate_choose": 0.2126,
+        "play_mag": 0.2765,
+        "move": 0.0766
+      },
+      "move_adv_mean": -0.01739,
+      "move_adv_std": 0.13629,
+      "move_cond_ent": 1.7088
+    },
+    {
+      "iteration": 25,
+      "elapsed_s": 641.0,
+      "iter_s": 25.87,
+      "lr": 7.5e-05,
+      "avg_placement": 3.4258,
+      "top1_rate": 0.2422,
+      "top4_rate": 0.6836,
+      "explained_variance": 0.6015,
+      "placement_acc": 0.4232,
+      "entropy": 0.4745,
+      "norm_entropy": 0.1419,
+      "approx_kl": 0.000832,
+      "kl_pre_step_max": 0.00201,
+      "kl_post_update": 0.002384,
+      "kl_anchor_total": 0.024218,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1449,
+      "clip_frac": 0.008,
+      "first_mb_ratio_max_err": 3.337860107421875e-06,
+      "decisions_per_game": 316.54,
+      "filter_cap_hits": 24687.0,
+      "library_rung_used": 3.0,
+      "library_rung": 3.0,
+      "library_scale_in_half_to_two_rate": 1.0,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.4798,
+      "pfsp_pool_mean": 0.4798,
+      "pfsp_pool_min": 0.4798,
+      "action_fracs": {
+        "end_turn": 0.0474,
+        "refresh": 0.1267,
+        "freeze": 0.0409,
+        "upgrade": 0.0097,
+        "hero_other": 0.1009,
+        "buy": 0.1039,
+        "sell": 0.0167,
+        "activate_choose": 0.211,
+        "play_mag": 0.2779,
+        "move": 0.0648
+      },
+      "move_adv_mean": 0.01304,
+      "move_adv_std": 0.14029,
+      "move_cond_ent": 1.666
+    },
+    {
+      "iteration": 50,
+      "elapsed_s": 1390.6,
+      "iter_s": 36.83,
+      "lr": 7.5e-05,
+      "avg_placement": 3.5039,
+      "top1_rate": 0.2266,
+      "top4_rate": 0.6758,
+      "explained_variance": 0.6201,
+      "placement_acc": 0.4243,
+      "entropy": 0.4671,
+      "norm_entropy": 0.1389,
+      "approx_kl": 0.000823,
+      "kl_pre_step_max": 0.001563,
+      "kl_post_update": 0.001756,
+      "kl_anchor_total": 0.027764,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1338,
+      "clip_frac": 0.008,
+      "first_mb_ratio_max_err": 2.86102294921875e-06,
+      "decisions_per_game": 314.14,
+      "filter_cap_hits": 25163.0,
+      "library_rung_used": 3.0,
+      "library_rung": 3.0,
+      "library_scale_in_half_to_two_rate": 1.0,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.4972,
+      "pfsp_pool_mean": 0.4972,
+      "pfsp_pool_min": 0.4972,
+      "action_fracs": {
+        "end_turn": 0.0475,
+        "refresh": 0.1217,
+        "freeze": 0.0405,
+        "upgrade": 0.01,
+        "hero_other": 0.1022,
+        "buy": 0.1029,
+        "sell": 0.017,
+        "activate_choose": 0.2245,
+        "play_mag": 0.2755,
+        "move": 0.0582
+      },
+      "move_adv_mean": 0.00046,
+      "move_adv_std": 0.15,
+      "move_cond_ent": 1.63
+    },
+    {
+      "iteration": 100,
+      "elapsed_s": 3088.8,
+      "iter_s": 26.01,
+      "lr": 7.5e-05,
+      "avg_placement": 3.3828,
+      "top1_rate": 0.2344,
+      "top4_rate": 0.7031,
+      "explained_variance": 0.6498,
+      "placement_acc": 0.4452,
+      "entropy": 0.4832,
+      "norm_entropy": 0.143,
+      "approx_kl": 0.001006,
+      "kl_pre_step_max": 0.001728,
+      "kl_post_update": 0.002025,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1429,
+      "clip_frac": 0.0108,
+      "first_mb_ratio_max_err": 3.814697265625e-06,
+      "decisions_per_game": 315.85,
+      "filter_cap_hits": 24024.0,
+      "library_rung_used": 3.0,
+      "library_rung": 3.0,
+      "library_scale_in_half_to_two_rate": 0.9998,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5009,
+      "pfsp_pool_mean": 0.4977,
+      "pfsp_pool_min": 0.4945,
+      "action_fracs": {
+        "end_turn": 0.0478,
+        "refresh": 0.1236,
+        "freeze": 0.0403,
+        "upgrade": 0.0101,
+        "hero_other": 0.0991,
+        "buy": 0.1066,
+        "sell": 0.0199,
+        "activate_choose": 0.2134,
+        "play_mag": 0.2818,
+        "move": 0.0573
+      },
+      "move_adv_mean": 0.01296,
+      "move_adv_std": 0.14072,
+      "move_cond_ent": 1.6699
+    },
+    {
+      "iteration": 134,
+      "elapsed_s": 4203.1,
+      "iter_s": 35.1,
+      "lr": 7.5e-05,
+      "avg_placement": 3.1406,
+      "top1_rate": 0.2891,
+      "top4_rate": 0.7148,
+      "explained_variance": 0.6116,
+      "placement_acc": 0.4588,
+      "entropy": 0.5093,
+      "norm_entropy": 0.1497,
+      "approx_kl": 0.001218,
+      "kl_pre_step_max": 0.002356,
+      "kl_post_update": 0.00247,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1431,
+      "clip_frac": 0.0128,
+      "first_mb_ratio_max_err": 4.291534423828125e-06,
+      "decisions_per_game": 339.11,
+      "filter_cap_hits": 26270.0,
+      "library_rung_used": 3.0,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9998,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5432,
+      "pfsp_pool_mean": 0.5426,
+      "pfsp_pool_min": 0.5331,
+      "action_fracs": {
+        "end_turn": 0.0468,
+        "refresh": 0.1327,
+        "freeze": 0.0423,
+        "upgrade": 0.0092,
+        "hero_other": 0.0995,
+        "buy": 0.1077,
+        "sell": 0.0168,
+        "activate_choose": 0.2075,
+        "play_mag": 0.274,
+        "move": 0.0635
+      },
+      "move_adv_mean": 0.00664,
+      "move_adv_std": 0.12765,
+      "move_cond_ent": 1.9023
+    },
+    {
+      "iteration": 150,
+      "elapsed_s": 4736.9,
+      "iter_s": 29.78,
+      "lr": 7.5e-05,
+      "avg_placement": 3.5078,
+      "top1_rate": 0.2344,
+      "top4_rate": 0.6602,
+      "explained_variance": 0.6753,
+      "placement_acc": 0.4624,
+      "entropy": 0.4919,
+      "norm_entropy": 0.1468,
+      "approx_kl": 0.001052,
+      "kl_pre_step_max": 0.001931,
+      "kl_post_update": 0.002327,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1319,
+      "clip_frac": 0.0102,
+      "first_mb_ratio_max_err": 2.86102294921875e-06,
+      "decisions_per_game": 305.32,
+      "filter_cap_hits": 23472.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9998,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.4954,
+      "pfsp_pool_mean": 0.4991,
+      "pfsp_pool_min": 0.4954,
+      "action_fracs": {
+        "end_turn": 0.0494,
+        "refresh": 0.129,
+        "freeze": 0.0441,
+        "upgrade": 0.0099,
+        "hero_other": 0.1018,
+        "buy": 0.1069,
+        "sell": 0.0157,
+        "activate_choose": 0.2069,
+        "play_mag": 0.2782,
+        "move": 0.0581
+      },
+      "move_adv_mean": -0.00901,
+      "move_adv_std": 0.13165,
+      "move_cond_ent": 1.7876
+    },
+    {
+      "iteration": 200,
+      "elapsed_s": 6491.2,
+      "iter_s": 35.41,
+      "lr": 7.5e-05,
+      "avg_placement": 3.5547,
+      "top1_rate": 0.2031,
+      "top4_rate": 0.668,
+      "explained_variance": 0.6029,
+      "placement_acc": 0.4313,
+      "entropy": 0.5188,
+      "norm_entropy": 0.1513,
+      "approx_kl": 0.001673,
+      "kl_pre_step_max": 0.003317,
+      "kl_post_update": 0.003209,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1761,
+      "clip_frac": 0.0182,
+      "first_mb_ratio_max_err": 7.3909759521484375e-06,
+      "decisions_per_game": 320.66,
+      "filter_cap_hits": 28628.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.999,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5358,
+      "pfsp_pool_mean": 0.5205,
+      "pfsp_pool_min": 0.5009,
+      "action_fracs": {
+        "end_turn": 0.047,
+        "refresh": 0.1238,
+        "freeze": 0.0468,
+        "upgrade": 0.0096,
+        "hero_other": 0.096,
+        "buy": 0.1014,
+        "sell": 0.0188,
+        "activate_choose": 0.2097,
+        "play_mag": 0.2732,
+        "move": 0.0737
+      },
+      "move_adv_mean": -0.01589,
+      "move_adv_std": 0.15725,
+      "move_cond_ent": 1.5382
+    },
+    {
+      "iteration": 250,
+      "elapsed_s": 7965.7,
+      "iter_s": 29.96,
+      "lr": 7.5e-05,
+      "avg_placement": 3.5312,
+      "top1_rate": 0.2422,
+      "top4_rate": 0.6484,
+      "explained_variance": 0.6452,
+      "placement_acc": 0.4334,
+      "entropy": 0.5234,
+      "norm_entropy": 0.1527,
+      "approx_kl": 0.001697,
+      "kl_pre_step_max": 0.003017,
+      "kl_post_update": 0.002488,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1878,
+      "clip_frac": 0.0191,
+      "first_mb_ratio_max_err": 4.76837158203125e-06,
+      "decisions_per_game": 315.72,
+      "filter_cap_hits": 28011.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9996,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5184,
+      "pfsp_pool_mean": 0.4936,
+      "pfsp_pool_min": 0.4724,
+      "action_fracs": {
+        "end_turn": 0.0472,
+        "refresh": 0.1244,
+        "freeze": 0.0406,
+        "upgrade": 0.01,
+        "hero_other": 0.0976,
+        "buy": 0.1025,
+        "sell": 0.0192,
+        "activate_choose": 0.2045,
+        "play_mag": 0.2664,
+        "move": 0.0874
+      },
+      "move_adv_mean": -0.0118,
+      "move_adv_std": 0.18837,
+      "move_cond_ent": 1.5241
+    },
+    {
+      "iteration": 300,
+      "elapsed_s": 9499.3,
+      "iter_s": 28.69,
+      "lr": 7.5e-05,
+      "avg_placement": 3.7422,
+      "top1_rate": 0.2227,
+      "top4_rate": 0.6172,
+      "explained_variance": 0.6432,
+      "placement_acc": 0.4533,
+      "entropy": 0.5436,
+      "norm_entropy": 0.1593,
+      "approx_kl": 0.001345,
+      "kl_pre_step_max": 0.002231,
+      "kl_post_update": 0.002383,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1863,
+      "clip_frac": 0.0146,
+      "first_mb_ratio_max_err": 3.337860107421875e-06,
+      "decisions_per_game": 317.18,
+      "filter_cap_hits": 27313.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9996,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5257,
+      "pfsp_pool_mean": 0.5196,
+      "pfsp_pool_min": 0.4954,
+      "action_fracs": {
+        "end_turn": 0.0465,
+        "refresh": 0.1221,
+        "freeze": 0.0374,
+        "upgrade": 0.0098,
+        "hero_other": 0.098,
+        "buy": 0.0988,
+        "sell": 0.0174,
+        "activate_choose": 0.2114,
+        "play_mag": 0.2712,
+        "move": 0.0874
+      },
+      "move_adv_mean": -0.01175,
+      "move_adv_std": 0.18379,
+      "move_cond_ent": 1.6219
+    },
+    {
+      "iteration": 350,
+      "elapsed_s": 10938.3,
+      "iter_s": 35.4,
+      "lr": 7.5e-05,
+      "avg_placement": 3.7969,
+      "top1_rate": 0.2109,
+      "top4_rate": 0.6094,
+      "explained_variance": 0.6521,
+      "placement_acc": 0.4304,
+      "entropy": 0.567,
+      "norm_entropy": 0.1656,
+      "approx_kl": 0.001555,
+      "kl_pre_step_max": 0.00282,
+      "kl_post_update": 0.00198,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1715,
+      "clip_frac": 0.0156,
+      "first_mb_ratio_max_err": 4.76837158203125e-06,
+      "decisions_per_game": 321.89,
+      "filter_cap_hits": 29831.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9994,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5331,
+      "pfsp_pool_mean": 0.5265,
+      "pfsp_pool_min": 0.4816,
+      "action_fracs": {
+        "end_turn": 0.0455,
+        "refresh": 0.121,
+        "freeze": 0.037,
+        "upgrade": 0.0093,
+        "hero_other": 0.1004,
+        "buy": 0.1016,
+        "sell": 0.0168,
+        "activate_choose": 0.2052,
+        "play_mag": 0.2629,
+        "move": 0.1002
+      },
+      "move_adv_mean": -0.01113,
+      "move_adv_std": 0.19659,
+      "move_cond_ent": 1.7698
+    },
+    {
+      "iteration": 400,
+      "elapsed_s": 12871.8,
+      "iter_s": 33.3,
+      "lr": 7.5e-05,
+      "avg_placement": 3.5898,
+      "top1_rate": 0.2266,
+      "top4_rate": 0.6562,
+      "explained_variance": 0.6167,
+      "placement_acc": 0.4482,
+      "entropy": 0.5685,
+      "norm_entropy": 0.1692,
+      "approx_kl": 0.000936,
+      "kl_pre_step_max": 0.002214,
+      "kl_post_update": 0.001883,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1456,
+      "clip_frac": 0.0084,
+      "first_mb_ratio_max_err": 4.76837158203125e-06,
+      "decisions_per_game": 316.07,
+      "filter_cap_hits": 30103.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9996,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5202,
+      "pfsp_pool_mean": 0.499,
+      "pfsp_pool_min": 0.4494,
+      "action_fracs": {
+        "end_turn": 0.0462,
+        "refresh": 0.1145,
+        "freeze": 0.0368,
+        "upgrade": 0.0099,
+        "hero_other": 0.101,
+        "buy": 0.1002,
+        "sell": 0.0183,
+        "activate_choose": 0.2145,
+        "play_mag": 0.2688,
+        "move": 0.0898
+      },
+      "move_adv_mean": -0.02015,
+      "move_adv_std": 0.20054,
+      "move_cond_ent": 1.6795
+    },
+    {
+      "iteration": 450,
+      "elapsed_s": 14495.4,
+      "iter_s": 25.83,
+      "lr": 7.328728948150394e-05,
+      "avg_placement": 3.7031,
+      "top1_rate": 0.2109,
+      "top4_rate": 0.6406,
+      "explained_variance": 0.6291,
+      "placement_acc": 0.4483,
+      "entropy": 0.5219,
+      "norm_entropy": 0.1543,
+      "approx_kl": 0.000863,
+      "kl_pre_step_max": 0.001851,
+      "kl_post_update": 0.002316,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1424,
+      "clip_frac": 0.008,
+      "first_mb_ratio_max_err": 5.245208740234375e-06,
+      "decisions_per_game": 313.02,
+      "filter_cap_hits": 29403.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9996,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5312,
+      "pfsp_pool_mean": 0.4971,
+      "pfsp_pool_min": 0.466,
+      "action_fracs": {
+        "end_turn": 0.0468,
+        "refresh": 0.1119,
+        "freeze": 0.035,
+        "upgrade": 0.0103,
+        "hero_other": 0.1012,
+        "buy": 0.0981,
+        "sell": 0.0184,
+        "activate_choose": 0.2168,
+        "play_mag": 0.2691,
+        "move": 0.0924
+      },
+      "move_adv_mean": -0.01248,
+      "move_adv_std": 0.17989,
+      "move_cond_ent": 1.4773
+    },
+    {
+      "iteration": 500,
+      "elapsed_s": 15900.0,
+      "iter_s": 42.07,
+      "lr": 6.840990257669732e-05,
+      "avg_placement": 3.5117,
+      "top1_rate": 0.2422,
+      "top4_rate": 0.668,
+      "explained_variance": 0.5973,
+      "placement_acc": 0.456,
+      "entropy": 0.5401,
+      "norm_entropy": 0.1599,
+      "approx_kl": 0.001859,
+      "kl_pre_step_max": 0.003051,
+      "kl_post_update": 0.002452,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.2047,
+      "clip_frac": 0.0208,
+      "first_mb_ratio_max_err": 3.7550926208496094e-06,
+      "decisions_per_game": 332.34,
+      "filter_cap_hits": 30426.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9996,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.546,
+      "pfsp_pool_mean": 0.5232,
+      "pfsp_pool_min": 0.4871,
+      "action_fracs": {
+        "end_turn": 0.0457,
+        "refresh": 0.1156,
+        "freeze": 0.0327,
+        "upgrade": 0.0096,
+        "hero_other": 0.1008,
+        "buy": 0.0988,
+        "sell": 0.0156,
+        "activate_choose": 0.2136,
+        "play_mag": 0.2673,
+        "move": 0.1002
+      },
+      "move_adv_mean": 0.01473,
+      "move_adv_std": 0.20932,
+      "move_cond_ent": 1.5998
+    },
+    {
+      "iteration": 550,
+      "elapsed_s": 17786.1,
+      "iter_s": 41.36,
+      "lr": 6.111037722821452e-05,
+      "avg_placement": 3.3672,
+      "top1_rate": 0.2383,
+      "top4_rate": 0.6875,
+      "explained_variance": 0.6568,
+      "placement_acc": 0.4541,
+      "entropy": 0.5235,
+      "norm_entropy": 0.1542,
+      "approx_kl": 0.000862,
+      "kl_pre_step_max": 0.001574,
+      "kl_post_update": 0.002064,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1516,
+      "clip_frac": 0.0093,
+      "first_mb_ratio_max_err": 3.993511199951172e-06,
+      "decisions_per_game": 346.73,
+      "filter_cap_hits": 33268.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9998,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5119,
+      "pfsp_pool_mean": 0.5074,
+      "pfsp_pool_min": 0.4697,
+      "action_fracs": {
+        "end_turn": 0.0442,
+        "refresh": 0.1151,
+        "freeze": 0.0305,
+        "upgrade": 0.009,
+        "hero_other": 0.0987,
+        "buy": 0.0989,
+        "sell": 0.0178,
+        "activate_choose": 0.2115,
+        "play_mag": 0.2657,
+        "move": 0.1086
+      },
+      "move_adv_mean": 0.0096,
+      "move_adv_std": 0.18213,
+      "move_cond_ent": 1.381
+    },
+    {
+      "iteration": 600,
+      "elapsed_s": 19606.2,
+      "iter_s": 38.49,
+      "lr": 5.25e-05,
+      "avg_placement": 3.6172,
+      "top1_rate": 0.2109,
+      "top4_rate": 0.6484,
+      "explained_variance": 0.6302,
+      "placement_acc": 0.4305,
+      "entropy": 0.5098,
+      "norm_entropy": 0.1502,
+      "approx_kl": 0.00097,
+      "kl_pre_step_max": 0.001623,
+      "kl_post_update": 0.001529,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1453,
+      "clip_frac": 0.0117,
+      "first_mb_ratio_max_err": 5.245208740234375e-06,
+      "decisions_per_game": 327.45,
+      "filter_cap_hits": 31756.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9996,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5083,
+      "pfsp_pool_mean": 0.5256,
+      "pfsp_pool_min": 0.5074,
+      "action_fracs": {
+        "end_turn": 0.0461,
+        "refresh": 0.1103,
+        "freeze": 0.0338,
+        "upgrade": 0.0106,
+        "hero_other": 0.1043,
+        "buy": 0.1011,
+        "sell": 0.0196,
+        "activate_choose": 0.2024,
+        "play_mag": 0.2634,
+        "move": 0.1083
+      },
+      "move_adv_mean": 0.00323,
+      "move_adv_std": 0.21749,
+      "move_cond_ent": 1.3968
+    },
+    {
+      "iteration": 650,
+      "elapsed_s": 21493.4,
+      "iter_s": 29.99,
+      "lr": 4.388962277178548e-05,
+      "avg_placement": 3.4414,
+      "top1_rate": 0.2344,
+      "top4_rate": 0.6719,
+      "explained_variance": 0.6527,
+      "placement_acc": 0.4543,
+      "entropy": 0.5862,
+      "norm_entropy": 0.1729,
+      "approx_kl": 0.000569,
+      "kl_pre_step_max": 0.001385,
+      "kl_post_update": 0.001571,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1512,
+      "clip_frac": 0.0045,
+      "first_mb_ratio_max_err": 3.337860107421875e-06,
+      "decisions_per_game": 335.73,
+      "filter_cap_hits": 36743.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9994,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5699,
+      "pfsp_pool_mean": 0.5312,
+      "pfsp_pool_min": 0.4642,
+      "action_fracs": {
+        "end_turn": 0.0445,
+        "refresh": 0.1084,
+        "freeze": 0.0349,
+        "upgrade": 0.0102,
+        "hero_other": 0.0936,
+        "buy": 0.097,
+        "sell": 0.0195,
+        "activate_choose": 0.1931,
+        "play_mag": 0.2628,
+        "move": 0.136
+      },
+      "move_adv_mean": -0.00614,
+      "move_adv_std": 0.22068,
+      "move_cond_ent": 1.5368
+    },
+    {
+      "iteration": 700,
+      "elapsed_s": 23044.0,
+      "iter_s": 27.36,
+      "lr": 3.659009742330268e-05,
+      "avg_placement": 3.4219,
+      "top1_rate": 0.2344,
+      "top4_rate": 0.6836,
+      "explained_variance": 0.6339,
+      "placement_acc": 0.4314,
+      "entropy": 0.5966,
+      "norm_entropy": 0.1782,
+      "approx_kl": 0.000641,
+      "kl_pre_step_max": 0.001184,
+      "kl_post_update": 0.000973,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1573,
+      "clip_frac": 0.0065,
+      "first_mb_ratio_max_err": 4.76837158203125e-06,
+      "decisions_per_game": 355.2,
+      "filter_cap_hits": 40459.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9992,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5689,
+      "pfsp_pool_mean": 0.526,
+      "pfsp_pool_min": 0.4926,
+      "action_fracs": {
+        "end_turn": 0.0427,
+        "refresh": 0.1098,
+        "freeze": 0.032,
+        "upgrade": 0.0092,
+        "hero_other": 0.095,
+        "buy": 0.0935,
+        "sell": 0.018,
+        "activate_choose": 0.1995,
+        "play_mag": 0.2482,
+        "move": 0.1521
+      },
+      "move_adv_mean": 0.00325,
+      "move_adv_std": 0.25435,
+      "move_cond_ent": 1.2975
+    },
+    {
+      "iteration": 750,
+      "elapsed_s": 24524.2,
+      "iter_s": 29.96,
+      "lr": 3.1712710518496046e-05,
+      "avg_placement": 3.5312,
+      "top1_rate": 0.2148,
+      "top4_rate": 0.6758,
+      "explained_variance": 0.6348,
+      "placement_acc": 0.428,
+      "entropy": 0.5561,
+      "norm_entropy": 0.1673,
+      "approx_kl": 0.000585,
+      "kl_pre_step_max": 0.001063,
+      "kl_post_update": 0.001099,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1442,
+      "clip_frac": 0.0054,
+      "first_mb_ratio_max_err": 3.5762786865234375e-06,
+      "decisions_per_game": 349.88,
+      "filter_cap_hits": 41300.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9996,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5506,
+      "pfsp_pool_mean": 0.5109,
+      "pfsp_pool_min": 0.4743,
+      "action_fracs": {
+        "end_turn": 0.0427,
+        "refresh": 0.1055,
+        "freeze": 0.0332,
+        "upgrade": 0.0097,
+        "hero_other": 0.0944,
+        "buy": 0.0908,
+        "sell": 0.0189,
+        "activate_choose": 0.2076,
+        "play_mag": 0.252,
+        "move": 0.1452
+      },
+      "move_adv_mean": -0.00985,
+      "move_adv_std": 0.24417,
+      "move_cond_ent": 1.0922
+    },
+    {
+      "iteration": 800,
+      "elapsed_s": 25974.7,
+      "iter_s": 30.03,
+      "lr": 3e-05,
+      "avg_placement": 3.5781,
+      "top1_rate": 0.2148,
+      "top4_rate": 0.6484,
+      "explained_variance": 0.6627,
+      "placement_acc": 0.4431,
+      "entropy": 0.5779,
+      "norm_entropy": 0.1761,
+      "approx_kl": 0.000503,
+      "kl_pre_step_max": 0.001283,
+      "kl_post_update": 0.001466,
+      "kl_anchor_total": 0.0,
+      "kl_aborted": 0.0,
+      "opt_steps": 8.0,
+      "grad_norm": 0.1649,
+      "clip_frac": 0.0046,
+      "first_mb_ratio_max_err": 4.5299530029296875e-06,
+      "decisions_per_game": 347.93,
+      "filter_cap_hits": 42153.0,
+      "library_rung_used": 3.25,
+      "library_rung": 3.25,
+      "library_scale_in_half_to_two_rate": 0.9998,
+      "library_inject_fail": 0.0,
+      "pfsp_vs_init": 0.5358,
+      "pfsp_pool_mean": 0.5283,
+      "pfsp_pool_min": 0.5055,
+      "action_fracs": {
+        "end_turn": 0.043,
+        "refresh": 0.1061,
+        "freeze": 0.0344,
+        "upgrade": 0.0096,
+        "hero_other": 0.0897,
+        "buy": 0.0915,
+        "sell": 0.0193,
+        "activate_choose": 0.2027,
+        "play_mag": 0.2522,
+        "move": 0.1517
+      },
+      "move_adv_mean": -0.0019,
+      "move_adv_std": 0.2468,
+      "move_cond_ent": 1.11
+    }
+  ],
+  "eval_milestones": [
+    {
+      "name": "stage2c_step00000450",
+      "step": 450,
+      "status": "complete",
+      "r1": {
+        "T0_sample": {
+          "mean": 1.2695,
+          "ci95": [
+            1.2246,
+            1.3164
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T0_greedy": {
+          "mean": 1.2617,
+          "ci95": [
+            1.2129,
+            1.3125
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 17,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_sample": {
+          "mean": 1.1445,
+          "ci95": [
+            1.1055,
+            1.1895
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_greedy": {
+          "mean": 1.125,
+          "ci95": [
+            1.0898,
+            1.168
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 10,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_sample": {
+          "mean": 1.293,
+          "ci95": [
+            1.2207,
+            1.373
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_greedy": {
+          "mean": 1.3301,
+          "ci95": [
+            1.248,
+            1.418
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 17,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T3_sample": {
+          "mean": 2.7324,
+          "ci95": [
+            2.5156,
+            2.9512
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.88,
+              "board_stats": 77.6,
+              "unspent_gold": 0.12,
+              "actions": 16.53,
+              "move_undo": 0.0,
+              "sell_util": 0.062
+            },
+            "8": {
+              "n": 506,
+              "tier": 3.49,
+              "board_stats": 250.4,
+              "unspent_gold": 0.3,
+              "actions": 21.57,
+              "move_undo": 0.055,
+              "sell_util": 0.425
+            },
+            "10": {
+              "n": 469,
+              "tier": 3.63,
+              "board_stats": 624.4,
+              "unspent_gold": 0.26,
+              "actions": 27.34,
+              "move_undo": 0.26,
+              "sell_util": 0.443
+            },
+            "12": {
+              "n": 416,
+              "tier": 3.72,
+              "board_stats": 1202.7,
+              "unspent_gold": 0.2,
+              "actions": 29.21,
+              "move_undo": 0.755,
+              "sell_util": 0.279
+            }
+          }
+        },
+        "T3_greedy": {
+          "mean": 2.5773,
+          "ci95": [
+            2.3757,
+            2.7847
+          ],
+          "n": 511,
+          "top1": null,
+          "top4": null,
+          "truncated": 1,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 6,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 1
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.89,
+              "board_stats": 78.9,
+              "unspent_gold": 0.13,
+              "actions": 16.51,
+              "move_undo": 0.0,
+              "sell_util": 0.039
+            },
+            "8": {
+              "n": 507,
+              "tier": 3.47,
+              "board_stats": 250.2,
+              "unspent_gold": 0.34,
+              "actions": 21.58,
+              "move_undo": 0.162,
+              "sell_util": 0.394
+            },
+            "10": {
+              "n": 469,
+              "tier": 3.5,
+              "board_stats": 633.8,
+              "unspent_gold": 0.25,
+              "actions": 27.56,
+              "move_undo": 0.808,
+              "sell_util": 0.433
+            },
+            "12": {
+              "n": 439,
+              "tier": 3.54,
+              "board_stats": 1175.4,
+              "unspent_gold": 0.17,
+              "actions": 29.7,
+              "move_undo": 1.645,
+              "sell_util": 0.232
+            }
+          }
+        },
+        "T4_sample": {
+          "mean": 5.4824,
+          "ci95": [
+            5.2304,
+            5.7285
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.82,
+              "board_stats": 78.3,
+              "unspent_gold": 0.14,
+              "actions": 16.29,
+              "move_undo": 0.0,
+              "sell_util": 0.07
+            },
+            "8": {
+              "n": 465,
+              "tier": 3.28,
+              "board_stats": 264.7,
+              "unspent_gold": 0.34,
+              "actions": 22.22,
+              "move_undo": 0.054,
+              "sell_util": 0.376
+            },
+            "10": {
+              "n": 273,
+              "tier": 3.39,
+              "board_stats": 715.9,
+              "unspent_gold": 0.29,
+              "actions": 26.83,
+              "move_undo": 0.183,
+              "sell_util": 0.381
+            },
+            "12": {
+              "n": 209,
+              "tier": 3.46,
+              "board_stats": 1428.8,
+              "unspent_gold": 0.17,
+              "actions": 28.3,
+              "move_undo": 0.593,
+              "sell_util": 0.153
+            }
+          }
+        },
+        "T4_greedy": {
+          "mean": 5.2852,
+          "ci95": [
+            5.0273,
+            5.5352
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 2,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.84,
+              "board_stats": 78.8,
+              "unspent_gold": 0.12,
+              "actions": 16.24,
+              "move_undo": 0.0,
+              "sell_util": 0.053
+            },
+            "8": {
+              "n": 477,
+              "tier": 3.0,
+              "board_stats": 273.6,
+              "unspent_gold": 0.27,
+              "actions": 24.0,
+              "move_undo": 0.126,
+              "sell_util": 0.409
+            },
+            "10": {
+              "n": 303,
+              "tier": 3.07,
+              "board_stats": 701.4,
+              "unspent_gold": 0.23,
+              "actions": 26.99,
+              "move_undo": 0.551,
+              "sell_util": 0.389
+            },
+            "12": {
+              "n": 231,
+              "tier": 3.16,
+              "board_stats": 1374.1,
+              "unspent_gold": 0.16,
+              "actions": 29.58,
+              "move_undo": 1.593,
+              "sell_util": 0.177
+            }
+          }
+        }
+      },
+      "r2_network": {
+        "decision_accuracy": 0.3503,
+        "full_play_accuracy": 0.5019,
+        "groups": {
+          "engine_combat": 1.0,
+          "policy_map": 0.4,
+          "value_rank": 0.3355263157894737
+        },
+        "fallback_count": 0,
+        "per_scenario": null
+      },
+      "r3": {
+        "candidate_conservative": 34.1311,
+        "candidate_mu": 40.5869,
+        "candidate_sigma": 2.1519,
+        "candidate_avg_placement": 2.6465,
+        "margin_vs_L575": 12.6794,
+        "margin_vs_S200": 21.5017,
+        "margin_vs_rung1": 27.2997
+      }
+    },
+    {
+      "name": "stage2c_step00000500",
+      "step": 500,
+      "status": "complete",
+      "r1": {
+        "T0_sample": {
+          "mean": 1.2559,
+          "ci95": [
+            1.2089,
+            1.3066
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T0_greedy": {
+          "mean": 1.2207,
+          "ci95": [
+            1.1719,
+            1.2754
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 12,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_sample": {
+          "mean": 1.1758,
+          "ci95": [
+            1.1309,
+            1.2266
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_greedy": {
+          "mean": 1.1523,
+          "ci95": [
+            1.1172,
+            1.1895
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 10,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_sample": {
+          "mean": 1.3418,
+          "ci95": [
+            1.2578,
+            1.4355
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_greedy": {
+          "mean": 1.3223,
+          "ci95": [
+            1.2441,
+            1.4062
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 5,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T3_sample": {
+          "mean": 2.4609,
+          "ci95": [
+            2.2637,
+            2.6641
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.81,
+              "board_stats": 77.4,
+              "unspent_gold": 0.14,
+              "actions": 16.35,
+              "move_undo": 0.0,
+              "sell_util": 0.094
+            },
+            "8": {
+              "n": 508,
+              "tier": 3.48,
+              "board_stats": 253.7,
+              "unspent_gold": 0.31,
+              "actions": 22.18,
+              "move_undo": 0.071,
+              "sell_util": 0.443
+            },
+            "10": {
+              "n": 474,
+              "tier": 3.65,
+              "board_stats": 645.4,
+              "unspent_gold": 0.28,
+              "actions": 27.73,
+              "move_undo": 0.327,
+              "sell_util": 0.437
+            },
+            "12": {
+              "n": 440,
+              "tier": 3.8,
+              "board_stats": 1191.8,
+              "unspent_gold": 0.2,
+              "actions": 28.83,
+              "move_undo": 0.718,
+              "sell_util": 0.243
+            }
+          }
+        },
+        "T3_greedy": {
+          "mean": 2.4258,
+          "ci95": [
+            2.2363,
+            2.6231
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 3,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.86,
+              "board_stats": 77.7,
+              "unspent_gold": 0.12,
+              "actions": 16.31,
+              "move_undo": 0.0,
+              "sell_util": 0.062
+            },
+            "8": {
+              "n": 510,
+              "tier": 3.49,
+              "board_stats": 251.6,
+              "unspent_gold": 0.3,
+              "actions": 21.46,
+              "move_undo": 0.235,
+              "sell_util": 0.441
+            },
+            "10": {
+              "n": 485,
+              "tier": 3.52,
+              "board_stats": 630.7,
+              "unspent_gold": 0.26,
+              "actions": 28.05,
+              "move_undo": 1.091,
+              "sell_util": 0.433
+            },
+            "12": {
+              "n": 449,
+              "tier": 3.59,
+              "board_stats": 1186.6,
+              "unspent_gold": 0.18,
+              "actions": 29.07,
+              "move_undo": 1.973,
+              "sell_util": 0.176
+            }
+          }
+        },
+        "T4_sample": {
+          "mean": 5.3418,
+          "ci95": [
+            5.0801,
+            5.5938
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.83,
+              "board_stats": 78.9,
+              "unspent_gold": 0.12,
+              "actions": 16.39,
+              "move_undo": 0.004,
+              "sell_util": 0.084
+            },
+            "8": {
+              "n": 463,
+              "tier": 3.27,
+              "board_stats": 260.0,
+              "unspent_gold": 0.31,
+              "actions": 22.65,
+              "move_undo": 0.054,
+              "sell_util": 0.469
+            },
+            "10": {
+              "n": 304,
+              "tier": 3.45,
+              "board_stats": 683.7,
+              "unspent_gold": 0.27,
+              "actions": 27.41,
+              "move_undo": 0.217,
+              "sell_util": 0.382
+            },
+            "12": {
+              "n": 208,
+              "tier": 3.58,
+              "board_stats": 1445.0,
+              "unspent_gold": 0.23,
+              "actions": 28.64,
+              "move_undo": 0.538,
+              "sell_util": 0.135
+            }
+          }
+        },
+        "T4_greedy": {
+          "mean": 5.3457,
+          "ci95": [
+            5.0898,
+            5.5996
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 1,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.82,
+              "board_stats": 79.2,
+              "unspent_gold": 0.12,
+              "actions": 16.31,
+              "move_undo": 0.004,
+              "sell_util": 0.062
+            },
+            "8": {
+              "n": 473,
+              "tier": 3.11,
+              "board_stats": 264.0,
+              "unspent_gold": 0.33,
+              "actions": 23.39,
+              "move_undo": 0.156,
+              "sell_util": 0.438
+            },
+            "10": {
+              "n": 292,
+              "tier": 3.18,
+              "board_stats": 698.0,
+              "unspent_gold": 0.22,
+              "actions": 27.1,
+              "move_undo": 0.781,
+              "sell_util": 0.318
+            },
+            "12": {
+              "n": 214,
+              "tier": 3.22,
+              "board_stats": 1436.2,
+              "unspent_gold": 0.2,
+              "actions": 28.62,
+              "move_undo": 1.846,
+              "sell_util": 0.065
+            }
+          }
+        }
+      },
+      "r2_network": {
+        "decision_accuracy": 0.3697,
+        "full_play_accuracy": 0.5168,
+        "groups": {
+          "engine_combat": 1.0,
+          "policy_map": 0.4375,
+          "value_rank": 0.35526315789473684
+        },
+        "fallback_count": 0,
+        "per_scenario": null
+      },
+      "r3": {
+        "candidate_conservative": 32.2311,
+        "candidate_mu": 38.6379,
+        "candidate_sigma": 2.1356,
+        "candidate_avg_placement": 2.7012,
+        "margin_vs_L575": 10.8066,
+        "margin_vs_S200": 20.8603,
+        "margin_vs_rung1": 21.7362
+      }
+    },
+    {
+      "name": "stage2c_step00000550",
+      "step": 550,
+      "status": "complete",
+      "r1": {
+        "T0_sample": {
+          "mean": 1.2793,
+          "ci95": [
+            1.2305,
+            1.332
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T0_greedy": {
+          "mean": 1.2852,
+          "ci95": [
+            1.2285,
+            1.3477
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 21,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_sample": {
+          "mean": 1.1211,
+          "ci95": [
+            1.0859,
+            1.1621
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_greedy": {
+          "mean": 1.123,
+          "ci95": [
+            1.0879,
+            1.1621
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 5,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_sample": {
+          "mean": 1.3164,
+          "ci95": [
+            1.2344,
+            1.4062
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_greedy": {
+          "mean": 1.334,
+          "ci95": [
+            1.2559,
+            1.4199
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null
+        },
+        "T3_sample": {
+          "mean": 2.4238,
+          "ci95": [
+            2.2246,
+            2.623
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.81,
+              "board_stats": 77.3,
+              "unspent_gold": 0.15,
+              "actions": 16.49,
+              "move_undo": 0.006,
+              "sell_util": 0.1
+            },
+            "8": {
+              "n": 508,
+              "tier": 3.39,
+              "board_stats": 251.2,
+              "unspent_gold": 0.34,
+              "actions": 22.59,
+              "move_undo": 0.146,
+              "sell_util": 0.472
+            },
+            "10": {
+              "n": 476,
+              "tier": 3.53,
+              "board_stats": 635.0,
+              "unspent_gold": 0.19,
+              "actions": 28.48,
+              "move_undo": 0.496,
+              "sell_util": 0.443
+            },
+            "12": {
+              "n": 440,
+              "tier": 3.62,
+              "board_stats": 1196.9,
+              "unspent_gold": 0.23,
+              "actions": 29.87,
+              "move_undo": 0.855,
+              "sell_util": 0.277
+            }
+          }
+        },
+        "T3_greedy": {
+          "mean": 2.4727,
+          "ci95": [
+            2.2754,
+            2.6738
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 8,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.84,
+              "board_stats": 77.4,
+              "unspent_gold": 0.13,
+              "actions": 16.62,
+              "move_undo": 0.002,
+              "sell_util": 0.098
+            },
+            "8": {
+              "n": 510,
+              "tier": 3.4,
+              "board_stats": 252.7,
+              "unspent_gold": 0.32,
+              "actions": 22.67,
+              "move_undo": 0.416,
+              "sell_util": 0.453
+            },
+            "10": {
+              "n": 480,
+              "tier": 3.42,
+              "board_stats": 652.9,
+              "unspent_gold": 0.21,
+              "actions": 28.65,
+              "move_undo": 1.173,
+              "sell_util": 0.388
+            },
+            "12": {
+              "n": 436,
+              "tier": 3.49,
+              "board_stats": 1226.1,
+              "unspent_gold": 0.16,
+              "actions": 29.58,
+              "move_undo": 2.094,
+              "sell_util": 0.188
+            }
+          }
+        },
+        "T4_sample": {
+          "mean": 5.2461,
+          "ci95": [
+            4.9883,
+            5.4941
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.79,
+              "board_stats": 79.5,
+              "unspent_gold": 0.13,
+              "actions": 16.19,
+              "move_undo": 0.006,
+              "sell_util": 0.09
+            },
+            "8": {
+              "n": 477,
+              "tier": 3.16,
+              "board_stats": 261.3,
+              "unspent_gold": 0.38,
+              "actions": 23.62,
+              "move_undo": 0.082,
+              "sell_util": 0.474
+            },
+            "10": {
+              "n": 301,
+              "tier": 3.31,
+              "board_stats": 693.3,
+              "unspent_gold": 0.25,
+              "actions": 28.79,
+              "move_undo": 0.435,
+              "sell_util": 0.432
+            },
+            "12": {
+              "n": 227,
+              "tier": 3.43,
+              "board_stats": 1347.3,
+              "unspent_gold": 0.19,
+              "actions": 29.44,
+              "move_undo": 0.696,
+              "sell_util": 0.22
+            }
+          }
+        },
+        "T4_greedy": {
+          "mean": 5.1953,
+          "ci95": [
+            4.9316,
+            5.4512
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 1,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.81,
+              "board_stats": 77.5,
+              "unspent_gold": 0.13,
+              "actions": 16.18,
+              "move_undo": 0.0,
+              "sell_util": 0.094
+            },
+            "8": {
+              "n": 475,
+              "tier": 2.96,
+              "board_stats": 264.3,
+              "unspent_gold": 0.29,
+              "actions": 24.68,
+              "move_undo": 0.221,
+              "sell_util": 0.465
+            },
+            "10": {
+              "n": 293,
+              "tier": 3.1,
+              "board_stats": 708.4,
+              "unspent_gold": 0.19,
+              "actions": 28.21,
+              "move_undo": 1.15,
+              "sell_util": 0.345
+            },
+            "12": {
+              "n": 232,
+              "tier": 3.17,
+              "board_stats": 1392.3,
+              "unspent_gold": 0.13,
+              "actions": 29.25,
+              "move_undo": 2.099,
+              "sell_util": 0.129
+            }
+          }
+        }
+      },
+      "r2_network": {
+        "decision_accuracy": 0.3394,
+        "full_play_accuracy": 0.4936,
+        "groups": {
+          "engine_combat": 1.0,
+          "policy_map": 0.3875,
+          "value_rank": 0.32894736842105265
+        },
+        "fallback_count": 0,
+        "per_scenario": null
+      },
+      "r3": {
+        "candidate_conservative": 34.0804,
+        "candidate_mu": 40.5757,
+        "candidate_sigma": 2.1651,
+        "candidate_avg_placement": 2.5078,
+        "margin_vs_L575": 13.3425,
+        "margin_vs_S200": 23.4131,
+        "margin_vs_rung1": 24.4866
+      }
+    },
+    {
+      "name": "stage2c_step00000600",
+      "step": 600,
+      "status": "complete",
+      "r1": {
+        "T0_sample": {
+          "mean": 1.2695,
+          "ci95": [
+            1.2227,
+            1.3203
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T0_greedy": {
+          "mean": 1.3066,
+          "ci95": [
+            1.2539,
+            1.3633
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 20,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_sample": {
+          "mean": 1.1309,
+          "ci95": [
+            1.0918,
+            1.1758
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_greedy": {
+          "mean": 1.166,
+          "ci95": [
+            1.1191,
+            1.2207
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 7,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_sample": {
+          "mean": 1.3105,
+          "ci95": [
+            1.2363,
+            1.3945
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_greedy": {
+          "mean": 1.2129,
+          "ci95": [
+            1.1582,
+            1.2734
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 13,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T3_sample": {
+          "mean": 2.4844,
+          "ci95": [
+            2.2734,
+            2.6953
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.85,
+              "board_stats": 76.7,
+              "unspent_gold": 0.14,
+              "actions": 16.1,
+              "move_undo": 0.0,
+              "sell_util": 0.107
+            },
+            "8": {
+              "n": 507,
+              "tier": 3.5,
+              "board_stats": 251.4,
+              "unspent_gold": 0.36,
+              "actions": 22.71,
+              "move_undo": 0.207,
+              "sell_util": 0.507
+            },
+            "10": {
+              "n": 473,
+              "tier": 3.71,
+              "board_stats": 627.5,
+              "unspent_gold": 0.27,
+              "actions": 27.52,
+              "move_undo": 0.501,
+              "sell_util": 0.385
+            },
+            "12": {
+              "n": 431,
+              "tier": 3.88,
+              "board_stats": 1184.4,
+              "unspent_gold": 0.3,
+              "actions": 29.1,
+              "move_undo": 0.749,
+              "sell_util": 0.248
+            }
+          }
+        },
+        "T3_greedy": {
+          "mean": 2.2168,
+          "ci95": [
+            2.043,
+            2.3984
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 10,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.85,
+              "board_stats": 76.6,
+              "unspent_gold": 0.13,
+              "actions": 16.24,
+              "move_undo": 0.006,
+              "sell_util": 0.104
+            },
+            "8": {
+              "n": 511,
+              "tier": 3.51,
+              "board_stats": 252.6,
+              "unspent_gold": 0.35,
+              "actions": 22.63,
+              "move_undo": 0.44,
+              "sell_util": 0.489
+            },
+            "10": {
+              "n": 490,
+              "tier": 3.54,
+              "board_stats": 634.7,
+              "unspent_gold": 0.24,
+              "actions": 28.56,
+              "move_undo": 1.306,
+              "sell_util": 0.406
+            },
+            "12": {
+              "n": 462,
+              "tier": 3.59,
+              "board_stats": 1207.1,
+              "unspent_gold": 0.15,
+              "actions": 29.61,
+              "move_undo": 2.089,
+              "sell_util": 0.184
+            }
+          }
+        },
+        "T4_sample": {
+          "mean": 5.3848,
+          "ci95": [
+            5.1309,
+            5.6426
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.84,
+              "board_stats": 78.3,
+              "unspent_gold": 0.15,
+              "actions": 16.67,
+              "move_undo": 0.004,
+              "sell_util": 0.139
+            },
+            "8": {
+              "n": 463,
+              "tier": 3.38,
+              "board_stats": 256.8,
+              "unspent_gold": 0.29,
+              "actions": 23.15,
+              "move_undo": 0.086,
+              "sell_util": 0.492
+            },
+            "10": {
+              "n": 284,
+              "tier": 3.54,
+              "board_stats": 696.5,
+              "unspent_gold": 0.31,
+              "actions": 27.63,
+              "move_undo": 0.37,
+              "sell_util": 0.412
+            },
+            "12": {
+              "n": 219,
+              "tier": 3.67,
+              "board_stats": 1342.4,
+              "unspent_gold": 0.23,
+              "actions": 29.38,
+              "move_undo": 0.685,
+              "sell_util": 0.183
+            }
+          }
+        },
+        "T4_greedy": {
+          "mean": 5.4785,
+          "ci95": [
+            5.2246,
+            5.7324
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 6,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.84,
+              "board_stats": 78.5,
+              "unspent_gold": 0.15,
+              "actions": 16.47,
+              "move_undo": 0.0,
+              "sell_util": 0.115
+            },
+            "8": {
+              "n": 473,
+              "tier": 3.2,
+              "board_stats": 260.3,
+              "unspent_gold": 0.31,
+              "actions": 24.25,
+              "move_undo": 0.252,
+              "sell_util": 0.499
+            },
+            "10": {
+              "n": 279,
+              "tier": 3.29,
+              "board_stats": 703.5,
+              "unspent_gold": 0.22,
+              "actions": 27.56,
+              "move_undo": 1.029,
+              "sell_util": 0.355
+            },
+            "12": {
+              "n": 207,
+              "tier": 3.36,
+              "board_stats": 1409.6,
+              "unspent_gold": 0.15,
+              "actions": 28.96,
+              "move_undo": 2.034,
+              "sell_util": 0.116
+            }
+          }
+        }
+      },
+      "r2_network": {
+        "decision_accuracy": 0.3261,
+        "full_play_accuracy": 0.4833,
+        "groups": {
+          "engine_combat": 1.0,
+          "policy_map": 0.375,
+          "value_rank": 0.3157894736842105
+        },
+        "fallback_count": 0,
+        "per_scenario": null
+      },
+      "r3": {
+        "candidate_conservative": 33.2401,
+        "candidate_mu": 39.7105,
+        "candidate_sigma": 2.1568,
+        "candidate_avg_placement": 2.5566,
+        "margin_vs_L575": 13.2251,
+        "margin_vs_S200": 20.1392,
+        "margin_vs_rung1": 24.782
+      }
+    },
+    {
+      "name": "stage2c_step00000650",
+      "step": 650,
+      "status": "complete",
+      "r1": {
+        "T0_sample": {
+          "mean": 1.2812,
+          "ci95": [
+            1.2246,
+            1.3457
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T0_greedy": {
+          "mean": 1.2754,
+          "ci95": [
+            1.2305,
+            1.3242
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 23,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_sample": {
+          "mean": 1.1406,
+          "ci95": [
+            1.1016,
+            1.1855
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_greedy": {
+          "mean": 1.1367,
+          "ci95": [
+            1.1016,
+            1.1758
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 11,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_sample": {
+          "mean": 1.2539,
+          "ci95": [
+            1.1875,
+            1.3281
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_greedy": {
+          "mean": 1.2285,
+          "ci95": [
+            1.1641,
+            1.3008
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 19,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T3_sample": {
+          "mean": 2.4336,
+          "ci95": [
+            2.2402,
+            2.6348
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.87,
+              "board_stats": 77.5,
+              "unspent_gold": 0.14,
+              "actions": 17.13,
+              "move_undo": 0.096,
+              "sell_util": 0.129
+            },
+            "8": {
+              "n": 512,
+              "tier": 3.52,
+              "board_stats": 248.2,
+              "unspent_gold": 0.27,
+              "actions": 24.39,
+              "move_undo": 0.529,
+              "sell_util": 0.516
+            },
+            "10": {
+              "n": 480,
+              "tier": 3.82,
+              "board_stats": 630.9,
+              "unspent_gold": 0.25,
+              "actions": 29.38,
+              "move_undo": 0.677,
+              "sell_util": 0.45
+            },
+            "12": {
+              "n": 448,
+              "tier": 4.0,
+              "board_stats": 1200.7,
+              "unspent_gold": 0.26,
+              "actions": 29.85,
+              "move_undo": 0.824,
+              "sell_util": 0.29
+            }
+          }
+        },
+        "T3_greedy": {
+          "mean": 2.4043,
+          "ci95": [
+            2.207,
+            2.6016
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 7,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.88,
+              "board_stats": 78.0,
+              "unspent_gold": 0.11,
+              "actions": 16.9,
+              "move_undo": 0.195,
+              "sell_util": 0.113
+            },
+            "8": {
+              "n": 508,
+              "tier": 3.49,
+              "board_stats": 252.5,
+              "unspent_gold": 0.33,
+              "actions": 25.07,
+              "move_undo": 1.185,
+              "sell_util": 0.518
+            },
+            "10": {
+              "n": 478,
+              "tier": 3.56,
+              "board_stats": 656.5,
+              "unspent_gold": 0.21,
+              "actions": 30.62,
+              "move_undo": 1.872,
+              "sell_util": 0.397
+            },
+            "12": {
+              "n": 442,
+              "tier": 3.61,
+              "board_stats": 1239.1,
+              "unspent_gold": 0.21,
+              "actions": 30.79,
+              "move_undo": 2.269,
+              "sell_util": 0.233
+            }
+          }
+        },
+        "T4_sample": {
+          "mean": 5.5293,
+          "ci95": [
+            5.2734,
+            5.7793
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.83,
+              "board_stats": 79.3,
+              "unspent_gold": 0.12,
+              "actions": 17.05,
+              "move_undo": 0.047,
+              "sell_util": 0.133
+            },
+            "8": {
+              "n": 465,
+              "tier": 3.38,
+              "board_stats": 256.0,
+              "unspent_gold": 0.31,
+              "actions": 24.35,
+              "move_undo": 0.325,
+              "sell_util": 0.533
+            },
+            "10": {
+              "n": 269,
+              "tier": 3.53,
+              "board_stats": 690.7,
+              "unspent_gold": 0.23,
+              "actions": 28.52,
+              "move_undo": 0.554,
+              "sell_util": 0.349
+            },
+            "12": {
+              "n": 211,
+              "tier": 3.68,
+              "board_stats": 1358.3,
+              "unspent_gold": 0.21,
+              "actions": 30.14,
+              "move_undo": 0.73,
+              "sell_util": 0.199
+            }
+          }
+        },
+        "T4_greedy": {
+          "mean": 5.3848,
+          "ci95": [
+            5.127,
+            5.6367
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 3,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.83,
+              "board_stats": 79.2,
+              "unspent_gold": 0.14,
+              "actions": 17.05,
+              "move_undo": 0.148,
+              "sell_util": 0.115
+            },
+            "8": {
+              "n": 476,
+              "tier": 3.24,
+              "board_stats": 261.6,
+              "unspent_gold": 0.31,
+              "actions": 25.08,
+              "move_undo": 0.794,
+              "sell_util": 0.496
+            },
+            "10": {
+              "n": 298,
+              "tier": 3.29,
+              "board_stats": 687.0,
+              "unspent_gold": 0.21,
+              "actions": 29.74,
+              "move_undo": 1.735,
+              "sell_util": 0.346
+            },
+            "12": {
+              "n": 226,
+              "tier": 3.38,
+              "board_stats": 1375.5,
+              "unspent_gold": 0.17,
+              "actions": 29.95,
+              "move_undo": 2.257,
+              "sell_util": 0.159
+            }
+          }
+        }
+      },
+      "r2_network": {
+        "decision_accuracy": 0.3109,
+        "full_play_accuracy": 0.4717,
+        "groups": {
+          "engine_combat": 1.0,
+          "policy_map": 0.375,
+          "value_rank": 0.29605263157894735
+        },
+        "fallback_count": 0,
+        "per_scenario": null
+      },
+      "r3": {
+        "candidate_conservative": 34.2922,
+        "candidate_mu": 40.7871,
+        "candidate_sigma": 2.165,
+        "candidate_avg_placement": 2.5508,
+        "margin_vs_L575": 10.1939,
+        "margin_vs_S200": 22.413,
+        "margin_vs_rung1": 29.1794
+      }
+    },
+    {
+      "name": "stage2c_step00000700",
+      "step": 700,
+      "status": "complete",
+      "r1": {
+        "T0_sample": {
+          "mean": 1.291,
+          "ci95": [
+            1.2402,
+            1.3457
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T0_greedy": {
+          "mean": 1.248,
+          "ci95": [
+            1.2051,
+            1.2949
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 18,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_sample": {
+          "mean": 1.168,
+          "ci95": [
+            1.1211,
+            1.2227
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_greedy": {
+          "mean": 1.1719,
+          "ci95": [
+            1.125,
+            1.2246
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 17,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_sample": {
+          "mean": 1.3184,
+          "ci95": [
+            1.2461,
+            1.4004
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_greedy": {
+          "mean": 1.2969,
+          "ci95": [
+            1.2188,
+            1.3809
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 12,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T3_sample": {
+          "mean": 2.5312,
+          "ci95": [
+            2.3262,
+            2.7402
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.84,
+              "board_stats": 77.6,
+              "unspent_gold": 0.08,
+              "actions": 17.78,
+              "move_undo": 0.213,
+              "sell_util": 0.127
+            },
+            "8": {
+              "n": 509,
+              "tier": 3.59,
+              "board_stats": 254.5,
+              "unspent_gold": 0.24,
+              "actions": 25.1,
+              "move_undo": 0.87,
+              "sell_util": 0.452
+            },
+            "10": {
+              "n": 467,
+              "tier": 3.79,
+              "board_stats": 647.7,
+              "unspent_gold": 0.22,
+              "actions": 29.66,
+              "move_undo": 0.901,
+              "sell_util": 0.4
+            },
+            "12": {
+              "n": 430,
+              "tier": 3.95,
+              "board_stats": 1221.2,
+              "unspent_gold": 0.2,
+              "actions": 29.77,
+              "move_undo": 0.905,
+              "sell_util": 0.249
+            }
+          }
+        },
+        "T3_greedy": {
+          "mean": 2.4512,
+          "ci95": [
+            2.252,
+            2.6562
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 8,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.85,
+              "board_stats": 78.4,
+              "unspent_gold": 0.1,
+              "actions": 18.53,
+              "move_undo": 0.742,
+              "sell_util": 0.117
+            },
+            "8": {
+              "n": 509,
+              "tier": 3.55,
+              "board_stats": 253.3,
+              "unspent_gold": 0.28,
+              "actions": 25.98,
+              "move_undo": 1.725,
+              "sell_util": 0.462
+            },
+            "10": {
+              "n": 472,
+              "tier": 3.58,
+              "board_stats": 651.8,
+              "unspent_gold": 0.21,
+              "actions": 30.79,
+              "move_undo": 1.922,
+              "sell_util": 0.377
+            },
+            "12": {
+              "n": 434,
+              "tier": 3.63,
+              "board_stats": 1231.8,
+              "unspent_gold": 0.17,
+              "actions": 30.37,
+              "move_undo": 2.293,
+              "sell_util": 0.191
+            }
+          }
+        },
+        "T4_sample": {
+          "mean": 5.3379,
+          "ci95": [
+            5.0742,
+            5.5898
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.8,
+              "board_stats": 79.6,
+              "unspent_gold": 0.11,
+              "actions": 18.21,
+              "move_undo": 0.223,
+              "sell_util": 0.156
+            },
+            "8": {
+              "n": 473,
+              "tier": 3.37,
+              "board_stats": 260.9,
+              "unspent_gold": 0.31,
+              "actions": 24.63,
+              "move_undo": 0.67,
+              "sell_util": 0.467
+            },
+            "10": {
+              "n": 284,
+              "tier": 3.53,
+              "board_stats": 712.5,
+              "unspent_gold": 0.21,
+              "actions": 29.3,
+              "move_undo": 0.898,
+              "sell_util": 0.366
+            },
+            "12": {
+              "n": 223,
+              "tier": 3.59,
+              "board_stats": 1375.0,
+              "unspent_gold": 0.22,
+              "actions": 29.47,
+              "move_undo": 0.883,
+              "sell_util": 0.135
+            }
+          }
+        },
+        "T4_greedy": {
+          "mean": 5.1953,
+          "ci95": [
+            4.9258,
+            5.457
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 6,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.81,
+              "board_stats": 78.9,
+              "unspent_gold": 0.1,
+              "actions": 18.71,
+              "move_undo": 0.73,
+              "sell_util": 0.129
+            },
+            "8": {
+              "n": 475,
+              "tier": 3.35,
+              "board_stats": 272.5,
+              "unspent_gold": 0.31,
+              "actions": 26.45,
+              "move_undo": 1.52,
+              "sell_util": 0.486
+            },
+            "10": {
+              "n": 293,
+              "tier": 3.35,
+              "board_stats": 743.6,
+              "unspent_gold": 0.25,
+              "actions": 29.62,
+              "move_undo": 1.819,
+              "sell_util": 0.314
+            },
+            "12": {
+              "n": 222,
+              "tier": 3.43,
+              "board_stats": 1451.4,
+              "unspent_gold": 0.11,
+              "actions": 30.33,
+              "move_undo": 2.275,
+              "sell_util": 0.144
+            }
+          }
+        }
+      },
+      "r2_network": {
+        "decision_accuracy": 0.3345,
+        "full_play_accuracy": 0.4898,
+        "groups": {
+          "engine_combat": 1.0,
+          "policy_map": 0.4,
+          "value_rank": 0.3223684210526316
+        },
+        "fallback_count": 0,
+        "per_scenario": null
+      },
+      "r3": {
+        "candidate_conservative": 32.9257,
+        "candidate_mu": 39.4027,
+        "candidate_sigma": 2.159,
+        "candidate_avg_placement": 2.5488,
+        "margin_vs_L575": 11.6539,
+        "margin_vs_S200": 20.4462,
+        "margin_vs_rung1": 24.5949
+      }
+    },
+    {
+      "name": "stage2c_step00000750",
+      "step": 750,
+      "status": "complete",
+      "r1": {
+        "T0_sample": {
+          "mean": 1.2969,
+          "ci95": [
+            1.2441,
+            1.3536
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T0_greedy": {
+          "mean": 1.2246,
+          "ci95": [
+            1.1777,
+            1.2793
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 30,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_sample": {
+          "mean": 1.1777,
+          "ci95": [
+            1.1328,
+            1.2266
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_greedy": {
+          "mean": 1.1328,
+          "ci95": [
+            1.0957,
+            1.1758
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 15,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_sample": {
+          "mean": 1.291,
+          "ci95": [
+            1.2129,
+            1.377
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_greedy": {
+          "mean": 1.3047,
+          "ci95": [
+            1.2285,
+            1.3887
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 12,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T3_sample": {
+          "mean": 2.4629,
+          "ci95": [
+            2.2676,
+            2.6602
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.86,
+              "board_stats": 77.5,
+              "unspent_gold": 0.12,
+              "actions": 17.54,
+              "move_undo": 0.213,
+              "sell_util": 0.115
+            },
+            "8": {
+              "n": 509,
+              "tier": 3.62,
+              "board_stats": 249.3,
+              "unspent_gold": 0.33,
+              "actions": 24.68,
+              "move_undo": 0.784,
+              "sell_util": 0.464
+            },
+            "10": {
+              "n": 474,
+              "tier": 3.87,
+              "board_stats": 637.1,
+              "unspent_gold": 0.24,
+              "actions": 29.95,
+              "move_undo": 1.053,
+              "sell_util": 0.451
+            },
+            "12": {
+              "n": 440,
+              "tier": 4.08,
+              "board_stats": 1196.2,
+              "unspent_gold": 0.23,
+              "actions": 30.68,
+              "move_undo": 1.093,
+              "sell_util": 0.359
+            }
+          }
+        },
+        "T3_greedy": {
+          "mean": 2.3535,
+          "ci95": [
+            2.1621,
+            2.5527
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 17,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.86,
+              "board_stats": 78.1,
+              "unspent_gold": 0.11,
+              "actions": 18.11,
+              "move_undo": 0.562,
+              "sell_util": 0.111
+            },
+            "8": {
+              "n": 509,
+              "tier": 3.57,
+              "board_stats": 254.8,
+              "unspent_gold": 0.31,
+              "actions": 25.12,
+              "move_undo": 1.536,
+              "sell_util": 0.438
+            },
+            "10": {
+              "n": 479,
+              "tier": 3.64,
+              "board_stats": 643.9,
+              "unspent_gold": 0.24,
+              "actions": 30.85,
+              "move_undo": 1.925,
+              "sell_util": 0.407
+            },
+            "12": {
+              "n": 442,
+              "tier": 3.65,
+              "board_stats": 1235.7,
+              "unspent_gold": 0.2,
+              "actions": 30.94,
+              "move_undo": 2.335,
+              "sell_util": 0.181
+            }
+          }
+        },
+        "T4_sample": {
+          "mean": 5.3008,
+          "ci95": [
+            5.0449,
+            5.5566
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.83,
+              "board_stats": 78.1,
+              "unspent_gold": 0.13,
+              "actions": 17.38,
+              "move_undo": 0.197,
+              "sell_util": 0.139
+            },
+            "8": {
+              "n": 466,
+              "tier": 3.46,
+              "board_stats": 260.9,
+              "unspent_gold": 0.32,
+              "actions": 24.68,
+              "move_undo": 0.592,
+              "sell_util": 0.496
+            },
+            "10": {
+              "n": 283,
+              "tier": 3.64,
+              "board_stats": 721.9,
+              "unspent_gold": 0.29,
+              "actions": 29.26,
+              "move_undo": 0.806,
+              "sell_util": 0.396
+            },
+            "12": {
+              "n": 216,
+              "tier": 3.74,
+              "board_stats": 1399.8,
+              "unspent_gold": 0.26,
+              "actions": 29.99,
+              "move_undo": 0.833,
+              "sell_util": 0.167
+            }
+          }
+        },
+        "T4_greedy": {
+          "mean": 5.3711,
+          "ci95": [
+            5.1133,
+            5.6211
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 6,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.82,
+              "board_stats": 77.7,
+              "unspent_gold": 0.14,
+              "actions": 17.92,
+              "move_undo": 0.518,
+              "sell_util": 0.125
+            },
+            "8": {
+              "n": 477,
+              "tier": 3.36,
+              "board_stats": 270.0,
+              "unspent_gold": 0.31,
+              "actions": 25.53,
+              "move_undo": 1.18,
+              "sell_util": 0.486
+            },
+            "10": {
+              "n": 283,
+              "tier": 3.39,
+              "board_stats": 728.8,
+              "unspent_gold": 0.21,
+              "actions": 28.97,
+              "move_undo": 1.728,
+              "sell_util": 0.279
+            },
+            "12": {
+              "n": 216,
+              "tier": 3.44,
+              "board_stats": 1437.4,
+              "unspent_gold": 0.15,
+              "actions": 29.3,
+              "move_undo": 2.292,
+              "sell_util": 0.157
+            }
+          }
+        }
+      },
+      "r2_network": {
+        "decision_accuracy": 0.3447,
+        "full_play_accuracy": 0.4976,
+        "groups": {
+          "engine_combat": 1.0,
+          "policy_map": 0.375,
+          "value_rank": 0.3355263157894737
+        },
+        "fallback_count": 0,
+        "per_scenario": null
+      },
+      "r3": {
+        "candidate_conservative": 36.3774,
+        "candidate_mu": 42.8797,
+        "candidate_sigma": 2.1674,
+        "candidate_avg_placement": 2.5957,
+        "margin_vs_L575": 15.5544,
+        "margin_vs_S200": 23.8517,
+        "margin_vs_rung1": 31.0379
+      }
+    },
+    {
+      "name": "stage2c_step00000800",
+      "step": 800,
+      "status": "complete",
+      "r1": {
+        "T0_sample": {
+          "mean": 1.2852,
+          "ci95": [
+            1.2305,
+            1.3438
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T0_greedy": {
+          "mean": 1.2598,
+          "ci95": [
+            1.2168,
+            1.3066
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 39,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_sample": {
+          "mean": 1.1445,
+          "ci95": [
+            1.1035,
+            1.1895
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T1_greedy": {
+          "mean": 1.1172,
+          "ci95": [
+            1.0801,
+            1.1621
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 28,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_sample": {
+          "mean": 1.3262,
+          "ci95": [
+            1.248,
+            1.4141
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T2_greedy": {
+          "mean": 1.3203,
+          "ci95": [
+            1.2441,
+            1.4043
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 18,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          }
+        },
+        "T3_sample": {
+          "mean": 2.3496,
+          "ci95": [
+            2.1562,
+            2.5469
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.86,
+              "board_stats": 76.7,
+              "unspent_gold": 0.12,
+              "actions": 17.94,
+              "move_undo": 0.377,
+              "sell_util": 0.115
+            },
+            "8": {
+              "n": 508,
+              "tier": 3.54,
+              "board_stats": 250.2,
+              "unspent_gold": 0.33,
+              "actions": 25.09,
+              "move_undo": 1.089,
+              "sell_util": 0.463
+            },
+            "10": {
+              "n": 474,
+              "tier": 3.7,
+              "board_stats": 638.4,
+              "unspent_gold": 0.31,
+              "actions": 30.59,
+              "move_undo": 1.135,
+              "sell_util": 0.447
+            },
+            "12": {
+              "n": 443,
+              "tier": 3.86,
+              "board_stats": 1183.9,
+              "unspent_gold": 0.21,
+              "actions": 30.99,
+              "move_undo": 1.068,
+              "sell_util": 0.352
+            }
+          }
+        },
+        "T3_greedy": {
+          "mean": 2.2285,
+          "ci95": [
+            2.043,
+            2.418
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 30,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.82,
+              "board_stats": 77.3,
+              "unspent_gold": 0.11,
+              "actions": 18.43,
+              "move_undo": 0.707,
+              "sell_util": 0.137
+            },
+            "8": {
+              "n": 507,
+              "tier": 3.54,
+              "board_stats": 252.0,
+              "unspent_gold": 0.28,
+              "actions": 25.59,
+              "move_undo": 1.779,
+              "sell_util": 0.479
+            },
+            "10": {
+              "n": 483,
+              "tier": 3.58,
+              "board_stats": 643.6,
+              "unspent_gold": 0.24,
+              "actions": 30.67,
+              "move_undo": 2.031,
+              "sell_util": 0.398
+            },
+            "12": {
+              "n": 454,
+              "tier": 3.62,
+              "board_stats": 1197.0,
+              "unspent_gold": 0.2,
+              "actions": 31.27,
+              "move_undo": 2.368,
+              "sell_util": 0.28
+            }
+          }
+        },
+        "T4_sample": {
+          "mean": 5.252,
+          "ci95": [
+            4.9902,
+            5.5137
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 0,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.82,
+              "board_stats": 78.2,
+              "unspent_gold": 0.15,
+              "actions": 17.59,
+              "move_undo": 0.303,
+              "sell_util": 0.107
+            },
+            "8": {
+              "n": 469,
+              "tier": 3.28,
+              "board_stats": 263.7,
+              "unspent_gold": 0.34,
+              "actions": 25.56,
+              "move_undo": 0.746,
+              "sell_util": 0.503
+            },
+            "10": {
+              "n": 292,
+              "tier": 3.41,
+              "board_stats": 701.2,
+              "unspent_gold": 0.24,
+              "actions": 29.38,
+              "move_undo": 0.976,
+              "sell_util": 0.387
+            },
+            "12": {
+              "n": 225,
+              "tier": 3.52,
+              "board_stats": 1386.4,
+              "unspent_gold": 0.34,
+              "actions": 29.86,
+              "move_undo": 0.991,
+              "sell_util": 0.293
+            }
+          }
+        },
+        "T4_greedy": {
+          "mean": 5.0918,
+          "ci95": [
+            4.8301,
+            5.3477
+          ],
+          "n": 512,
+          "top1": null,
+          "top4": null,
+          "truncated": 0,
+          "inject_fail": 0,
+          "decisions_per_game": null,
+          "action_fracs": null,
+          "fuse": {
+            "forced_end_turns": 13,
+            "library_stall": 0,
+            "max_wave_steps": 0,
+            "rejected": 0,
+            "sim_guard": 0,
+            "zero_mask": 0
+          },
+          "diag_key_turns": {
+            "5": {
+              "n": 512,
+              "tier": 1.81,
+              "board_stats": 78.0,
+              "unspent_gold": 0.14,
+              "actions": 18.04,
+              "move_undo": 0.592,
+              "sell_util": 0.121
+            },
+            "8": {
+              "n": 476,
+              "tier": 3.18,
+              "board_stats": 274.2,
+              "unspent_gold": 0.32,
+              "actions": 27.49,
+              "move_undo": 1.521,
+              "sell_util": 0.504
+            },
+            "10": {
+              "n": 311,
+              "tier": 3.24,
+              "board_stats": 716.3,
+              "unspent_gold": 0.23,
+              "actions": 30.73,
+              "move_undo": 2.013,
+              "sell_util": 0.36
+            },
+            "12": {
+              "n": 239,
+              "tier": 3.34,
+              "board_stats": 1355.8,
+              "unspent_gold": 0.14,
+              "actions": 30.23,
+              "move_undo": 2.46,
+              "sell_util": 0.18
+            }
+          }
+        }
+      },
+      "r2_network": {
+        "decision_accuracy": 0.3746,
+        "full_play_accuracy": 0.5205,
+        "groups": {
+          "engine_combat": 1.0,
+          "policy_map": 0.3625,
+          "value_rank": 0.375
+        },
+        "fallback_count": 0,
+        "per_scenario": null
+      },
+      "r3": {
+        "candidate_conservative": 35.7653,
+        "candidate_mu": 42.2853,
+        "candidate_sigma": 2.1733,
+        "candidate_avg_placement": 2.4785,
+        "margin_vs_L575": 16.0107,
+        "margin_vs_S200": 25.0789,
+        "margin_vs_rung1": 27.8034
+      }
+    }
+  ]
+}

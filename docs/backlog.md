@@ -48,3 +48,9 @@
 ## Stage 2C 自适应标定库与 2/2/1/3 训练（Codex 审阅 2026-12-06，`docs/audits/2026-12-06_codex_stage2c_adaptive_library.md`）
 
 - **[P2] 外发产物中的来源文件名字段可能携带用户自命名标记**：`scripts/build_stage2c_library.py`（`source_ckpts`、`curve_anchor`）与 `src/autotavern_rl/ppo_train.py`（`library_name`、`curves_name`）。当前沿用全仓 `provenance.py`（`init_from_name` / `kl_anchor_ref_name`）的「仅保留 basename + SHA-256、绝不记录目录路径」规范；若未来向外部公开原始运行 manifest 且输入文件名可能含敏感词，可改为固定逻辑名 + SHA-256。
+
+## Stage 2C 终局无引导 RL 动力学诊断（Codex `xhigh` 2026-12-07，`docs/audits/2026-12-07_codex_stage2c_rl_dynamics.md`）
+
+- **[P2] `first_mb_ratio_max_err` 仅覆盖首 microbatch 且未跨 rank 取 MAX**：`src/autotavern_rl/ppo_train.py:536–546, 804–825`。建议在零更新边界覆盖每个 rank 的首个完整 optimizer minibatch 并做 `all_reduce(MAX)`。
+- **[P2] `filter_cap_hits` 未拆分动作族且未记录全空 mask 恢复次数**：`src/autotavern_rl/action_filter.py:55–80, 120–149`。建议拆分 `Move / Freeze / Cancel` 分族触发计数与「过滤清空后恢复原 mask」次数。
+- **[P2] `stats` 复制仅遍历 host 已有键**：`src/autotavern_rl/opponent_library.py:72–84`。source 独有 `stats` 键不会补入 host；后续扩充 37.2+ 库时建议按并集键复制并在审计中核验。
