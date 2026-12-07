@@ -472,3 +472,66 @@ def test_diagnose_missing_move_undo_preserved_and_ppo_anchor_parity(tmp_path: Pa
     assert upd["first_mb_ratio_max_err"] < 1e-4
     assert upd["kl_anchor_total"] < 1e-4
 
+
+def test_diagnose_move_undo_cli_t4_library_and_curves(tmp_path: Path) -> None:
+    """Regression test: CLI executes tier=T4 with real load_curves 2-tuple & without PYTHONPATH."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from autotavern_rl.firestone_curves import write_curves
+    from autotavern_rl.opponent_library import collect_entries, save_library
+
+    adapter = ObsAdapter(taverngym.layout())
+    static_meta, text_emb = load_or_build_card_tables(None, use_text_emb=False, text_emb_dim=16)
+    cfg = ModelConfig(d_model=32, n_layers=1, n_heads=2, d_ff=64, text_emb_dim=16, use_text_emb=False, no_immediate_move_undo=False)
+    model = EntityTransformerPolicy(cfg, adapter.dims, static_meta, text_emb)
+    ckpt_p = tmp_path / "tiny_2c.pt"
+    torch.save({"model": model.state_dict(), "model_cfg": dataclasses.asdict(cfg)}, ckpt_p)
+
+    lib_p = tmp_path / "exam.jsonl.gz"
+    save_library(lib_p, collect_entries(n_games=2, seed_base=7_300_000, threads=1), {"split": "exam"})
+    curves_p = tmp_path / "curves.json"
+    write_curves(curves_p, {"T4": {t: 25.0 * t for t in range(1, 16)}}, {"curve_source": "sim_bot_relative"})
+    out_p = tmp_path / "diag_t4.json"
+
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "diagnose_move_undo.py"),
+            "--ckpt",
+            str(ckpt_p),
+            "--library",
+            str(lib_p),
+            "--curves",
+            str(curves_p),
+            "--tier",
+            "T4",
+            "--decoding",
+            "greedy",
+            "--n-games",
+            "2",
+            "--seedset",
+            "smoke",
+            "--device",
+            "cpu",
+            "--threads",
+            "2",
+            "--out",
+            str(out_p),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    rep = json.loads(out_p.read_text(encoding="utf-8"))
+    assert rep["tier"] == "T4"
+    assert rep["n_games"] == 2
+    assert isinstance(rep["paired_diff_treat_minus_ctrl"]["mean"], float)
+
+
