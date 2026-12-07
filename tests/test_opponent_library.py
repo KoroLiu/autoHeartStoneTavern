@@ -118,7 +118,7 @@ def test_library_save_load_round_trip(tmp_path, real_entries):
     save_library(p, real_entries[:50], {"split": "exam", "curve_source": None})
     ents, meta = load_library(p)
     assert ents == real_entries[:50]
-    assert meta["split"] == "exam" and meta["sim_version"].startswith("37.0.2") and meta["n_entries"] == 50
+    assert meta["split"] == "exam" and meta["sim_version"] == taverngym.game_version() and meta["n_entries"] == 50
 
 
 def test_injection_round_trip_is_legal(real_entries):
@@ -255,7 +255,7 @@ def test_relative_ladder_base_is_per_turn_median_times_ratios():
     assert lad["curves"]["T1"][3] == 20.0 and lad["curves"]["T4"][3] == pytest.approx(20.0 * 3.375)
     assert lad["curves"]["T2"][4] == pytest.approx(9.0)
     assert sorted(lad["curves"]["T3"]) == [1, 2, 3, 4]  # turns without entries are filled
-    assert lad["sim_version"].startswith("37.0.2")
+    assert lad["sim_version"] == taverngym.game_version()
 
 
 def test_relative_ladder_is_monotone_and_reproducible(real_entries):

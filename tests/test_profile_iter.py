@@ -152,9 +152,11 @@ def test_profile_iter_cpu_tiny_produces_summary_and_trace(tmp_path: Path) -> Non
     assert isinstance(tp["top_cpu_ops"], list) and len(tp["top_cpu_ops"]) >= 1
     assert {"name", "count", "self_cpu_ms", "cpu_ms"} <= set(tp["top_cpu_ops"][0])
 
+    import taverngym
+
     man = summary["manifest"]
     assert man["kind"] == "profile"
-    assert man["sim_version"].startswith("37.0.2")
+    assert man["sim_version"] == taverngym.game_version()
     assert man["text_emb"]["effective"] == "zero"
     assert socket.gethostname() not in json.dumps(man)
 

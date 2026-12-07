@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-07（**37.0.2 阶段正式收官**；Stage 2D 机制 B 归档并完成双盲复盘；新增全白话总览 `docs/PROJECT_GUIDE_ZH.md` 与 Stage 3 新底座调研蓝图 `docs/STAGE3_BLUEPRINT_37_2.md`，准备开新对话全面启动 **Stage 3 / Patch 37.2**）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-07（**Stage 3 / S3-M0 本地引擎核验与接口适配完成**：固定 `PrentendYan/taverngym-37.2` 提交 `90ee2b55bb6c8ac8a2890316378116adac5b221d`，本机独立环境 `autoHeartStoneTavern372` 编译、1,411 条 Rust 单测、全仓 401 条 `pytest` 及 Rust 原生 `LibrarySpec` / `observe_into` 体检全绿，待核对 `node01` 回传后进入 **S3-M1**）。
 > **新对话冷启动必读顺序**：① 本文件 `docs/HANDOFF.md` → ② `AGENTS.md` → ③ `docs/PROJECT_GUIDE_ZH.md`（全白话全景与反思） → ④ `docs/STAGE3_BLUEPRINT_37_2.md`（37.2 五大底座蓝图）。
 
 ---
@@ -16,7 +16,7 @@
 | Stage 2B | `fp32_eager` 锁定 + PFSP `2/4/2/0` + KL Anchor 主线 800 轮（5,240 万决策）+ 6 组 small 消融 + 2 组 18M 因果对照 | 已完成并双盲复盘（`docs/EXPERIMENT_LOG.md` §6～§7、§8.3，`docs/audits/2026-12-07_cross_model_stage2b_controls.md`） |
 | **Stage 2C** | 校准训练库（`R2C`：`stats` 往返 + 策略轨迹补强）+ `2/2/1/3` 自适应难度控制器 + 800 轮（5,240 万决策） | **已完成并冻结为 37.0.2 官方基线**（`stage2c_run1_paper18m slim_step_00000800.pt`：R1 T3 `2.35/2.23`、T4 `5.25/5.09`、R2 Decision `37.46%`、R3 `+16.01`） |
 | Stage 2D | 机制 A（禁立即撤销 Move，128 对离线诊断证伪跳过）；机制 B（`75% T3.25 + 25% T3.75` vs `100% T3.25` 双臂 100 轮，三方同种子外考 + 双盲复盘确认无显著增益，仅轻度压低酒馆等级） | **已完成并正式收官 37.0.2**（`results/stage2d_mB/stage2d_mB_summary.json`、`docs/audits/2026-12-07_cross_model_stage2d_mB.md`、`docs/EXPERIMENT_LOG.md` §8.4～§8.5） |
-| **Stage 3（当前焦点）** | **全面转向 Patch 37.2（Season 15）与五块底层底座重建**：① 接入社区 MIT 开源 `PrentendYan/taverngym-37.2`（含 Rust 原生对手库 `LibrarySpec`）；② 打开真实卡牌规则文本向量 `card_text_emb.npy`（彻底告别全 0 文盲）；③ 论文级固定步长大并发（`256～512 局/卡 × 256 步`）+ 大 `micro_batch` + `TF32/BF16` 压测，把 4 × 48GB 4090 吞吐放大 3～6 倍；④ 引入原论文 `TA-3` 思路的 `first-place goal` 冲冠奖励动力学；⑤ 构建合规高质量 37.2 对手库 | **调研蓝图已落盘（`docs/STAGE3_BLUEPRINT_37_2.md`），待新对话从 `S3-M0`（验证 `taverngym-37.2`）正式启动** |
+| **Stage 3（当前焦点）** | **全面转向 Patch 37.2（Season 15）与五块底层底座重建**：① 接入社区 MIT 开源 `PrentendYan/taverngym-37.2`（含 Rust 原生对手库 `LibrarySpec`）；② 打开真实卡牌规则文本向量 `card_text_emb.npy`（彻底告别全 0 文盲）；③ 论文级固定步长大并发（`256～512 局/卡 × 256 步`）+ 大 `micro_batch` + `TF32/BF16` 压测，把 4 × 48GB 4090 吞吐放大 3～6 倍；④ 引入原论文 `TA-3` 思路的 `first-place goal` 冲冠奖励动力学；⑤ 构建合规高质量 37.2 对手库 | **S3-M0 本地已完成**（`taverngym-37.2` 固定提交 `90ee2b55`、`N_CARDS=4288`、`source_hash=2151d60ffc08a9a6`，新增 `rust_library.py` / `verify_engine_37_2.py` / `setup_node01.sh --engine 37.2`）；待 `node01` 核验回传后进入 **S3-M1** |
 
 ---
 
@@ -49,8 +49,9 @@
 ## 4. 环境与关键路径
 
 ### 本机（Windows）
-- conda 环境 `autoHeartStoneTavern`。
-- 全仓测试：`PYTHONPATH=<repo>/src`，`AUTOTAVERN_BENCH_ROOT=<AutoTavern 仓库>/tavernbench`，`pytest -v`（当前 **395 passed, 0 failed**）。
+- 独立双 conda 环境：`autoHeartStoneTavern`（冻结的 37.0.2 环境）与 **`autoHeartStoneTavern372`**（Stage 3 新 37.2 引擎环境，`N_CARDS=4288`、`source_hash=2151d60ffc08a9a6`）。
+- 全仓测试：`PYTHONPATH=<repo>/src`，`AUTOTAVERN_BENCH_ROOT=<AutoTavern 仓库>/tavernbench`，`pytest -v`（当前 37.2 环境 **401 passed, 0 failed**，37.0.2 环境向后兼容全绿）。
+- 37.2 一键体检：`python scripts/verify_engine_37_2.py`（核验 `preset="37.2"`、时空扭曲、`Resilient`/`Mission`、`observe_into` 逐位一致、Rust 原生 `LibrarySpec` 零报错且多线程一致）。
 - 本机大数据归档根目录（不进 Git）：由环境变量 `AUTOTAVERN_LOCAL_DATA_ROOT` 指定。
 
 ### node01（8 × RTX 4090 48 GB）
@@ -70,6 +71,7 @@
 3. **绝不再把 48 GB 4090 限制在 32 局/卡 + `micro_batch=512` + 纯 FP32**：Stage 3 优先完成 `taverngym-37.2` 原生 Rust 对手库 + 固定步长 `256～512 局/卡 × 256 步` + 大 `micro_batch` + `TF32/BF16` 压测，在不训歪的前提下吃满硬件、拉高单晚决策量。
 4. **合规数据源边界（`AGENTS.md` §5）**：本机与 VPS 私有目录已有 Firestone 统计快照与 1,000 局回放（其中 **202 局已是 37.2**），仅限个人非商业研究、**严禁进 Git**；严禁抓取 `ai-train=no` 站点（如 `nomi.gg`）；严禁任何客户端自动化或内存读写。
 5. **Side-Worker 命令禁区**：`run_side_worker.sh` 经 `shlex.split` + `Popen(shell=False)` 执行，严禁在 `"<命令>"` 里直接写 `&&`、`||`、`;`、`|`、`>`，多步命令必须先写成独立脚本。
+6. **37.2 引擎两大防踩坑细节**：① `RulesConfig::default()` 仍为旧规则，跑 37.2 必须显式传 `config={"preset": "37.2", ...}`（可用 `build_env_config(preset="37.2")`）；② `taverngym.game_version()` 仍返回 `"36.6.3.253932"`，识别 37.2 引擎统一用 `env_runner.taverngym_capabilities()`（探针 + `source_hash`）。
 
 ---
 

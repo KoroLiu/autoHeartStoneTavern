@@ -46,8 +46,10 @@ def test_manifest_has_sim_version_and_no_raw_hostname(tiny_model_zero_text):
         n_gpus=1,
         extra={"label": "smoke"},
     )
+    import taverngym
+
     assert m["kind"] == "eval"
-    assert m["sim_version"].startswith("37.0.2")
+    assert m["sim_version"] == taverngym.game_version()
     assert m["sim_source_hash"] is not None and len(m["sim_source_hash"]) >= 8
     assert len(m["hostname_hash"]) == 12
     assert socket.gethostname() not in json.dumps(m)

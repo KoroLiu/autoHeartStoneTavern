@@ -373,8 +373,10 @@ def test_run_training_writes_stage2a_metrics_and_manifest(tmp_path, tiny_model_c
     manifest_path = run_dir / "run_manifest.json"
     assert manifest_path.exists()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    import taverngym
+
     assert manifest["kind"] == "train"
-    assert manifest["sim_version"].startswith("37.0.2")
+    assert manifest["sim_version"] == taverngym.game_version()
     assert manifest["text_emb"]["effective"] == "zero"
     assert socket.gethostname() not in json.dumps(manifest)
 
