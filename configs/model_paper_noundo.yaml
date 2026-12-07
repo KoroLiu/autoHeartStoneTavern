@@ -1,0 +1,13 @@
+# Paper-scale ~18M Entity Transformer preset with Stage 2D Mechanism A (no_immediate_move_undo=true)
+d_model: 384
+n_layers: 8
+n_heads: 8
+d_ff: 1536
+dropout: 0.0
+text_emb_dim: 384
+use_text_emb: true
+factored: true
+move_cap: 6
+no_refreeze: true
+cancel_cap: 2
+no_immediate_move_undo: true

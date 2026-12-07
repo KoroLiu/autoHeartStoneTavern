@@ -91,8 +91,10 @@ class _GameLoop:
         max_wave_steps: int,
         max_consecutive_rejected: int,
         should_stop: Callable[[], bool] | None = None,
+        no_immediate_move_undo_override: bool | None = None,
     ) -> None:
         self.should_stop = should_stop
+        self.no_immediate_move_undo_override = no_immediate_move_undo_override
         self.env, self.model, self.adapter = env, model, adapter
         self.learner_slot = np.asarray(learner_slot, dtype=np.int64)
         self.learner_seat = np.asarray(learner_seat, dtype=np.int64)
@@ -107,6 +109,15 @@ class _GameLoop:
         self.placement = np.zeros(n_games, dtype=np.int64)
         self.truncated = np.zeros(n_games, dtype=bool)
         self.done = np.zeros(n_games, dtype=bool)
+        self.learner_decisions = 0
+        self.filter_hits: dict[str, int] = {
+            "total": 0,
+            "freeze": 0,
+            "cancel": 0,
+            "move_cap": 0,
+            "move_undo": 0,
+            "empty_fallback": 0,
+        }
 
     def _truncate(self, g: int, reason: str) -> None:
         if not self.done[g]:
@@ -144,7 +155,11 @@ class _GameLoop:
     def run(self) -> None:
         env, model = self.env, self.model
         n_slots = env.n_slots
-        action_filter = ActionFilter.from_model(n_slots, model)
+        action_filter = ActionFilter.from_model(
+            n_slots,
+            model,
+            no_immediate_move_undo_override=self.no_immediate_move_undo_override,
+        )
         consec_rej = np.zeros(n_slots, dtype=np.int64)
         turn_actions = np.zeros(n_slots, dtype=np.int64)
         turn_moves: list[list[tuple[int, int]]] = [[] for _ in range(n_slots)]
@@ -236,6 +251,7 @@ class _GameLoop:
                 ok = active[~rejected[active]]
                 if ok.size:
                     action_filter.record(ok, acts[ok])
+                    self.learner_decisions += int(ok.size)
                     for s in ok:
                         si = int(s)
                         a = int(acts[si])
@@ -282,6 +298,7 @@ class _GameLoop:
                         self._truncate(g, "rejected")
             if not self.done.all():
                 obs = env.observe()
+        self.filter_hits = action_filter.filter_stats()
 
 
 @torch.no_grad()
@@ -304,6 +321,7 @@ def evaluate_r1(
     k_offset: int = 0,
     should_stop: Callable[[], bool] | None = None,
     condition: str | None = None,
+    no_immediate_move_undo_override: bool | None = None,
 ) -> dict[str, Any]:
     """R1 exam on one tier, games k = k_offset .. k_offset + n_games - 1 (chunks merge exactly by k). T0: learner + 7 engine bots. T1-T4: 8 controlled seats, 7 of them
     library seats injected from the EXAM library and scaled to that tier's curve (sigma 0.25)."""
@@ -339,6 +357,15 @@ def evaluate_r1(
     truncated = np.zeros(int(n_games), dtype=bool)
     inject_fail = 0
     scale_n = scale_in = 0
+    learner_decisions = 0
+    filter_hits: dict[str, int] = {
+        "total": 0,
+        "freeze": 0,
+        "cancel": 0,
+        "move_cap": 0,
+        "move_undo": 0,
+        "empty_fallback": 0,
+    }
     deterministic = decoding == "greedy"
     t_start = time.perf_counter()
 
@@ -366,10 +393,14 @@ def evaluate_r1(
                 loop = _GameLoop(
                     env, raw_model, adapter, learner_slot, seats[ks], ctls, deterministic, device,
                     diag, fuse, timing, max_wave_steps, max_consecutive_rejected, should_stop,
+                    no_immediate_move_undo_override=no_immediate_move_undo_override,
                 )
                 loop.run()
                 placement[ks] = loop.placement
                 truncated[ks] = loop.truncated
+                learner_decisions += int(loop.learner_decisions)
+                for fk, fv in loop.filter_hits.items():
+                    filter_hits[fk] = filter_hits.get(fk, 0) + int(fv)
                 if ctls is not None:
                     inject_fail += sum(c.inject_fail for c in ctls)
                     for c in ctls:
@@ -395,10 +426,16 @@ def evaluate_r1(
     ]
     if out_games is not None:
         _write_jsonl_atomic(Path(out_games), rows)
+    eff_no_move_undo = ActionFilter.from_model(
+        1,
+        raw_model,
+        no_immediate_move_undo_override=no_immediate_move_undo_override,
+    ).no_immediate_move_undo
     head = {
         "tier": tier,
         "decoding": decoding,
         "curve_source": curve_source if tier != "T0" else None,
+        "no_immediate_move_undo": bool(eff_no_move_undo),
         "seedset": int(seedset),
         "library": library_info,
         "library_sigma": LIBRARY_SIGMA if tier != "T0" else None,
@@ -414,6 +451,8 @@ def evaluate_r1(
                 "decoding": decoding,
                 "n_games": int(n_games),
                 "curve_source": curve_source if tier != "T0" else None,
+                "no_immediate_move_undo": bool(eff_no_move_undo),
+                "no_immediate_move_undo_override": no_immediate_move_undo_override,
             },
         ),
     }
@@ -424,8 +463,9 @@ def evaluate_r1(
         "env_step_s": timing["env_step_s"],
         "inject_s": timing["inject_s"],
         "inject_calls": int(timing["inject_calls"]),
+        "learner_decisions": int(learner_decisions),
     }
-    return _summarize(head, rows, inject_fail, fuse, timing_out, diag)
+    return _summarize(head, rows, inject_fail, fuse, timing_out, diag, filter_hits=filter_hits)
 
 
 def _summarize(
@@ -435,6 +475,8 @@ def _summarize(
     fuse: Mapping[str, int],
     timing: Mapping[str, float],
     diag: TurnStatsAccumulator,
+    *,
+    filter_hits: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     pl = np.array([r["placement"] for r in rows if not r["truncated"]], dtype=np.float64)
     n_ok = int(pl.size)
@@ -446,7 +488,9 @@ def _summarize(
     n = len(rows)
     manifest = dict(head["manifest"])
     manifest["extra"] = {**manifest.get("extra", {}), "n_games": n}
-    return {
+    dec_raw = timing.get("learner_decisions")
+    dec_total = int(dec_raw) if dec_raw is not None else None
+    out: dict[str, Any] = {
         **head,
         "n": n,
         "avg_placement": mean_ci(pl) if n_ok else {"mean": None, "lo": None, "hi": None, "n": 0, "n_clusters": 0},
@@ -468,6 +512,24 @@ def _summarize(
         },
         "manifest": manifest,
     }
+    if dec_total is not None and dec_total > 0:
+        out["decisions_per_game"] = float(dec_total) / max(1, n)
+    if filter_hits is not None:
+        out["filter_hits"] = {str(k): int(v) for k, v in filter_hits.items()}
+    return out
+
+
+def _effective_no_move_undo(part: Mapping[str, Any]) -> bool:
+    if "no_immediate_move_undo" in part and part["no_immediate_move_undo"] is not None:
+        return bool(part["no_immediate_move_undo"])
+    manifest = part.get("manifest") if isinstance(part.get("manifest"), Mapping) else {}
+    extra = manifest.get("extra") if isinstance(manifest.get("extra"), Mapping) else {}
+    if "no_immediate_move_undo" in extra and extra["no_immediate_move_undo"] is not None:
+        return bool(extra["no_immediate_move_undo"])
+    if extra.get("no_immediate_move_undo_override") is not None:
+        return bool(extra["no_immediate_move_undo_override"])
+    mcfg = manifest.get("model_cfg") if isinstance(manifest.get("model_cfg"), Mapping) else {}
+    return bool(mcfg.get("no_immediate_move_undo", False))
 
 
 def merge_r1(parts: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -476,9 +538,25 @@ def merge_r1(parts: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any
         raise ValueError("no parts to merge")
     diag = TurnStatsAccumulator()
     fuse = {k: 0 for k in _FUSE_KEYS}
-    timing = {"scale_n": 0, "scale_in": 0, "wall_s": 0.0, "env_step_s": 0.0, "inject_s": 0.0, "inject_calls": 0}
+    has_all_decisions = all(
+        isinstance(p.get("timing"), Mapping) and p["timing"].get("learner_decisions") is not None for p in parts
+    )
+    has_all_filter_hits = all(isinstance(p.get("filter_hits"), Mapping) for p in parts)
+    timing: dict[str, Any] = {
+        "scale_n": 0,
+        "scale_in": 0,
+        "wall_s": 0.0,
+        "env_step_s": 0.0,
+        "inject_s": 0.0,
+        "inject_calls": 0,
+    }
+    if has_all_decisions:
+        timing["learner_decisions"] = 0
+    filter_hits: dict[str, int] | None = {} if has_all_filter_hits else None
     if len({p.get("curve_source") for p in parts}) != 1:
         raise ValueError("chunks were scored against different curve_source values")
+    if len({_effective_no_move_undo(p) for p in parts}) != 1:
+        raise ValueError("chunks were scored with different effective no_immediate_move_undo settings")
     for p in parts:
         if any(k not in p["timing"] for k in ("scale_n", "scale_in")):
             raise ValueError("chunk was written by an older eval_r1 (no scale counts); delete its .parts and rerun")
@@ -487,12 +565,16 @@ def merge_r1(parts: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any
             fuse[k] += int(p["fuse"].get(k, 0))
         for k in timing:
             timing[k] += p["timing"][k]
+        if filter_hits is not None:
+            for fk, fv in p["filter_hits"].items():
+                filter_hits[str(fk)] = filter_hits.get(str(fk), 0) + int(fv)
     head = {k: parts[0][k] for k in ("tier", "decoding", "curve_source", "seedset", "library", "library_sigma", "manifest")}
+    head["no_immediate_move_undo"] = _effective_no_move_undo(parts[0])
     rows = sorted(rows, key=lambda r: int(r["k"]))
     ks = [int(r["k"]) for r in rows]
     if len(set(ks)) != len(ks):
         raise ValueError("duplicate game k across chunks")
-    return _summarize(head, rows, sum(int(p["inject_fail"]) for p in parts), fuse, timing, diag)
+    return _summarize(head, rows, sum(int(p["inject_fail"]) for p in parts), fuse, timing, diag, filter_hits=filter_hits)
 
 
 def _read_games(path: Path) -> dict[int, dict]:

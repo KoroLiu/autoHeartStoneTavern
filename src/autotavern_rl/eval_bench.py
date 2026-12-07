@@ -835,6 +835,7 @@ def _resolve_model_cfg_for_ckpt(model_cfg: ModelConfig, state: dict[str, Any]) -
             move_cap=int(ckpt_cfg.get("move_cap", 6 if ckpt_factored else 0)),
             no_refreeze=bool(ckpt_cfg.get("no_refreeze", ckpt_factored)),
             cancel_cap=int(ckpt_cfg.get("cancel_cap", 2 if ckpt_factored else 0)),
+            no_immediate_move_undo=bool(ckpt_cfg.get("no_immediate_move_undo", False)),
         )
     if model_cfg.factored and not has_type_head:
         return ModelConfig(

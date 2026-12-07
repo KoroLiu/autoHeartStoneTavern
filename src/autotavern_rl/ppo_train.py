@@ -1524,6 +1524,9 @@ def _write_run_manifest(
         print(f"[ppo_train] run manifest write failed (non-fatal): {exc}", flush=True)
 
 
+_FILTER_HIT_FAMILIES: tuple[str, ...] = ("freeze", "cancel", "move_cap", "move_undo", "empty_fallback")
+
+
 def _aggregate_rollout_telemetry(
     batch: RolloutBatch,
     upd: dict[str, Any],
@@ -1536,7 +1539,8 @@ def _aggregate_rollout_telemetry(
     """Cross-rank rollout telemetry; collective, so every rank must call it. Adds timings to `upd["per_rank"]`.
 
     `roll_vec` must already be SUM-reduced: indices 6..11 = raw decisions, rejected actions,
-    filter cap hits, and successor / zero / last_value truncation-bootstrap counts.
+    filter cap hits, and successor / zero / last_value truncation-bootstrap counts;
+    optional indices 17..21 = per-family filter hit counts (`_FILTER_HIT_FAMILIES`).
     """
     timing = batch.stats.get("timing", {}) or {}
     rows = _gather_per_rank([float(timing.get(k, 0.0)) for k in ROLLOUT_TIMING_KEYS], device, world_size)
@@ -1549,6 +1553,14 @@ def _aggregate_rollout_telemetry(
     g_raw_dec = float(roll_vec[6].item())
     g_rej = float(roll_vec[7].item())
     n_succ, n_zero, n_last = (float(roll_vec[i].item()) for i in (9, 10, 11))
+    filter_hits: dict[str, int] | None = None
+    if roll_vec.numel() >= 17 + len(_FILTER_HIT_FAMILIES):
+        filter_hits = {
+            k: int(round(float(roll_vec[17 + i].item()))) for i, k in enumerate(_FILTER_HIT_FAMILIES)
+        }
+    elif world_size == 1 and isinstance(batch.stats.get("filter_hits"), dict):
+        raw_fh = batch.stats["filter_hits"]
+        filter_hits = {k: int(raw_fh.get(k, 0)) for k in _FILTER_HIT_FAMILIES}
     out: dict[str, Any] = {
         # this rank's (rank 0 in metrics.jsonl) rollout timings at top level; all ranks in per_rank
         **{f"t_{k}": float(timing.get(k, 0.0)) for k in ROLLOUT_TIMING_KEYS},
@@ -1560,6 +1572,8 @@ def _aggregate_rollout_telemetry(
         "truncated_bootstrap_last_value": n_last,
         "truncated_bootstrap_source": truncated_bootstrap_label(n_succ, n_zero, n_last),
     }
+    if filter_hits is not None:
+        out["filter_hits"] = filter_hits
 
     if iteration % 10 == 0:
         raw = batch.stats.get("value_calib_raw")
@@ -2295,6 +2309,7 @@ def run_training(
             t4_sum = float(batch.stats.get("top4_count", batch.stats["top4_rate"] * n_valid))
             raw_dec = float(batch.stats.get("collected_decisions", float(len(batch.actions))))
 
+            fh_local = batch.stats.get("filter_hits") or {}
             roll_vec = torch.tensor(
                 [
                     n_completed,
@@ -2314,6 +2329,7 @@ def run_training(
                     float(batch.stats.get("library_inject_fail", 0.0)),
                     float(batch.stats.get("library_scale_n", 0.0)),
                     float(batch.stats.get("library_scale_in_half_to_two", 0.0)),
+                    *(float(fh_local.get(fk, 0.0)) for fk in _FILTER_HIT_FAMILIES),
                 ],
                 dtype=torch.float64,
                 device=device,

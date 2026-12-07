@@ -310,6 +310,7 @@ def collect_complete_episodes(
     wave_fuse_triggered = 0
     total_rejected_actions = 0
     total_cap_hits = 0
+    filter_hits_totals = {"freeze": 0, "cancel": 0, "move_cap": 0, "move_undo": 0, "empty_fallback": 0}
     boot_counts = {"successor": 0, "zero": 0, "last_value": 0}
     calib_raw = np.zeros((len(CALIB_BUCKETS), 4), dtype=np.float64)
     diag_acc = TurnStatsAccumulator()
@@ -826,6 +827,9 @@ def collect_complete_episodes(
                             _finalize_fuse(slot_buf[s_i], v_succ[s_i])
             finally:
                 total_cap_hits += int(getattr(action_filter, "cap_hits", 0))
+                f_stats = action_filter.filter_stats() if hasattr(action_filter, "filter_stats") else {}
+                for fk in filter_hits_totals:
+                    filter_hits_totals[fk] += int(f_stats.get(fk, 0))
                 if diag is not None:
                     diag.finish_all()
                 if lib_ctls is not None:
@@ -891,6 +895,7 @@ def collect_complete_episodes(
         "rejected_actions": float(total_rejected_actions),
         "rejected_rate": float(total_rejected_actions) / max(1, collected_decisions),
         "filter_cap_hits": float(total_cap_hits),
+        "filter_hits": {k: int(v) for k, v in filter_hits_totals.items()},
         "truncated_bootstrap_successor": float(boot_counts["successor"]),
         "truncated_bootstrap_zero": float(boot_counts["zero"]),
         "truncated_bootstrap_last_value": float(boot_counts["last_value"]),
