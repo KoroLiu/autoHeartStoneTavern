@@ -41,6 +41,7 @@ from autotavern_rl.env_runner import DEFAULT_TURN_ACTION_CAPS, EnvRunner
 from autotavern_rl.diagnose import TurnStatsAccumulator
 from autotavern_rl.episode_buffer import (
     CALIB_BUCKETS,
+    FixedStepRolloutCollector,
     RolloutBatch,
     collect_complete_episodes,
     summarize_value_calib,
@@ -147,6 +148,11 @@ class TrainConfig:
     opponent_mix: dict | None = None
     kl_anchor: dict | None = None
     init_from: str | None = None
+    # Stage 3 engine preset & high-throughput fixed-step rollout mode
+    env_preset: str | None = None  # e.g. "37.2" for Patch 37.2 rules
+    rollout_mode: str = "wave_complete"  # "wave_complete" (legacy) or "fixed_step" (Paper Table 7 style)
+    rollout_steps: int = 256  # horizon steps per iteration when rollout_mode == "fixed_step"
+
     # Stage 3 card text-embedding startup gate (prevents silent fallback to all-zero embeddings)
     strict_text_emb: bool = True
     min_text_emb_coverage: float = 0.90
@@ -156,6 +162,22 @@ class TrainConfig:
     task_brief: dict[str, str] | str | None = None
 
     def check_reserved(self) -> None:
+        if self.rollout_mode not in ("wave_complete", "fixed_step"):
+            raise ValueError(f"Unsupported rollout_mode={self.rollout_mode!r} (expected 'wave_complete' or 'fixed_step')")
+        if int(self.rollout_steps) <= 0:
+            raise ValueError(f"rollout_steps must be positive, got {self.rollout_steps}")
+        if self.rollout_mode == "fixed_step" and self.opponent_mix is not None:
+            raise ValueError(
+                "rollout_mode='fixed_step' does not support legacy Python-seat opponent_mix; "
+                "use wave_complete for Stage 2 opponent_mix or Rust-native LibrarySpec in Stage 3."
+            )
+        if self.rollout_mode == "fixed_step":
+            ctrl = _resolve_controlled_seats(self.mode, self.learner_seats)
+            if len(ctrl) != 1:
+                raise ValueError(
+                    f"rollout_mode='fixed_step' requires a single controlled seat per game "
+                    f"(got mode={self.mode!r}, learner_seats={self.learner_seats!r} -> {ctrl})."
+                )
         if self.opponent_mix is not None:
             _validate_opponent_mix(self.opponent_mix)
 
@@ -600,8 +622,14 @@ def ppo_update_step(
 
                     log_ratio = new_lp - mb_old_lp
                     ratio = torch.exp(log_ratio)
-                    if first_mb_ratio_max_err < 0.0:
-                        first_mb_ratio_max_err = float(torch.max(torch.abs(ratio - 1.0)).item())
+                    if _epoch == 0 and start == 0:
+                        mb_r_err = float(torch.max(torch.abs(ratio - 1.0)).item())
+                        if not math.isfinite(mb_r_err):
+                            first_mb_ratio_max_err = mb_r_err
+                        elif first_mb_ratio_max_err < 0.0:
+                            first_mb_ratio_max_err = mb_r_err
+                        elif math.isfinite(first_mb_ratio_max_err):
+                            first_mb_ratio_max_err = max(first_mb_ratio_max_err, mb_r_err)
 
                     approx_kl = ((ratio - 1.0) - log_ratio).mean()
                     clip_frac = ((ratio - 1.0).abs() > cfg.clip_eps).float().mean()
@@ -1765,6 +1793,12 @@ def run_training(
         threads=train_cfg.threads_per_rank,
         controlled=controlled_seats,
         turn_action_caps=train_cfg.turn_action_caps,
+        preset=train_cfg.env_preset,
+    )
+    fixed_collector = (
+        FixedStepRolloutCollector(runner, controlled=controlled_seats)
+        if train_cfg.rollout_mode == "fixed_step"
+        else None
     )
 
     resumed_from_ckpt = False
@@ -2377,24 +2411,41 @@ def run_training(
                     )
 
             try:
-                batch = collect_complete_episodes(
-                    runner=runner,
-                    model=model,
-                    adapter=adapter,
-                    target_decisions=per_rank_target,
-                    device=device,
-                    gamma=train_cfg.gamma,
-                    gae_lambda=train_cfg.gae_lambda,
-                    amp_dtype=amp_dt,
-                    should_stop=lambda: stop_requested["flag"],
-                    max_wave_steps=train_cfg.rollout_max_wave_steps,
-                    max_consecutive_rejected=train_cfg.rollout_max_consecutive_rejected,
-                    diag_sample_frac=float(train_cfg.diag_sample_frac),
-                    diag_rng_seed=train_cfg.seed + rank * 1_000_003 + it * 7919,
-                    calib=(it % 10 == 0),
-                    opponent_mixer=opponent_mixer,
-                    library_factory=iter_lib_factory,
-                )
+                if fixed_collector is not None:
+                    batch = fixed_collector.collect(
+                        model=model,
+                        adapter=adapter,
+                        rollout_steps=int(train_cfg.rollout_steps),
+                        device=device,
+                        gamma=train_cfg.gamma,
+                        gae_lambda=train_cfg.gae_lambda,
+                        amp_dtype=amp_dt,
+                        should_stop=lambda: stop_requested["flag"],
+                        max_episode_steps=int(train_cfg.rollout_max_wave_steps),
+                        max_consecutive_rejected=train_cfg.rollout_max_consecutive_rejected,
+                        diag_sample_frac=float(train_cfg.diag_sample_frac),
+                        diag_rng_seed=train_cfg.seed + rank * 1_000_003 + it * 7919,
+                        calib=(it % 10 == 0),
+                    )
+                else:
+                    batch = collect_complete_episodes(
+                        runner=runner,
+                        model=model,
+                        adapter=adapter,
+                        target_decisions=per_rank_target,
+                        device=device,
+                        gamma=train_cfg.gamma,
+                        gae_lambda=train_cfg.gae_lambda,
+                        amp_dtype=amp_dt,
+                        should_stop=lambda: stop_requested["flag"],
+                        max_wave_steps=train_cfg.rollout_max_wave_steps,
+                        max_consecutive_rejected=train_cfg.rollout_max_consecutive_rejected,
+                        diag_sample_frac=float(train_cfg.diag_sample_frac),
+                        diag_rng_seed=train_cfg.seed + rank * 1_000_003 + it * 7919,
+                        calib=(it % 10 == 0),
+                        opponent_mixer=opponent_mixer,
+                        library_factory=iter_lib_factory,
+                    )
             finally:
                 if dump_armed:
                     faulthandler.cancel_dump_traceback_later()
