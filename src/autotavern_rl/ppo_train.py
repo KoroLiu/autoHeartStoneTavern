@@ -147,6 +147,11 @@ class TrainConfig:
     opponent_mix: dict | None = None
     kl_anchor: dict | None = None
     init_from: str | None = None
+    # Stage 3 card text-embedding startup gate (prevents silent fallback to all-zero embeddings)
+    strict_text_emb: bool = True
+    min_text_emb_coverage: float = 0.90
+    text_emb_sha256: str | None = None
+
     # Optional plain-Chinese dashboard summary (`tag`, `what`, `why`, `watch`, or single string shorthand).
     task_brief: dict[str, str] | str | None = None
 
@@ -1659,26 +1664,83 @@ def run_training(
 
     _seed_everything(train_cfg.seed + rank * 1009)
     adapter = ObsAdapter(taverngym.layout())
-    # Build/cache text embeddings on rank 0 first to prevent multi-rank cache races
+    strict_emb = bool(model_cfg.use_text_emb and train_cfg.strict_text_emb)
+    if strict_emb and _is_distributed(world_size) and text_emb_cache is None:
+        raise ValueError(
+            "DDP training with use_text_emb=True and strict_text_emb=True requires --text-emb-cache <path> "
+            "pointing to a prebuilt card_text_emb.npy file."
+        )
+    # In DDP, coordinate failures across ranks so no rank hangs on dist.barrier() or subsequent collectives.
     if _is_distributed(world_size):
-        if rank == 0:
-            static_meta, text_emb = load_or_build_card_tables(
-                cache_path=text_emb_cache,
-                use_text_emb=model_cfg.use_text_emb,
-                text_emb_dim=model_cfg.text_emb_dim,
-            )
-        dist.barrier()
-        if rank != 0:
-            static_meta, text_emb = load_or_build_card_tables(
-                cache_path=text_emb_cache,
-                use_text_emb=model_cfg.use_text_emb,
-                text_emb_dim=model_cfg.text_emb_dim,
-            )
+        if strict_emb:
+            local_err: str | None = None
+            static_meta = None
+            text_emb = None
+            try:
+                static_meta, text_emb = load_or_build_card_tables(
+                    cache_path=text_emb_cache,
+                    use_text_emb=model_cfg.use_text_emb,
+                    text_emb_dim=model_cfg.text_emb_dim,
+                    strict=True,
+                    min_nonzero_coverage=float(train_cfg.min_text_emb_coverage),
+                    expected_sha256=train_cfg.text_emb_sha256,
+                    allow_build=False,
+                )
+            except Exception as exc:
+                local_err = f"rank {rank}: {type(exc).__name__}: {exc}"
+            gathered_errs: list[str | None] = [None] * world_size
+            dist.all_gather_object(gathered_errs, local_err)
+            failed = [e for e in gathered_errs if e is not None]
+            if failed:
+                raise RuntimeError(
+                    "Card text embedding strict check failed in DDP: " + " | ".join(failed)
+                )
+        else:
+            rank0_err: list[str | None] = [None]
+            if rank == 0:
+                try:
+                    static_meta, text_emb = load_or_build_card_tables(
+                        cache_path=text_emb_cache,
+                        use_text_emb=model_cfg.use_text_emb,
+                        text_emb_dim=model_cfg.text_emb_dim,
+                        strict=False,
+                        min_nonzero_coverage=float(train_cfg.min_text_emb_coverage),
+                        expected_sha256=train_cfg.text_emb_sha256,
+                    )
+                except Exception as exc:
+                    rank0_err[0] = f"rank 0: {type(exc).__name__}: {exc}"
+            dist.broadcast_object_list(rank0_err, src=0)
+            if rank0_err[0] is not None:
+                raise RuntimeError(f"Card text embedding load failed: {rank0_err[0]}")
+            non0_err: str | None = None
+            if rank != 0:
+                try:
+                    static_meta, text_emb = load_or_build_card_tables(
+                        cache_path=text_emb_cache,
+                        use_text_emb=model_cfg.use_text_emb,
+                        text_emb_dim=model_cfg.text_emb_dim,
+                        strict=False,
+                        min_nonzero_coverage=float(train_cfg.min_text_emb_coverage),
+                        expected_sha256=train_cfg.text_emb_sha256,
+                        allow_build=False,
+                    )
+                except Exception as exc:
+                    non0_err = f"rank {rank}: {type(exc).__name__}: {exc}"
+            gathered_non0: list[str | None] = [None] * world_size
+            dist.all_gather_object(gathered_non0, non0_err)
+            failed_non0 = [e for e in gathered_non0 if e is not None]
+            if failed_non0:
+                raise RuntimeError(
+                    "Card text embedding load failed on non-zero DDP rank(s): " + " | ".join(failed_non0)
+                )
     else:
         static_meta, text_emb = load_or_build_card_tables(
             cache_path=text_emb_cache,
             use_text_emb=model_cfg.use_text_emb,
             text_emb_dim=model_cfg.text_emb_dim,
+            strict=strict_emb,
+            min_nonzero_coverage=float(train_cfg.min_text_emb_coverage),
+            expected_sha256=train_cfg.text_emb_sha256,
         )
     base_model = EntityTransformerPolicy(model_cfg, adapter.dims, static_meta, text_emb).to(device)
     optimizer = torch.optim.AdamW(base_model.parameters(), lr=train_cfg.lr)
