@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-06（Stage 2B Run 1 800 轮与全部 32/32 里程碑评估、R1-v0 建库审计与 6 组 small 消融全部完成并归档；Side-Worker 队列实时看板 PR #27 与 Stage 2C 2/2/1/3 自适应标定库代码 PR #28 已合入 `main`）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-07（Stage 2C Run 1 800 轮训练与 8/8 里程碑三把尺子外考全部完成并归档；Stage 2B 两组 18M 对照训练完成；Codex `xhigh` 无引导 RL 动力学深度诊断归档于 `docs/audits/2026-12-07_codex_stage2c_rl_dynamics.md`）。
 > 读完本文件后，再读 `AGENTS.md`、当前阶段的设计文档和计划（见第 2 节）。
 
 ---
@@ -14,9 +14,9 @@
 | Stage 1 | 18M 模型在 4v4 mixed bots 里热身（`paper18m_stage1`） | 完成。结论见 `docs/EXPERIMENT_LOG.md` 与 `docs/audits/2026-12-04_codex_stage1_rl_dynamics.md` |
 | Stage 2A | 地基：三把尺子、全量监控、数据回传、4 卡调度、基线复评、耗时剖析 | **已完成**（M1～M5 全通，基线与剖析见 `docs/EXPERIMENT_LOG.md` §5 与 `results/stage2a_baselines/`） |
 | Stage 2 设计轮 | Codex（`xhigh`）根据 2A 基线与剖析设计 2B/2C 训练机制，Koro 拍板 | **已完成**（原文见 `docs/audits/2026-12-05_codex_stage2b_research_design.md`，设计文档 §5.5 已升至 `v2`） |
-| **Stage 2B** | 精度与诊断前置 → `--init-from L-600` + KL Anchor + PFSP `2/4/2/0` 主线训练（800 轮）+ 副卡消融与对照 | **主线与 6 组 small 消融已完成归档**（`docs/EXPERIMENT_LOG.md` §7；仅剩 2 组 4 卡 18M 因果对照待释放 `eval_run1_watch` 1 卡后自动接棒） |
-| **Stage 2C** | 校准训练库（`R2C`：`stats` 往返 + 策略轨迹补强）+ `2/2/1/3` 自适应难度控制器 + `grad_norm_clip=0.5` + 后期余弦 LR 衰减 | **代码与配置已合入 `main`（PR #28 `e376717`）**，全仓 354 单测全绿 + Codex 2 轮审阅通过；就绪待在 `node01` 建 `R2C` 库并启训（手册：`docs/runbooks/stage2c-node01.md`） |
-| Stage 3 | 模拟器跟上线上版本 → 真人对局（模型给建议，Koro 操作） | 未开始 |
+| **Stage 2B** | 精度与诊断前置 → `--init-from L-600` + KL Anchor + PFSP `2/4/2/0` 主线训练（800 轮）+ 副卡消融与对照 | **主线、6 组 small 消融与 2 组 18M 对照训练均已完成归档**（`docs/EXPERIMENT_LOG.md` §7、§8.3；2 组 18M 对照 `step 100` 权重待补跑三把尺子外考） |
+| **Stage 2C** | 校准训练库（`R2C`：`stats` 往返 + 策略轨迹补强）+ `2/2/1/3` 自适应难度控制器 + `grad_norm_clip=0.5` + 后期余弦 LR 衰减 | **已完成并归档**（`docs/EXPERIMENT_LOG.md` §8、`results/stage2c_run1/`、`results/stage2c_audit/`）：`step 800` R1 T3 **`2.35/2.23`**、T4 **`5.25/5.09`**、R2 Decision **`37.5%`**（全项目新高）、R3 **`+16.01`**，全程 0 NaN / 0 KL abort / 0 inject_fail；Codex `xhigh` 无引导诊断见 `docs/audits/2026-12-07_codex_stage2c_rl_dynamics.md` |
+| **Stage 2D / Stage 3** | 限额 Stage 2D（先补 2 组 control-100 外考 + 128 对 T4 逆换诊断 → 机制 A 防立即逆换 `Move` 与机制 B `75% T3.25 + 25% T3.75` 小比例高强度桌）并行启动 Stage 3（37.2+ 模拟器迁移与只读建议验证） | **待 Koro 拍板预算与优先级** |
 
 **Stage 2A 里程碑**（计划：`docs/superpowers/plans/2026-12-05-stage2a-foundation-plan.md`）
 
@@ -120,9 +120,12 @@ PY="$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern/bin/python"; export PYTHONPATH="$
 
 ## 6. 下一步
 
-### Stage 2B 收尾 & Stage 2C 启动（按 `docs/runbooks/stage2c-node01.md`）
-1. **释放已评完的 `eval_run1_watch` 常驻监听会话（1 卡认领）**：`stage2b_run1_paper18m` 全部 32/32 权重均已评完，停掉 `tmux kill-session -t eval_run1_watch` 后，排队中的两组 4 卡 18M 因果对照（`ctrl_4v4`、`ctrl_no_anchor`，各约 35 分钟）会立即自动接棒跑完。
-2. **（可选）重启 VPS `dashboard_receiver.py`**：拉取最新 `main` 后重启接收端即可在首页启用 PR #27 新增的「副任务排队看板」与「进行中评估」实时状态。
-3. **构建 Stage 2C `R2C` 标定训练库并启动 4 卡 Stage 2C Run 1**：
-   - 拉取 `main` 后，运行 `scripts/build_stage2c_library.py`（1,500 局新 bot 轨迹 + 500 局 Run 1 强策略轨迹，严格隔离 `HELD_OUT`，沿用 `r1v0/curves_sim_bot_relative.json` 锚定 T1～T4 标尺），并用 `scripts/audit_library.py` 验收；
-   - 以 `slim_step_00000800.pt` 热启 4 卡 `stage2c_run1_paper18m`（`configs/ppo_stage2c_run1_paper18m.yaml`：`2/2/1/3` 自适应标定库 + `grad_norm_clip=0.5` + 400～800 轮余弦 LR 衰减），沿用冻结 `r1v0_exam.jsonl.gz` 与 `L-575` 做同尺评估。
+### Stage 2D（限额验证）与 Stage 3（37.2+ 离线迁移）并行推进（基于 `docs/audits/2026-12-07_codex_stage2c_rl_dynamics.md`）
+1. **0 训练成本判别（优先）**：
+   - 给已完成训练的两组 18M 对照（`stage2b_ctrl_4v4_paper18m`、`stage2b_ctrl_no_anchor_paper18m`）的 `slim_step_00000100.pt` 补跑冻结三把尺子外考，闭合 Stage 2B 因果归因；
+   - 对 `2C-800` 做 128 对配对 T4 seed 的「原 `ActionFilter` vs 仅屏蔽立即恢复原阵型的逆换 `Move`」诊断，确认零战术误伤并量化撤销与决策节省量。
+2. **Stage 2D 短实验（按门禁推进，不盲跑 800 轮）**：
+   - **机制 A（效率与动作卫生）**：保留 `move_cap=6`，新增「紧接上一次成功 `Move` 后屏蔽立即恢复原阵型的逆换」+ 分族 `filter_cap_hits` 计数，以 `2C-800` 同起点跑双臂 100 iter（约 7.2 GPU·h）；过线门槛为 T4 greedy Turn 10/12 `move_undo` 降 ≥50%、每局决策降 ≥5%、配对 T3/T4 名次上界不劣于 +0.15 名；
+   - **机制 B（T4 8～10 回合存活与抗压）**：仅在机制 A 分清后，跑 `75% T3.25 + 25% T3.75` 混合难度桌 vs `100% T3.25` 对照（100 iter），过线门槛为独立 seed T4 greedy 改善 ≥0.20 名且 T3 退化上界 ≤0.15 名。
+3. **Stage 3 离线迁移（可立即并行启动）**：
+   - 保留 `stage2c_run1_paper18m slim_step_00000800.pt` 作为 37.0.2 综合基线权重；同步开始把模拟器 `TavernGym` 从 37.0.2 升级/对齐到线上 37.2+（卡池、观测、动作、终局语义），在 37.2+ 单独建考场验收后再接入只读实战建议。

@@ -212,5 +212,50 @@ Archived in `results/stage2b_run1/run1_eval_summary.json`, `results/stage2b_audi
   1. **Reject `gae_lambda=1.0`**: Worse placement on **both** seeds (`+0.189` mean regression) and severe critic degradation (`EV: 0.567 -> 0.333`). Keep `gae_lambda=0.995`.
   2. **Keep `entropy_mode=joint`**: `type_only` sharply lowers `norm_entropy` (`0.436 -> 0.326`), reduces `EV` (`0.567 -> 0.529`), increases cross-seed variance (`0.148` vs `0.060`), and shows no mean placement win (`3.552` vs `3.528`).
 
+---
+
+## 8. Stage 2C Run 1 (0–800 Iters), `R2C` Library Audit, and Stage 2B 18M Controls (2026-12-07)
+
+Archived in `results/stage2c_run1/run1_eval_summary.json`, `results/stage2c_audit/r2c_audit.json`, and `results/stage2b_controls/controls_summary.json` (`TavernGym 37.0.2.256589`, `4 × RTX 4090`, learner strictly `fp32_eager`). Independent unguided Codex (`xhigh`) RL dynamics diagnosis archived verbatim in `docs/audits/2026-12-07_codex_stage2c_rl_dynamics.md`.
+
+### 8.1 Stage 2C Run 1 (`stage2c_run1_paper18m`, 800 iters, 52.43M aligned decisions, `2/2/1/3` Adaptive Calibrated Library)
+- **Training runtime & stability**:
+  - Warm-started from `stage2b_run1_paper18m slim_step_00000800.pt`, `grad_norm_clip=0.5`, cosine LR decay `7.5e-5 -> 3.0e-5` (iters 400–800), `library_k_nearest=32`, `library_copy_stats=true`, `library_reset_host_stats=true`. Total elapsed: `25,974.7s` (`7h 12m 55s`, ~`28.86 GPU·h`).
+  - **Numerical & injection invariants**: `0` NaNs, **`0` KL aborts** across all 800 iters (eliminating Stage 2B's `it 701–702` spikes), `kl_anchor_first_mb_iter1 = 4.79e-9`, `max first_mb_ratio_max_err = 1.425e-5 < 1e-4`, `total_library_inject_fail = 0`, `min library_scale_in_half_to_two_rate = 99.83%`.
+  - **Adaptive rung trajectory**: Stepped `T2.00 -> T2.25 (it 4) -> T2.50 (it 8) -> T2.75 (it 12) -> T3.00 (it 20) -> T3.25 (it 134)`, then held at `T3.25` through `it 800` (`332` non-overlapping 256-table windows: `331 hold`, `1 up`, `0 down`; mean of window means `3.5489`, range `3.2422–3.8398`; controller requires 2 consecutive windows with 95% CI upper bound `< 3.5`).
+  - **Late-stage action telemetry**: `Move` rose from `5.73%` (`it 100`) to `10.02%` (`it 350`) and `15.17%` (`it 800`) while `cond_entropy_by_type["move"]` fell `1.670 -> 1.110`, `decisions_per_game` rose `315.9 -> 347.9`, `filter_cap_hits` rose `24,024 -> 42,153`, and Turn-10 `move_undo` rose `0.105` (`it 1–100`) to `0.951` (`it 651–800`). Meanwhile `Upgrade` per `EndTurn` remained stable (`0.212 -> 0.223`, raw fraction `1.01% -> 0.96%`).
+- **External 3-Ruler Trajectory (`SEEDSET_SELECT`, frozen `R1-v0` exam library, `n = 512` games/tier R1, 288-task R2 `network`, `n = 256` tables R3 vs `HELD_OUT L-575`; `fallback = 0`, `inject_fail = 0` across all 8 milestones; `truncated = 1` at `step 450` T3 greedy `n = 511`, `0` across all other 79 cells)**:
+
+| Checkpoint | R1 T0 (s / g) | R1 T2 (s / g) | R1 T3 (s / g) | R1 T4 (s / g) | R2 Dec% / Full% | R2 Policy-Map (80) / Value-Rank (152) | R3 vs `L-575` (cand μ−3σ) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `2B step 800` (init baseline) | `1.32 / -` | `1.42 / -` | `2.79 / 2.62` | `5.81 / 5.61` | `33.0% / -` | `40.0% (32/80)` / `-` | `+11.72` (`34.33`) |
+| `2C step 450` | `1.27 / 1.26` | `1.29 / 1.33` | `2.73 / 2.58` | `5.48 / 5.29` | `35.0% / 50.2%` | `40.0%` / `33.6%` | `+12.68` (`34.13`) |
+| `2C step 500` (best Policy-Map) | `1.26 / 1.22` | `1.34 / 1.32` | `2.46 / 2.43` | `5.34 / 5.35` | `37.0% / 51.7%` | **`43.8%` (35/80)** / `35.5%` | `+10.81` (`32.23`) |
+| `2C step 550` | `1.28 / 1.29` | `1.32 / 1.33` | `2.42 / 2.47` | **`5.25`** `/ 5.20` | `33.9% / 49.4%` | `38.8%` / `32.9%` | `+13.34` (`34.08`) |
+| `2C step 600` (best greedy T3) | `1.27 / 1.31` | `1.31 / 1.21` | `2.48 /` **`2.22`** | `5.38 / 5.48` | `32.6% / 48.3%` | `37.5%` / `31.6%` | `+13.23` (`33.24`) |
+| `2C step 650` | `1.28 / 1.28` | `1.25 / 1.23` | `2.43 / 2.40` | `5.53 / 5.38` | `31.1% / 47.2%` | `37.5%` / `29.6%` | `+10.19` (`34.29`) |
+| `2C step 700` | `1.29 / 1.25` | `1.32 / 1.30` | `2.53 / 2.45` | `5.34 / 5.20` | `33.5% / 49.0%` | `40.0%` / `32.2%` | `+11.65` (`32.93`) |
+| `2C step 750` | `1.30 / 1.22` | `1.29 / 1.30` | `2.46 / 2.35` | `5.30 / 5.37` | `34.5% / 49.8%` | `37.5%` / `33.6%` | `+15.55` (`36.38`) |
+| **`2C step 800`** (overall best) | `1.29 / 1.26` | `1.33 / 1.32` | **`2.35`** `/ 2.23` | `5.25 /` **`5.09`** | **`37.5% / 52.1%`** | `36.2%` (29/80) / **`37.5%`** | **`+16.01`** (`35.77`) |
+
+- **Key Stage 2C `step 800` R1 diagnostics**:
+  - Relative to init (`2B step 800`): T3 improved `-0.44 / -0.39` placements, T4 improved `-0.56 / -0.52` placements (`5.092 [4.830, 5.348]` greedy), R2 Decision reached an all-time high `37.46%` (Value-Rank `37.50%`), and R3 margin gained `+4.29` (`+11.72 -> +16.01`).
+  - Turn-by-turn T4 greedy survival drop concentrates at Turn 8 -> Turn 10 (`476/512 -> 311/512`, vs T3 greedy `507 -> 483`); Turn 12 survivors average `board_stats = 1,355.8`, `tier = 3.34`, `move_undo = 2.460/turn` (vs `0.991` sample).
+
+### 8.2 `R2C` Library Audit (`results/stage2c_audit/r2c_audit.json`)
+- **Zero train/exam leakage**: `1,610` train source seeds vs `390` exam source seeds (`overlap = 0`).
+- **Hidden `stats` round-trip verified**: Three sentinel counters cleared cleanly on host reset (`spell_atk` `4 -> 1`).
+- **Diversity (`R2C` exam, `k=8`)**: Late turns rich (`T4 Turn 10/12 Neff = 361 / 373`), while early Turn-1 T4 `min_Neff = 8.73` (`max_top8_share = 0.951`).
+
+### 8.3 Stage 2B 18M 100-Iter Controls (`results/stage2b_controls/controls_summary.json`, 4 GPUs × 100 iters, 6.55M decisions each)
+
+| Arm (`init_from = L-600`) | Seat Mix & KL Anchor | Iters 1–10 Place / KL / `nH` | Iters 81–100 Place / Top4 / EV / `nH` / `Move%` | `pfsp_vs_init` @ it100 | Safety (`KL aborts / max ratio_err`) | External Eval Status |
+|---|---|---:|---:|---:|---|---|
+| `stage2b_ctrl_4v4_paper18m` | `4/0/4/0` (no PFSP), anchor `0.03` | `2.742` / `0.00068` / `0.177` | `2.695` / `91.0%` / `0.612` / `0.165` / `6.3%` | — | `0 / 1.34e-5` | Not yet run (`slim_step_00000100.pt` archived on VPS) |
+| `stage2b_ctrl_no_anchor_paper18m` | `2/4/2/0` (PFSP), **no anchor** | `3.561` / `0.00107` / `0.170` | `3.403` / `69.6%` / `0.648` / `0.153` / `3.7%` | `0.5551` | `0 / 1.05e-5` | Not yet run (`slim_step_00000100.pt` archived on VPS) |
+| `stage2b_run1_paper18m` (ref it1–100) | `2/4/2/0` (PFSP), anchor `0.03` | it1 `3.598` / `0.00262` / `0.173` | it100 `3.42` / `~68%` / `~0.64` / `0.148` / — | `0.5634` | `0 / <1.9e-5` | Complete (`T3 3.30/3.39`, `T4 6.19/6.10`, `R2 30.2%`, `R3 +4.85`) |
+
+- Training telemetry shows zero early numerical instability without KL Anchor (`0` KL aborts, `max_approx_kl = 0.00408`), but external strength comparison against `2B step 100` requires running frozen R1/R2/R3 eval on both controls' `slim_step_00000100.pt`.
+
 
 
