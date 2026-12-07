@@ -890,6 +890,129 @@ class AdaptiveLibraryDifficulty:
         self.last_window_ci = [float(lwc[0]), float(lwc[1])] if isinstance(lwc, (list, tuple)) and len(lwc) == 2 else None
 
 
+_RUNG_MIX_ITEM_KEYS: frozenset[str] = frozenset({"rung", "weight"})
+
+
+def format_rung_key(rung: float) -> str:
+    """Lossless compact key for an accepted 6-decimal rung (e.g. 3.25 -> '3.25', 3.249 -> '3.249', 3.0 -> '3.0')."""
+    s = f"{round(float(rung), 6):.6f}".rstrip("0")
+    return s + "0" if s.endswith(".") else s
+
+
+def normalize_rung_mix(raw: Any) -> list[tuple[float, float]]:
+    """Validate and normalize a fixed difficulty-rung mixture `[{rung, weight}, ...]`.
+
+    Returns a sorted list of `(rung, prob)` pairs whose probabilities sum to 1.0.
+    """
+    if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+        raise ValueError("opponent_mix.library_rung_mix must be a non-empty list of {rung, weight} dicts")
+    entries: list[tuple[float, float]] = []
+    seen: set[float] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise TypeError(f"library_rung_mix[{idx}] must be a mapping, got {type(item).__name__}")
+        extra_keys = sorted(set(item.keys()) - _RUNG_MIX_ITEM_KEYS)
+        if extra_keys:
+            raise ValueError(f"library_rung_mix[{idx}] has unknown keys: {extra_keys}")
+        if "rung" not in item or "weight" not in item:
+            raise ValueError(f"library_rung_mix[{idx}] must define both 'rung' and 'weight'")
+        r_raw, w_raw = item["rung"], item["weight"]
+        if isinstance(r_raw, bool) or not isinstance(r_raw, (int, float)) or not math.isfinite(float(r_raw)):
+            raise ValueError(f"library_rung_mix[{idx}].rung must be a finite number, got {r_raw!r}")
+        if isinstance(w_raw, bool) or not isinstance(w_raw, (int, float)) or not math.isfinite(float(w_raw)):
+            raise ValueError(f"library_rung_mix[{idx}].weight must be a finite number, got {w_raw!r}")
+        r_float = float(r_raw)
+        w_val = float(w_raw)
+        if not (1.0 <= r_float <= 4.0):
+            raise ValueError(f"library_rung_mix[{idx}].rung must lie in [1.0, 4.0], got {r_float}")
+        if w_val <= 0.0:
+            raise ValueError(f"library_rung_mix[{idx}].weight must be > 0, got {w_val}")
+        r_val = round(r_float, 6)
+        if r_val in seen:
+            raise ValueError(f"library_rung_mix contains duplicate rung {r_val}")
+        seen.add(r_val)
+        entries.append((r_val, w_val))
+    entries.sort(key=lambda pair: pair[0])
+    max_w = max(w for _, w in entries)
+    scaled = [(r, w / max_w) for r, w in entries]
+    total_w = sum(w for _, w in scaled)
+    return [(r, w / total_w) for r, w in scaled]
+
+
+def rung_mix_equal(
+    a: Sequence[tuple[float, float]] | None,
+    b: Sequence[tuple[float, float]] | None,
+) -> bool:
+    """Exact equality check between two normalized rung mixes (or None)."""
+    if a is None or b is None:
+        return a is None and b is None
+    if len(a) != len(b):
+        return False
+    return [(float(ra), float(wa)) for ra, wa in a] == [(float(rb), float(wb)) for rb, wb in b]
+
+
+def format_rung_mix(mix: Sequence[tuple[float, float]] | None) -> str | None:
+    """Canonical string representation of a normalized rung mix for manifest display."""
+    if not mix:
+        return None
+    return ",".join(f"{format_rung_key(r)}:{float(w):.6f}" for r, w in mix)
+
+
+def sample_rung_from_mix(mix: Sequence[tuple[float, float]], seed: int) -> float:
+    """Deterministically sample one rung from a normalized `(rung, prob)` mixture."""
+    if not mix:
+        raise ValueError("mix must be non-empty")
+    if len(mix) == 1:
+        return float(mix[0][0])
+    u = float(np.random.default_rng(int(seed)).random())
+    acc = 0.0
+    for r, p in mix:
+        acc += float(p)
+        if u < acc:
+            return float(r)
+    return float(mix[-1][0])
+
+
+def assign_wave_rungs(mix: Sequence[tuple[float, float]], n_games: int, seed: int) -> list[float]:
+    """Deterministically assign `n_games` rungs for one wave using exact-floor + unbiased systematic rounding.
+
+    Guarantees:
+      - Total length is always `n_games`.
+      - Every rung gets either `floor(p_i * n)` or `floor(p_i * n) + 1`.
+      - Marginal inclusion probability of `+1` equals `p_i * n - floor(p_i * n)` exactly for any number of rungs.
+    """
+    if not mix:
+        raise ValueError("mix must be non-empty")
+    n = int(n_games)
+    if n <= 0:
+        raise ValueError(f"n_games must be > 0, got {n_games}")
+    if len(mix) == 1:
+        return [float(mix[0][0])] * n
+    rng = np.random.default_rng(int(seed))
+    exact = [float(p) * n for _, p in mix]
+    counts = [int(math.floor(x + 1e-12)) for x in exact]
+    rem = n - sum(counts)
+    rungs: list[float] = []
+    for (r, _), c in zip(mix, counts):
+        rungs.extend([float(r)] * c)
+    if rem > 0:
+        fracs = [max(0.0, x - c) for x, c in zip(exact, counts)]
+        fsum = sum(fracs)
+        if fsum <= 0.0:
+            fracs = [float(p) * rem for _, p in mix]
+            fsum = float(rem)
+        scale = float(rem) / fsum
+        # Systematic sampling with one random start u in [0, 1) at unit intervals u + k (k = 0..rem-1)
+        u = float(rng.random())
+        cum_ends = np.cumsum([f_i * scale for f_i in fracs], dtype=np.float64)
+        cum_ends[-1] = float(rem)
+        for k in range(rem):
+            idx_b = int(np.searchsorted(cum_ends, u + float(k), side="right"))
+            rungs.append(float(mix[min(idx_b, len(mix) - 1)][0]))
+    perm = rng.permutation(n)
+    return [rungs[int(i)] for i in perm]
+
+
 def relative_ladder_curves(
     entries: Sequence[LibraryEntry],
     ratios: Sequence[float] = DEFAULT_LADDER_RATIOS,

@@ -1,0 +1,333 @@
+{
+  "note": "Zero-training-cost 128-pair T4 offline diagnostic for Stage 2D Mechanism A (no_immediate_move_undo) on frozen stage2c_run1_paper18m slim_step_00000800.pt. Mechanism A was rejected based on factored-head Move-group invariance and lack of per-turn action / decisions_per_game savings.",
+  "greedy": {
+    "ckpt_name": "slim_step_00000800.pt",
+    "tier": "T4",
+    "decoding": "greedy",
+    "n_games": 128,
+    "seedset": 20000,
+    "control": {
+      "avg_placement": {
+        "mean": 4.953125,
+        "lo": 4.421875,
+        "hi": 5.46875,
+        "n": 128,
+        "n_clusters": 128,
+        "ci_defined": true
+      },
+      "top1": {
+        "rate": 0.2734375,
+        "lo": 0.20366999780458017,
+        "hi": 0.3564076855068533,
+        "k": 35,
+        "n": 128
+      },
+      "top4": {
+        "rate": 0.4296875,
+        "lo": 0.3472117133263662,
+        "hi": 0.5162606711495958,
+        "k": 55,
+        "n": 128
+      },
+      "truncated": 0,
+      "fuse": {
+        "zero_mask": 0,
+        "rejected": 0,
+        "max_wave_steps": 0,
+        "library_stall": 0,
+        "sim_guard": 0,
+        "forced_end_turns": 5
+      },
+      "decisions_per_game": 258.35,
+      "filter_hits": {
+        "total": 15304,
+        "freeze": 5256,
+        "cancel": 3721,
+        "move_cap": 6327,
+        "move_undo": 0,
+        "empty_fallback": 0
+      },
+      "key_turns": {
+        "5": {
+          "n_alive_obs": 128,
+          "tier": 1.805,
+          "board_stats": 79.2,
+          "actions_this_turn": 17.85,
+          "move_undo": 0.5078
+        },
+        "8": {
+          "n_alive_obs": 122,
+          "tier": 3.221,
+          "board_stats": 267.7,
+          "actions_this_turn": 28.61,
+          "move_undo": 1.5246
+        },
+        "10": {
+          "n_alive_obs": 79,
+          "tier": 3.316,
+          "board_stats": 712.3,
+          "actions_this_turn": 32.37,
+          "move_undo": 1.8734
+        },
+        "12": {
+          "n_alive_obs": 59,
+          "tier": 3.39,
+          "board_stats": 1371.9,
+          "actions_this_turn": 30.24,
+          "move_undo": 2.3729
+        }
+      },
+      "wall_s": 44.31
+    },
+    "treatment_no_immediate_move_undo": {
+      "avg_placement": {
+        "mean": 5.3046875,
+        "lo": 4.7966796875,
+        "hi": 5.8125,
+        "n": 128,
+        "n_clusters": 128,
+        "ci_defined": true
+      },
+      "top1": {
+        "rate": 0.2421875,
+        "lo": 0.17618737999242146,
+        "hi": 0.3232113630861063,
+        "k": 31,
+        "n": 128
+      },
+      "top4": {
+        "rate": 0.3828125,
+        "lo": 0.3031862585769025,
+        "hi": 0.46926771554970104,
+        "k": 49,
+        "n": 128
+      },
+      "truncated": 0,
+      "fuse": {
+        "zero_mask": 0,
+        "rejected": 0,
+        "max_wave_steps": 0,
+        "library_stall": 0,
+        "sim_guard": 0,
+        "forced_end_turns": 6
+      },
+      "decisions_per_game": 247.87,
+      "filter_hits": {
+        "total": 17792,
+        "freeze": 4770,
+        "cancel": 3653,
+        "move_cap": 5664,
+        "move_undo": 3705,
+        "empty_fallback": 0
+      },
+      "key_turns": {
+        "5": {
+          "n_alive_obs": 128,
+          "tier": 1.82,
+          "board_stats": 79.6,
+          "actions_this_turn": 17.62,
+          "move_undo": 0.0
+        },
+        "8": {
+          "n_alive_obs": 122,
+          "tier": 3.156,
+          "board_stats": 267.8,
+          "actions_this_turn": 27.66,
+          "move_undo": 0.0
+        },
+        "10": {
+          "n_alive_obs": 75,
+          "tier": 3.267,
+          "board_stats": 709.1,
+          "actions_this_turn": 32.21,
+          "move_undo": 0.04
+        },
+        "12": {
+          "n_alive_obs": 51,
+          "tier": 3.353,
+          "board_stats": 1412.6,
+          "actions_this_turn": 32.55,
+          "move_undo": 0.098
+        }
+      },
+      "wall_s": 42.07
+    },
+    "paired_diff_treat_minus_ctrl": {
+      "mean": 0.3515625,
+      "lo": -0.1484375,
+      "hi": 0.8359375,
+      "n": 128,
+      "dropped": 0
+    },
+    "efficiency_deltas_pct": {
+      "decisions_per_game_pct": -4.06,
+      "turn10_move_undo_pct": -97.86,
+      "turn12_move_undo_pct": -95.87
+    }
+  },
+  "sample": {
+    "ckpt_name": "slim_step_00000800.pt",
+    "tier": "T4",
+    "decoding": "sample",
+    "n_games": 128,
+    "seedset": 20000,
+    "control": {
+      "avg_placement": {
+        "mean": 5.5859375,
+        "lo": 5.0779296875,
+        "hi": 6.0859375,
+        "n": 128,
+        "n_clusters": 128,
+        "ci_defined": true
+      },
+      "top1": {
+        "rate": 0.234375,
+        "lo": 0.16939357691207274,
+        "hi": 0.3148354311082286,
+        "k": 30,
+        "n": 128
+      },
+      "top4": {
+        "rate": 0.328125,
+        "lo": 0.25282984471663306,
+        "hi": 0.41343598400238546,
+        "k": 42,
+        "n": 128
+      },
+      "truncated": 0,
+      "fuse": {
+        "zero_mask": 0,
+        "rejected": 0,
+        "max_wave_steps": 0,
+        "library_stall": 0,
+        "sim_guard": 0,
+        "forced_end_turns": 0
+      },
+      "decisions_per_game": 226.12,
+      "filter_hits": {
+        "total": 11366,
+        "freeze": 4241,
+        "cancel": 3202,
+        "move_cap": 3923,
+        "move_undo": 0,
+        "empty_fallback": 0
+      },
+      "key_turns": {
+        "5": {
+          "n_alive_obs": 128,
+          "tier": 1.742,
+          "board_stats": 78.9,
+          "actions_this_turn": 17.46,
+          "move_undo": 0.2266
+        },
+        "8": {
+          "n_alive_obs": 119,
+          "tier": 3.193,
+          "board_stats": 260.8,
+          "actions_this_turn": 25.55,
+          "move_undo": 0.6975
+        },
+        "10": {
+          "n_alive_obs": 68,
+          "tier": 3.309,
+          "board_stats": 663.3,
+          "actions_this_turn": 29.68,
+          "move_undo": 0.9412
+        },
+        "12": {
+          "n_alive_obs": 49,
+          "tier": 3.449,
+          "board_stats": 1365.3,
+          "actions_this_turn": 28.55,
+          "move_undo": 0.898
+        }
+      },
+      "wall_s": 36.92
+    },
+    "treatment_no_immediate_move_undo": {
+      "avg_placement": {
+        "mean": 5.1328125,
+        "lo": 4.609375,
+        "hi": 5.6640625,
+        "n": 128,
+        "n_clusters": 128,
+        "ci_defined": true
+      },
+      "top1": {
+        "rate": 0.2578125,
+        "lo": 0.18986902089941154,
+        "hi": 0.33986919229556906,
+        "k": 33,
+        "n": 128
+      },
+      "top4": {
+        "rate": 0.3984375,
+        "lo": 0.3177758511189852,
+        "hi": 0.4850175931240712,
+        "k": 51,
+        "n": 128
+      },
+      "truncated": 0,
+      "fuse": {
+        "zero_mask": 0,
+        "rejected": 0,
+        "max_wave_steps": 0,
+        "library_stall": 0,
+        "sim_guard": 0,
+        "forced_end_turns": 0
+      },
+      "decisions_per_game": 239.06,
+      "filter_hits": {
+        "total": 15488,
+        "freeze": 4162,
+        "cancel": 3306,
+        "move_cap": 4680,
+        "move_undo": 3340,
+        "empty_fallback": 0
+      },
+      "key_turns": {
+        "5": {
+          "n_alive_obs": 128,
+          "tier": 1.812,
+          "board_stats": 78.3,
+          "actions_this_turn": 17.3,
+          "move_undo": 0.0156
+        },
+        "8": {
+          "n_alive_obs": 119,
+          "tier": 3.235,
+          "board_stats": 269.1,
+          "actions_this_turn": 25.16,
+          "move_undo": 0.0756
+        },
+        "10": {
+          "n_alive_obs": 72,
+          "tier": 3.389,
+          "board_stats": 702.8,
+          "actions_this_turn": 29.53,
+          "move_undo": 0.125
+        },
+        "12": {
+          "n_alive_obs": 58,
+          "tier": 3.5,
+          "board_stats": 1345.4,
+          "actions_this_turn": 30.5,
+          "move_undo": 0.1897
+        }
+      },
+      "wall_s": 38.56
+    },
+    "paired_diff_treat_minus_ctrl": {
+      "mean": -0.453125,
+      "lo": -1.0234375,
+      "hi": 0.09375,
+      "n": 128,
+      "dropped": 0
+    },
+    "efficiency_deltas_pct": {
+      "decisions_per_game_pct": 5.72,
+      "turn10_move_undo_pct": -86.72,
+      "turn12_move_undo_pct": -78.88
+    }
+  }
+}

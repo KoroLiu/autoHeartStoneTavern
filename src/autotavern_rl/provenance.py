@@ -141,6 +141,7 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "mix_library_target_high",
         "mix_library_k_nearest",
         "mix_library_sigma",
+        "mix_library_rung_mix",
     }
 )
 

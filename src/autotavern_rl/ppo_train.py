@@ -53,10 +53,16 @@ from autotavern_rl.opponent_library import (
     AdaptiveLibraryDifficulty,
     LibrarySeatController,
     LibraryTurnIndex,
+    assign_wave_rungs,
+    format_rung_key,
+    format_rung_mix,
     group_by_turn,
     interpolate_tier_curve,
     load_library,
     load_tier_curves,
+    normalize_rung_mix,
+    rung_mix_equal,
+    sample_rung_from_mix,
 )
 from autotavern_rl.opponent_pool import OpponentPool, OpponentSeatMixer
 from autotavern_rl.provenance import build_manifest, write_manifest
@@ -1148,6 +1154,7 @@ _OPPONENT_MIX_KEYS: frozenset[str] = frozenset(
         "library_copy_stats",
         "library_reset_host_stats",
         "library_max_stall_steps",
+        "library_rung_mix",
     }
 )
 
@@ -1365,6 +1372,12 @@ def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
     lib_max_stall_steps = _require_int_not_bool(
         "opponent_mix.library_max_stall_steps", opponent_mix.get("library_max_stall_steps", 200), min_val=0
     )
+    lib_rung_mix_raw = opponent_mix.get("library_rung_mix")
+    lib_rung_mix: list[tuple[float, float]] | None = None
+    if lib_rung_mix_raw is not None:
+        if library <= 0:
+            raise ValueError("opponent_mix.library_rung_mix requires opponent_mix.library > 0")
+        lib_rung_mix = normalize_rung_mix(lib_rung_mix_raw)
 
     return {
         "learners": learners,
@@ -1398,6 +1411,7 @@ def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
         "library_copy_stats": lib_copy_stats,
         "library_reset_host_stats": lib_reset_host_stats,
         "library_max_stall_steps": lib_max_stall_steps,
+        "library_rung_mix": lib_rung_mix,
     }
 
 
@@ -1697,6 +1711,7 @@ def run_training(
     resumed_library_difficulty_state: dict[str, Any] | None = None
     resumed_library_sha256: str | None = None
     resumed_curves_sha256: str | None = None
+    resumed_library_rung_mix: list[tuple[float, float]] | None = None
     resumed_ckpt_had_library = False
     manifest_extra: dict[str, Any] = {}
     if resume:
@@ -1726,6 +1741,20 @@ def run_training(
                 resumed_curves_sha256 = str(ckpt["curves_sha256"]).lower()
             ckpt_tcfg = ckpt.get("train_cfg") if isinstance(ckpt.get("train_cfg"), dict) else {}
             ckpt_mix = ckpt_tcfg.get("opponent_mix") if isinstance(ckpt_tcfg.get("opponent_mix"), dict) else {}
+            if ckpt_mix.get("library_rung_mix") is not None:
+                resumed_library_rung_mix = normalize_rung_mix(ckpt_mix["library_rung_mix"])
+            elif isinstance(ckpt.get("library_rung_mix"), (list, tuple)) and ckpt["library_rung_mix"]:
+                resumed_library_rung_mix = normalize_rung_mix(
+                    [{"rung": item[0], "weight": item[1]} for item in ckpt["library_rung_mix"]]
+                )
+            elif isinstance(ckpt.get("library_rung_mix"), str) and ckpt["library_rung_mix"]:
+                parsed_mix = []
+                for part in str(ckpt["library_rung_mix"]).split(","):
+                    if ":" in part:
+                        rk, wk = part.split(":", 1)
+                        parsed_mix.append({"rung": float(rk), "weight": float(wk)})
+                if parsed_mix:
+                    resumed_library_rung_mix = normalize_rung_mix(parsed_mix)
             resumed_ckpt_had_library = bool(
                 resumed_library_sha256 is not None
                 or resumed_curves_sha256 is not None
@@ -1840,6 +1869,9 @@ def run_training(
     library_index: LibraryTurnIndex | None = None
     library_curves: dict[str, dict[int, float]] | None = None
     library_difficulty: AdaptiveLibraryDifficulty | None = None
+    library_rung_mix: list[tuple[float, float]] | None = None
+    library_rung_mix_str: str | None = None
+    mixed_rung_curves: dict[float, dict[int, float]] | None = None
     library_sha256: str | None = resumed_library_sha256
     curves_sha256: str | None = resumed_curves_sha256
     pool_dir = ckpt_mgr.ckpt_dir / "pool"
@@ -1905,19 +1937,43 @@ def run_training(
                 raise ValueError(f"Training opponent library is empty: {eff_lib_path.name}")
             library_index = LibraryTurnIndex(group_by_turn(lib_entries))
             library_curves, _ = load_tier_curves(eff_curves_path)
-            # Fail fast if curves cannot interpolate the configured initial rung
-            interpolate_tier_curve(library_curves, opponent_mix_cfg["library_initial_rung"])
-            library_difficulty = AdaptiveLibraryDifficulty(
-                initial_rung=opponent_mix_cfg["library_initial_rung"],
-                min_rung=opponent_mix_cfg["library_min_rung"],
-                max_rung=opponent_mix_cfg["library_max_rung"],
-                step_size=opponent_mix_cfg["library_step_size"],
-                window_tables=opponent_mix_cfg["library_window_tables"],
-                consecutive_windows=opponent_mix_cfg["library_consecutive_windows"],
-                target_low=opponent_mix_cfg["library_target_low"],
-                target_high=opponent_mix_cfg["library_target_high"],
-                rng_seed=int(train_cfg.seed) + 31_337,
-            )
+            library_rung_mix = opponent_mix_cfg["library_rung_mix"]
+            library_rung_mix_str = format_rung_mix(library_rung_mix)
+            if resumed_from_ckpt and not rung_mix_equal(library_rung_mix, resumed_library_rung_mix):
+                raise ValueError(
+                    f"Resumed library_rung_mix mismatch: checkpoint recorded "
+                    f"{format_rung_mix(resumed_library_rung_mix)!r}, got {library_rung_mix_str!r}"
+                )
+            if library_rung_mix is not None:
+                mixed_rung_curves = {
+                    r: interpolate_tier_curve(library_curves, r) for r, _ in library_rung_mix
+                }
+                mix_mean_rung = round(sum(r * w for r, w in library_rung_mix), 6)
+                library_difficulty = AdaptiveLibraryDifficulty(
+                    initial_rung=mix_mean_rung,
+                    min_rung=mix_mean_rung,
+                    max_rung=mix_mean_rung,
+                    step_size=opponent_mix_cfg["library_step_size"],
+                    window_tables=opponent_mix_cfg["library_window_tables"],
+                    consecutive_windows=opponent_mix_cfg["library_consecutive_windows"],
+                    target_low=opponent_mix_cfg["library_target_low"],
+                    target_high=opponent_mix_cfg["library_target_high"],
+                    rng_seed=int(train_cfg.seed) + 31_337,
+                )
+            else:
+                # Fail fast if curves cannot interpolate the configured initial rung
+                interpolate_tier_curve(library_curves, opponent_mix_cfg["library_initial_rung"])
+                library_difficulty = AdaptiveLibraryDifficulty(
+                    initial_rung=opponent_mix_cfg["library_initial_rung"],
+                    min_rung=opponent_mix_cfg["library_min_rung"],
+                    max_rung=opponent_mix_cfg["library_max_rung"],
+                    step_size=opponent_mix_cfg["library_step_size"],
+                    window_tables=opponent_mix_cfg["library_window_tables"],
+                    consecutive_windows=opponent_mix_cfg["library_consecutive_windows"],
+                    target_low=opponent_mix_cfg["library_target_low"],
+                    target_high=opponent_mix_cfg["library_target_high"],
+                    rng_seed=int(train_cfg.seed) + 31_337,
+                )
             if resumed_library_difficulty_state is not None:
                 library_difficulty.load_state_dict(resumed_library_difficulty_state, strict=True)
             manifest_extra.update(
@@ -1926,7 +1982,9 @@ def run_training(
                     "library_sha256": library_sha256,
                     "curves_name": eff_curves_path.name,
                     "curves_sha256": curves_sha256,
-                    "mix_library_initial_rung": opponent_mix_cfg["library_initial_rung"],
+                    "mix_library_initial_rung": (
+                        library_difficulty.rung if library_rung_mix is not None else opponent_mix_cfg["library_initial_rung"]
+                    ),
                     "mix_library_step_size": opponent_mix_cfg["library_step_size"],
                     "mix_library_window_tables": opponent_mix_cfg["library_window_tables"],
                     "mix_library_consecutive_windows": opponent_mix_cfg["library_consecutive_windows"],
@@ -1934,6 +1992,7 @@ def run_training(
                     "mix_library_target_high": opponent_mix_cfg["library_target_high"],
                     "mix_library_k_nearest": opponent_mix_cfg["library_k_nearest"],
                     "mix_library_sigma": opponent_mix_cfg["library_sigma"],
+                    "mix_library_rung_mix": library_rung_mix_str,
                 }
             )
         opponent_pool = OpponentPool(
@@ -2092,6 +2151,9 @@ def run_training(
                     "watchdog_state": watchdog.state_dict(),
                     "opponent_pool_state": opponent_pool.state_dict() if opponent_pool is not None else None,
                     "library_difficulty_state": library_difficulty.state_dict() if library_difficulty is not None else None,
+                    "library_rung_mix": (
+                        [[float(r), float(w)] for r, w in library_rung_mix] if library_rung_mix is not None else None
+                    ),
                     "library_sha256": library_sha256,
                     "curves_sha256": curves_sha256,
                     "kl_anchor_ref_sha256": kl_anchor_ref_sha256,
@@ -2198,6 +2260,7 @@ def run_training(
                     dump_armed = False
             iter_lib_factory: Callable[[int, int], LibrarySeatController] | None = None
             rung_used: float | None = None
+            local_rung_counts: dict[str, int] = {}
             if (
                 library_difficulty is not None
                 and library_index is not None
@@ -2205,20 +2268,45 @@ def run_training(
                 and opponent_mix_cfg is not None
             ):
                 rung_used = float(library_difficulty.rung)
-                iter_lib_curve = interpolate_tier_curve(library_curves, rung_used)
+                iter_lib_curve = (
+                    interpolate_tier_curve(library_curves, rung_used) if mixed_rung_curves is None else None
+                )
                 _lib_sigma = float(opponent_mix_cfg["library_sigma"])
                 _lib_k = int(opponent_mix_cfg["library_k_nearest"])
                 _lib_copy_stats = bool(opponent_mix_cfg["library_copy_stats"])
                 _lib_reset_host_stats = bool(opponent_mix_cfg["library_reset_host_stats"])
                 _lib_max_stall = int(opponent_mix_cfg["library_max_stall_steps"])
                 _lib_index = library_index
+                _lib_mix = library_rung_mix
+                _lib_mix_curves = mixed_rung_curves
+                _wave_rungs_cache: dict[int, list[float]] = {}
+                _n_games_wave = int(runner.n_games)
 
                 def iter_lib_factory(wave_idx: int, game_i: int) -> LibrarySeatController:
+                    w_i = int(wave_idx)
+                    g_i = int(game_i)
+                    base_seed = int(train_cfg.seed) + rank * 100_003 + w_i * 10_007 + g_i
+                    if _lib_mix is not None and _lib_mix_curves is not None:
+                        w_rungs = _wave_rungs_cache.get(w_i)
+                        if w_rungs is None or g_i >= len(w_rungs):
+                            w_rungs = assign_wave_rungs(
+                                _lib_mix,
+                                max(_n_games_wave, g_i + 1),
+                                int(train_cfg.seed) + rank * 100_003 + w_i * 10_007 + 97_531,
+                            )
+                            _wave_rungs_cache[w_i] = w_rungs
+                        r_g = w_rungs[g_i]
+                        k_r = format_rung_key(r_g)
+                        local_rung_counts[k_r] = local_rung_counts.get(k_r, 0) + 1
+                        curve_g = _lib_mix_curves[r_g]
+                    else:
+                        assert iter_lib_curve is not None
+                        curve_g = iter_lib_curve
                     return LibrarySeatController(
                         None,
-                        curve=iter_lib_curve,
+                        curve=curve_g,
                         sigma=_lib_sigma,
-                        seed=int(train_cfg.seed) + rank * 100_003 + int(wave_idx) * 10_007 + int(game_i),
+                        seed=base_seed,
                         k_nearest=_lib_k,
                         copy_stats=_lib_copy_stats,
                         reset_host_stats=_lib_reset_host_stats,
@@ -2355,6 +2443,7 @@ def run_training(
 
             # Gather opponent exposure & table outcomes across ranks; update PFSP pool & adaptive library on rank 0
             agg_exposure: dict[str, int] = {}
+            agg_rung_counts: dict[str, int] = {}
             pfsp_win_rates: dict[str, float] = {}
             lib_events: list[dict[str, Any]] = []
             lib_summary: dict[str, Any] | None = None
@@ -2366,12 +2455,21 @@ def run_training(
                     gathered_exp: list[Any] = [None] * world_size
                     dist.all_gather_object(gathered_outcomes, local_outcomes)
                     dist.all_gather_object(gathered_exp, local_exp)
+                    if library_rung_mix is not None:
+                        gathered_rungs: list[Any] = [None] * world_size
+                        dist.all_gather_object(gathered_rungs, local_rung_counts)
+                    else:
+                        gathered_rungs = []
                 else:
                     gathered_outcomes = [local_outcomes]
                     gathered_exp = [local_exp]
+                    gathered_rungs = [local_rung_counts] if library_rung_mix is not None else []
                 for exp_d in gathered_exp:
                     for k_name, cnt in (exp_d or {}).items():
                         agg_exposure[str(k_name)] = agg_exposure.get(str(k_name), 0) + int(cnt)
+                for r_d in gathered_rungs:
+                    for k_r, cnt in (r_d or {}).items():
+                        agg_rung_counts[str(k_r)] = agg_rung_counts.get(str(k_r), 0) + int(cnt)
                 if rank == 0:
                     tbl_learner_means: list[float] = []
                     for out_list in gathered_outcomes:
@@ -2437,6 +2535,8 @@ def run_training(
                             ),
                         }
                     )
+                    if agg_rung_counts:
+                        rec["library_rung_counts"] = dict(sorted(agg_rung_counts.items()))
                 if res_monitor is not None:
                     rec["resources"] = res_monitor.window_summary()
                 if train_cfg.watchdog_enabled:
