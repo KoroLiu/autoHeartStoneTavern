@@ -249,13 +249,16 @@ Archived in `results/stage2c_run1/run1_eval_summary.json`, `results/stage2c_audi
 
 ### 8.3 Stage 2B 18M 100-Iter Controls (`results/stage2b_controls/controls_summary.json`, 4 GPUs × 100 iters, 6.55M decisions each)
 
-| Arm (`init_from = L-600`) | Seat Mix & KL Anchor | Iters 1–10 Place / KL / `nH` | Iters 81–100 Place / Top4 / EV / `nH` / `Move%` | `pfsp_vs_init` @ it100 | Safety (`KL aborts / max ratio_err`) | External Eval Status |
-|---|---|---:|---:|---:|---|---|
-| `stage2b_ctrl_4v4_paper18m` | `4/0/4/0` (no PFSP), anchor `0.03` | `2.742` / `0.00068` / `0.177` | `2.695` / `91.0%` / `0.612` / `0.165` / `6.3%` | — | `0 / 1.34e-5` | Not yet run (`slim_step_00000100.pt` archived on VPS) |
-| `stage2b_ctrl_no_anchor_paper18m` | `2/4/2/0` (PFSP), **no anchor** | `3.561` / `0.00107` / `0.170` | `3.403` / `69.6%` / `0.648` / `0.153` / `3.7%` | `0.5551` | `0 / 1.05e-5` | Not yet run (`slim_step_00000100.pt` archived on VPS) |
-| `stage2b_run1_paper18m` (ref it1–100) | `2/4/2/0` (PFSP), anchor `0.03` | it1 `3.598` / `0.00262` / `0.173` | it100 `3.42` / `~68%` / `~0.64` / `0.148` / — | `0.5634` | `0 / <1.9e-5` | Complete (`T3 3.30/3.39`, `T4 6.19/6.10`, `R2 30.2%`, `R3 +4.85`) |
+| Arm (`init_from = L-600`) | Seat Mix & KL Anchor | Iters 81–100 Place / EV / `nH` / `Move%` | Step-100 R1 T2 (s / g) | Step-100 R1 T3 (s / g) | Step-100 R1 T4 (s / g) | Step-100 R2 Dec% (PM / VR) | Step-100 R3 vs `L-575` (table diff 95% CI) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `stage2b_run1_paper18m` (ref it100) | `2/4/2/0` (PFSP), anchor `0.03` | `3.42 / ~0.64 / 0.148 / —` | `1.75 / 1.73` | `3.30 / 3.39` | `6.19 / 6.10` | `30.2%` (`25/80` / `44/152`) | `+4.85` (`-0.59 [-0.84, -0.35]`) |
+| `stage2b_ctrl_4v4_paper18m` | `4/0/4/0` (no PFSP), anchor `0.03` | `2.695 / 0.612 / 0.165 / 6.3%` | **`1.63`** `/ 1.69` | `3.48 / 3.42` | `6.30 / 6.28` | **`31.0%`** (`23/80` / `47/152`) | `+6.15` (`-0.64 [-0.89, -0.38]`) |
+| `stage2b_ctrl_no_anchor_paper18m` | `2/4/2/0` (PFSP), **no anchor** | `3.403 / 0.648 / 0.153 / 3.7%` | `1.82 / 1.64` | `3.49 / 3.39` | `6.22 / 6.10` | `27.4%` (`21/80` / `41/152`) | `+7.06` (`-0.69 [-0.95, -0.43]`) |
 
-- Training telemetry shows zero early numerical instability without KL Anchor (`0` KL aborts, `max_approx_kl = 0.00408`), but external strength comparison against `2B step 100` requires running frozen R1/R2/R3 eval on both controls' `slim_step_00000100.pt`.
+- **Verified 3-way paired comparisons (`SEEDSET_SELECT`, `n = 512` identical seeds R1 / 288-task R2, `truncated = 0`, `inject_fail = 0`, `fallback = 0` across all cells)**:
+  - **PFSP effect at 100 iters (`run1_s100 - ctrl_4v4`)**: 0/10 R1 cells reach 95% significance (T3 sample `-0.176 [-0.461, +0.109]`, T4 greedy `-0.180 [-0.440, +0.088]`, T2 sample `+0.119 [-0.045, +0.281]`); R2 Policy-Map McNemar `5 vs 3` (`p = 0.727`), Value-Rank `19 vs 22` (`p = 0.755`). Notably `ctrl_4v4` still improved clearly over `L-600` (`T3 3.68 -> 3.48`, `R3 h2h -0.64`), confirming ~half of the first-100-iter jump reflects continued 4-GPU lower-LR (`7.5e-5`) optimization while PFSP only had `{init, it50}` active over the first 100 iters.
+  - **KL Anchor effect at 100 iters (`run1_s100 - ctrl_no_anchor`)**: 0/10 R1 cells reach 95% significance (`T3 greedy 0.000`, `T4 greedy +0.002`, `T3 sample -0.188 [-0.484, +0.106]`) and `0` KL aborts without anchor (`max_grad_norm 0.309` vs `0.193`); however, `ctrl_no_anchor` had the lowest R2 accuracy (`27.42%` vs `30.17%` / `30.99%`; Policy-Map `0 vs 4` discordant vs `run1_s100`, `p = 0.125`) and lost significantly to `ctrl_4v4` on `T2 sample` (`+0.191 [+0.020, +0.367]`, 1 of 30 paired R1 tests).
+  - **R3 table-level parity**: All three arms beat `L-575` by statistically indistinguishable table-mean margins (`-0.59`, `-0.64`, `-0.69` placements, 95% CI half-width `~0.26`), showing the OpenSkill conservative spread (`+4.85` vs `+6.15` vs `+7.06`) reflects sequential Plackett-Luce variance rather than a separated strength tier at `step 100`.
 
 
 
