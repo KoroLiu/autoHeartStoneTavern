@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-07（Stage 2C Run 1 800 轮与 8/8 外考、Stage 2B 两组 18M 对照 `step 100` 三把尺子外考及双盲跨模型复核均已归档；Stage 2D 机制 A 代码与 Codex 两轮审计 `GO` 已开 PR #35）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-07（Stage 2D 机制 A 双解码 128 对离线诊断与双盲复核否决机制 A 训练并归档；Stage 2D 机制 B 固定混合难度桌 `75% T3.25 + 25% T3.75` vs `100% T3.25` 双臂代码与配置就绪）。
 > 读完本文件后，再读 `AGENTS.md`、当前阶段的设计文档和计划（见第 2 节）。
 
 ---
@@ -16,7 +16,7 @@
 | Stage 2 设计轮 | Codex（`xhigh`）根据 2A 基线与剖析设计 2B/2C 训练机制，Koro 拍板 | **已完成**（原文见 `docs/audits/2026-12-05_codex_stage2b_research_design.md`，设计文档 §5.5 已升至 `v2`） |
 | **Stage 2B** | 精度与诊断前置 → `--init-from L-600` + KL Anchor + PFSP `2/4/2/0` 主线训练（800 轮）+ 副卡消融与对照 | **全部完成并闭环归档**（`docs/EXPERIMENT_LOG.md` §7、§8.3、`results/stage2b_controls/controls_summary.json`、`docs/audits/2026-12-07_cross_model_stage2b_controls.md`；两组 18M 对照 `step 100` 外考与 3 路配对统计已完成） |
 | **Stage 2C** | 校准训练库（`R2C`：`stats` 往返 + 策略轨迹补强）+ `2/2/1/3` 自适应难度控制器 + `grad_norm_clip=0.5` + 后期余弦 LR 衰减 | **已完成并归档**（`docs/EXPERIMENT_LOG.md` §8、`results/stage2c_run1/`、`results/stage2c_audit/`）：`step 800` R1 T3 **`2.35/2.23`**、T4 **`5.25/5.09`**、R2 Decision **`37.5%`**（全项目新高）、R3 **`+16.01`**，全程 0 NaN / 0 KL abort / 0 inject_fail；Codex `xhigh` 无引导诊断见 `docs/audits/2026-12-07_codex_stage2c_rl_dynamics.md` |
-| **Stage 2D / Stage 3** | 限额 Stage 2D（机制 A `no_immediate_move_undo` + 128 对离线诊断 + 双臂 100 轮；视结果决定机制 B）并行摸底 Stage 3（线上已于 2026-12-01 升至 37.2 Season 15，上游 `MCG-NJU/AutoTavern` 仍在 `1c2086a` 37.0.2） | **Stage 2D 机制 A 代码已开 PR #35（390 单测全绿 + Codex `GO`），待合入后在 node01 跑 128 对 T4 离线诊断** |
+| **Stage 2D / Stage 3** | 机制 A 128 对离线诊断已证伪并跳过（`docs/EXPERIMENT_LOG.md` §8.4）；当前收官 37.0.2 实验：**Stage 2D 机制 B 双臂 100 轮**（`75% T3.25 + 25% T3.75` vs `100% T3.25`），跑完即全面转入 Stage 3（37.2 Season 15 模拟器迁移） | **Stage 2D 机制 B 代码与双臂配置就绪，待合入并在 node01 启动双臂 100 轮训练** |
 
 **Stage 2A 里程碑**（计划：`docs/superpowers/plans/2026-12-05-stage2a-foundation-plan.md`）
 

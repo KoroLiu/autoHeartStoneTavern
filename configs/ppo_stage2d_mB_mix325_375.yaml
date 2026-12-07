@@ -1,0 +1,95 @@
+# Stage 2D Mechanism B — Fixed Mixed-Difficulty Arm (75% T3.25 + 25% T3.75, 100 iters from Stage 2C step 800)
+# Pair with: configs/model_paper.yaml (original ActionFilter, no_immediate_move_undo: false)
+# Single-variable match vs configs/ppo_stage2d_mB_ctrl325.yaml (ONLY library_rung_mix differs).
+seed: 42
+mode: "mixed"
+n_games_per_rank: 32
+threads_per_rank: 16
+target_decisions_per_iter: 65536
+max_aligned_decisions_per_iter: 65536
+total_iterations: 100
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 5
+
+gamma: 1.0
+gae_lambda: 0.995
+clip_eps: 0.2
+target_kl: 0.05
+kl_abort_mult: 3.0
+entropy_coef: 0.002
+entropy_mode: "joint"
+value_coef: 0.5
+aux_coef: 0.1
+lr: 3.0e-5
+lr_warmup_iters: 10
+lr_warmup_start: 1.0e-5
+grad_norm_clip: 0.5
+minibatch_size: 8192
+micro_batch_size: 512
+epochs: 1
+
+precision: "fp32"
+allow_tf32: false
+compile: false
+
+init_from: null
+kl_anchor:
+  coef: 0.03
+  hold_iters: 25
+  end_iters: 100
+
+opponent_mix:
+  learners: 2
+  snapshots: 2
+  bots: 1
+  library: 3
+  register_every_iters: 50
+  max_active: 12
+  window_tables: 256
+  prior_tables: 16.0
+  prior_win_rate: 0.5
+  pfsp_weight: 0.60
+  uniform_weight: 0.25
+  latest_weight: 0.15
+  max_copies_per_table: 2
+  wave_max_snapshots: 2
+  snapshot_precision: "bf16"
+  library_path: null
+  curves_path: null
+  library_initial_rung: 3.25
+  library_min_rung: 1.0
+  library_max_rung: 4.0
+  library_step_size: 0.25
+  library_window_tables: 256
+  library_consecutive_windows: 2
+  library_target_low: 3.5
+  library_target_high: 5.0
+  library_sigma: 0.25
+  library_k_nearest: 32
+  library_copy_stats: true
+  library_reset_host_stats: true
+  library_max_stall_steps: 200
+  library_rung_mix:
+    - {rung: 3.25, weight: 0.75}
+    - {rung: 3.75, weight: 0.25}
+
+checkpoint_every_iters: 25
+slim_every_iters: 25
+keep_slim: 8
+keep_full_checkpoints: 2
+eval_every_iters: 0
+eval_bot_games: 64
+eval_bench_max_per_scenario: 1
+diag_sample_frac: 0.05
+timing_breakdown: true
+
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+
+task_brief:
+  tag: "Stage 2D 机制 B · 75/25 高压混合桌"
+  what: "18M 大模型 4 卡 100 轮实验臂（从 2C 第 800 轮热启，固定 75% T3.25 + 25% T3.75 混合标定库，专攻中后期抗压能力）。"
+  why: "突破 Stage 2C 自适应控制器在 T3.25 卡住 666 轮、从未见过更高强度中盘的瓶颈，检验引入 25% 高压桌能否降低 T4 第 8～10 回合淘汰率。"
+  watch: "重点看「第 100 轮 T4 第 8～10 回合存活率与 T4 greedy 配对名次改善」且不拉垮 T3 名次。"
