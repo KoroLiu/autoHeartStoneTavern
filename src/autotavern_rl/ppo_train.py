@@ -35,6 +35,7 @@ from autotavern_rl.dashboard import (
     read_run_status,
     write_dashboard,
     write_run_status,
+    write_run_task_brief,
 )
 from autotavern_rl.env_runner import DEFAULT_TURN_ACTION_CAPS, EnvRunner
 from autotavern_rl.diagnose import TurnStatsAccumulator
@@ -140,6 +141,8 @@ class TrainConfig:
     opponent_mix: dict | None = None
     kl_anchor: dict | None = None
     init_from: str | None = None
+    # Optional plain-Chinese dashboard summary (`tag`, `what`, `why`, `watch`, or single string shorthand).
+    task_brief: dict[str, str] | str | None = None
 
     def check_reserved(self) -> None:
         if self.opponent_mix is not None:
@@ -1998,6 +2001,8 @@ def run_training(
             )
 
     if rank == 0:
+        if train_cfg.task_brief is not None:
+            write_run_task_brief(run_dir, train_cfg.task_brief)
         _write_run_manifest(
             run_dir,
             model_cfg,

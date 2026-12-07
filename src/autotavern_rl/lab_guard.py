@@ -30,6 +30,7 @@ from autotavern_rl.dashboard import (
     push_side_worker_status_if_configured,
     read_run_status,
     report_run_status,
+    write_run_task_brief,
 )
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -278,6 +279,14 @@ def launch_guarded_stage(
     )
 
     validate_cpu_budget(n_gpus, threads_per_gpu, max_total_cpu)
+
+    # Persist optional plain-Chinese task_brief from train YAML before waiting_gpu push so homepage shows it immediately.
+    try:
+        tcfg_raw = yaml.safe_load(Path(train_cfg).read_text(encoding="utf-8"))
+        if isinstance(tcfg_raw, dict) and tcfg_raw.get("task_brief") is not None:
+            write_run_task_brief(run_dir, tcfg_raw.get("task_brief"))
+    except Exception as exc:
+        print(f"[lab_guard] task_brief pre-load warning (non-fatal): {exc}", flush=True)
 
     # Pre-flight disk check before reserving GPUs
     ckpt_mgr = CheckpointManager(
@@ -748,9 +757,15 @@ def _parse_ascii_uint(raw: str | None) -> int | None:
     return int(raw)
 
 
-def summarize_side_worker_cmd(argv: Sequence[str]) -> dict[str, Any]:
-    """Extract path-free, privacy-safe summary metadata (`kind`, `target_run`, `detail`) from a side-worker argv."""
+_LOCAL_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"'<>|、，,；;：:）\]」]+|(?:(?<=^)|(?<=[\s(\[「（、，,；;：:]))(?:~/[^\s\"'<>|、，,；;：:）\]」]+|/[A-Za-z0-9._-]+(?:/[^\s\"'<>|、，,；;：:）\]」]+)+))"
+)
+
+
+def summarize_side_worker_cmd(argv: Sequence[str], *, summary: str = "") -> dict[str, Any]:
+    """Extract path-free, privacy-safe summary metadata (`kind`, `target_run`, `detail`, `summary`) from a side-worker argv."""
     tokens = [str(x) for x in argv]
+    explicit_summary = _LOCAL_PATH_RE.sub("[path]", re.sub(r"\s+", " ", str(summary or "")).strip())[:240]
     if "autotavern_rl.eval_suite" in tokens:
         target_run = _safe_run_label(_argv_flag_value(tokens, "--push-run"))
         bits = ["R1/R2/R3 评估"]
@@ -759,11 +774,22 @@ def summarize_side_worker_cmd(argv: Sequence[str]) -> dict[str, Any]:
             bits.append(f"stride {stride_n}")
         stotal_n = _parse_ascii_uint(_argv_flag_value(tokens, "--shard-total"))
         sidx_n = _parse_ascii_uint(_argv_flag_value(tokens, "--shard-index"))
+        shard_desc = ""
         if stotal_n is not None and stotal_n > 1 and sidx_n is not None:
             bits.append(f"shard {sidx_n + 1}/{stotal_n}")
+            shard_desc = f"（第 {sidx_n + 1}/{stotal_n} 路并行分片）"
         elif "--every-slim" in tokens:
             bits.append("watch slim")
-        return {"kind": "eval", "target_run": target_run, "detail": " · ".join(bits)}
+        stride_desc = f"每隔 {stride_n} 轮考一次，" if (stride_n is not None and stride_n > 0) else ""
+        auto_sum = (
+            f"给 {target_run or '主线模型'} 做离线三把尺子外考{shard_desc}：{stride_desc}考完自动回传 R1/R2/R3 成绩单。"
+        )
+        return {
+            "kind": "eval",
+            "target_run": target_run,
+            "detail": " · ".join(bits),
+            "summary": explicit_summary or auto_sum,
+        }
 
     if "autotavern_rl.ppo_train" in tokens:
         run_dir_raw = _argv_flag_value(tokens, "--run-dir")
@@ -771,9 +797,30 @@ def summarize_side_worker_cmd(argv: Sequence[str]) -> dict[str, Any]:
         train_cfg_raw = _argv_flag_value(tokens, "--train-cfg")
         cfg_name = _safe_run_label(Path(train_cfg_raw).name) if train_cfg_raw else None
         detail = f"训练任务 · {cfg_name}" if cfg_name else "训练任务"
-        return {"kind": "train", "target_run": target_run, "detail": detail}
+        auto_sum = (
+            f"后台排队/运行的训练实验 {target_run or ''}（配置 {cfg_name or '默认'}），空闲显卡就绪后自动开跑并同步看板。"
+        ).strip()
+        return {
+            "kind": "train",
+            "target_run": target_run,
+            "detail": detail,
+            "summary": explicit_summary or auto_sum,
+        }
 
-    return {"kind": "task", "target_run": None, "detail": "后台副任务"}
+    basenames = {Path(tok).name for tok in tokens if tok and not tok.startswith("-")}
+    if "build_stage2c_library.py" in basenames:
+        auto_sum = "离线组装 Stage 2C 混合标定对手库（规则电脑 + 2B 强策略轨迹），用于训练中后期抗压能力。"
+        return {"kind": "task", "target_run": None, "detail": "构建 Stage 2C 标定对手库", "summary": explicit_summary or auto_sum}
+    if "audit_library.py" in basenames:
+        auto_sum = "检查对手库是否存在训练/考试泄漏、多样性不足或缩放越界，守住实验科学底线。"
+        return {"kind": "task", "target_run": None, "detail": "审计对手库质量与隔离性", "summary": explicit_summary or auto_sum}
+
+    return {
+        "kind": "task",
+        "target_run": None,
+        "detail": "后台副任务",
+        "summary": explicit_summary or "实验室空闲显卡上的礼让式后台副任务（遇他人用卡会自动礼让暂停，空闲后自动续跑）。",
+    }
 
 
 class _LatestStatusPusher:
@@ -835,6 +882,7 @@ def run_side_worker(
     claims: GpuClaims | None = None,
     on_state: Callable[[str, dict], None] | None = None,
     worker_name: str | None = None,
+    worker_summary: str = "",
     push_status: bool = False,
     heartbeat_s: float = 60.0,
 ) -> int:
@@ -860,7 +908,11 @@ def run_side_worker(
     prefer_high = bool(guard_cfg.get("prefer_high_gpu_index", True))
     claimed_now: dict[str, set[int]] = {"set": set()}
     telemetry_on = bool(push_status and worker_name)
-    cmd_meta = summarize_side_worker_cmd(cmd) if telemetry_on else {"kind": "task", "target_run": None, "detail": ""}
+    cmd_meta = (
+        summarize_side_worker_cmd(cmd, summary=worker_summary)
+        if telemetry_on
+        else {"kind": "task", "target_run": None, "detail": "", "summary": ""}
+    )
     pusher = _LatestStatusPusher(push_side_worker_status_if_configured) if telemetry_on else None
     last_push = {"mono": float("-inf")}
     launches = 0
@@ -889,6 +941,7 @@ def run_side_worker(
                     "kind": str(cmd_meta["kind"]),
                     "target_run": cmd_meta["target_run"],
                     "detail": str(cmd_meta["detail"]),
+                    "summary": str(cmd_meta.get("summary") or ""),
                     "launch": launches,
                     "rc": rc,
                     "reason": reason,
@@ -1063,6 +1116,7 @@ def main() -> None:
     )
     ap.add_argument("--cmd", default=None, help="Side-worker command line (one string, shell-style quoting)")
     ap.add_argument("--worker-name", default=None, help="Side worker: session/display name for VPS queue status push")
+    ap.add_argument("--summary", default="", help="Side worker: optional plain-Chinese task summary shown on VPS dashboard")
     ap.add_argument("--state-file", default=None, help="Side worker: append state transitions as JSON lines")
     ap.add_argument(
         "--claims-dir",
@@ -1129,6 +1183,7 @@ def main() -> None:
         }
         if worker_name:
             side_kwargs["worker_name"] = worker_name
+            side_kwargs["worker_summary"] = str(args.summary or "")
             side_kwargs["push_status"] = True
         code = run_side_worker(
             side_argv,
