@@ -876,6 +876,12 @@ def collect_complete_episodes(
             raw_model.train()
 
     t_total = time.perf_counter() - t_start
+    t_diag0 = time.perf_counter()
+    diag_summary = diag_acc.summary()
+    diag_state = diag_acc.state_dict()
+    val_calib = summarize_value_calib(calib_raw) if calib else None
+    t_diag_summary = time.perf_counter() - t_diag0
+
     timing = {
         "env_step": float(t_env),
         "obs_encode": float(t_encode),
@@ -883,6 +889,8 @@ def collect_complete_episodes(
         "snapshot_infer": float(t_snapshot_infer),
         "library_inject": float(t_lib_inject),
         "rollout_other": float(max(0.0, t_total - t_env - t_encode - t_infer - t_snapshot_infer - t_lib_inject)),
+        "diag_summary": float(t_diag_summary),
+        "batch_pack": 0.0,
     }
 
     stats: dict[str, Any] = {
@@ -918,14 +926,15 @@ def collect_complete_episodes(
         "opponent_exposure": dict(opponent_exposure),
         "table_outcomes": table_outcomes,
         "timing": timing,
-        "diag": diag_acc.summary(),
-        "diag_state": diag_acc.state_dict(),
+        "diag": diag_summary,
+        "diag_state": diag_state,
     }
     if calib:
-        stats["value_calib"] = summarize_value_calib(calib_raw)
+        stats["value_calib"] = val_calib
         stats["value_calib_raw"] = calib_raw.reshape(-1).tolist()
 
-    return RolloutBatch(
+    t_pack0 = time.perf_counter()
+    batch = RolloutBatch(
         features=np.concatenate(all_features, axis=0),
         cards=np.concatenate(all_cards, axis=0),
         action_mask=np.concatenate(all_masks, axis=0),
@@ -938,6 +947,8 @@ def collect_complete_episodes(
         has_placement=np.concatenate(all_has_placement, axis=0),
         stats=stats,
     )
+    timing["batch_pack"] = float(time.perf_counter() - t_pack0)
+    return batch
 
 
 class FixedStepRolloutCollector:
@@ -1517,6 +1528,12 @@ class FixedStepRolloutCollector:
         lib_fallbacks = lib_dropped_trinkets = lib_dropped_secrets = 0
         if self._library is not None and hasattr(env, "lib_info"):
             lib_fallbacks, lib_dropped_trinkets, lib_dropped_secrets = parse_lib_info(env.lib_info())
+        t_diag0 = time.perf_counter()
+        diag_summary = diag_acc.summary()
+        diag_state = diag_acc.state_dict()
+        val_calib = summarize_value_calib(calib_raw) if calib else None
+        t_diag_summary = time.perf_counter() - t_diag0
+
         timing = {
             "env_step": float(t_env),
             "obs_encode": float(t_encode),
@@ -1524,6 +1541,8 @@ class FixedStepRolloutCollector:
             "snapshot_infer": 0.0,
             "library_inject": 0.0,
             "rollout_other": float(max(0.0, t_total - t_env - t_encode - t_infer)),
+            "diag_summary": float(t_diag_summary),
+            "batch_pack": 0.0,
         }
         stats: dict[str, Any] = {
             "rollout_mode": "fixed_step",
@@ -1570,14 +1589,15 @@ class FixedStepRolloutCollector:
             "opponent_exposure": {},
             "table_outcomes": [],
             "timing": timing,
-            "diag": diag_acc.summary(),
-            "diag_state": diag_acc.state_dict(),
+            "diag": diag_summary,
+            "diag_state": diag_state,
         }
         if calib:
-            stats["value_calib"] = summarize_value_calib(calib_raw)
+            stats["value_calib"] = val_calib
             stats["value_calib_raw"] = calib_raw.reshape(-1).tolist()
 
-        return RolloutBatch(
+        t_pack0 = time.perf_counter()
+        batch = RolloutBatch(
             features=np.concatenate(all_features, axis=0),
             cards=np.concatenate(all_cards, axis=0),
             action_mask=np.concatenate(all_masks, axis=0),
@@ -1590,3 +1610,5 @@ class FixedStepRolloutCollector:
             has_placement=np.concatenate(all_has_placement, axis=0),
             stats=stats,
         )
+        timing["batch_pack"] = float(time.perf_counter() - t_pack0)
+        return batch
