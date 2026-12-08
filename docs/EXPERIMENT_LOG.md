@@ -341,6 +341,38 @@ All Stage 3 foundation milestones (`S3-M0`, `S3-M1a`, `S3-M1b`) were verified on
   2. Turn diagnostics at iter 200 show tight low-tier economy (`Turn 12 stats = 742.6`, `unspent_gold = 0.44`) but low Tavern Tier (`Turn 10 tier = 2.16`, `Turn 12 tier = 2.36`), explaining `T4 = 7.55` / `T5 = 7.98` and confirming why S3-M2 A/B + S3-M3b (`Rust LibrarySpec` + `first-place goal`) are needed next.
   3. `slim_step_00000200.pt` sits right at the center of the `50% T2 + 50% T3` placement distribution (`avg ~3.8`, `Top1 ~37%`, `Top4 ~60%`), providing ideal signal for the 24-iter S3-M2 A/B and the ~7h (`1,100`-iter / `288.4M`-decision) S3-M3b main run.
 
+### 9.5 S3-M2 24-Iter First-Place Reward A/B Acceptance (`s3_m2_ab24_linear` vs `s3_m2_ab24_firstplace`, `main@0fd03b4`, 2026-12-08)
+- **Strict single-variable setup (`results/s3_m2_ab24/s3_m2_ab24_summary.json`)**:
+  - Both arms initialized from `s3_m3a_warmup_paper18m slim_step_00000200.pt` (`sha256=c8954fbdf1...`), `4 × RTX 4090`, `TF32 · 256×256 · micro_batch=2048`, `50% T2 + 50% T3` Rust `LibrarySpec`, `24` iters = `6,291,456` decisions/arm (`~10 min` each).
+  - `run_manifest.json` diff verified bit-identical except `created_at` and `placement_reward` (`linear` vs `first_place_mild` annealed `0 → 1.5M` decisions, leaving 18 full iters at `alpha = 1.0`).
+  - **Training stability & parity**:
+    - `s3_m2_ab24_linear`: `599.5s`, `10,631 dec/s`, `avg_place 4.027 → 3.349` (`it1-6 → it19-24`), `Top1 40.8%`, `Top4 68.1%`, `EV = 0.725`, `entropy = 1.268`, `grad_norm = 0.171`, `max_first_mb_ratio_err = 9.54e-6`, `0` NaN, `0` KL aborts, `0` Rust library errors.
+    - `s3_m2_ab24_firstplace`: `588.3s`, `10,749 dec/s`, `avg_place 4.034 → 3.325`, `Top1 41.2%`, `Top4 68.8%`, `EV = 0.782` (**`+0.057`**), `entropy = 1.228`, `grad_norm = 0.157`, `max_first_mb_ratio_err = 1.05e-5`, `0` NaN, `0` KL aborts, `0` Rust library errors.
+    - **Note on `v_vs_aux_reward_mae` (`0.303` linear / `0.361` firstplace)**: In `fixed_step` (`256 steps/iter`), `aux_head` trains only on `has_placement=True` segments (shorter episodes finishing inside the 256-step window), whereas `V(s)` bootstraps long winning episodes too; thus both `linear` and `firstplace` share a ~`+0.30` baseline offset (`+0.298` vs `+0.350`), confirming no value-head divergence under `first_place_mild`.
+- **Frozen 37.2 Paired Evaluation (`SEEDSET_ACCEPT`, `n = 256` identical seeds/cell × 12 cells = `3,072` games/arm + `288` R2 tasks; `truncated = 0`, `rust_lib_errors = 0`, `dropped_trinkets = 0`, `dropped_secrets = 0`, `r2_fallback = 0`; eval config diff = `ckpt_sha256` only)**:
+
+| Cell (`n = 256`) | Parent (`S3-M3a s200`) | Linear (`s24`) | **`FirstPlace` (`s24`)** | `FP − Lin` Place `[95% CI]` | `FP − Lin` Top1 `[95% CI]` (`p`) | `FP − Lin` Top4 `[95% CI]` |
+|---|---:|---:|---:|---:|---:|---:|
+| `T0 sample` | `1.54 (60.2/98.0%)` | `1.65 (60.5/98.8%)` | **`1.49 (65.2/98.4%)`** | **`-0.160 [-0.301, -0.023]*`** | `+4.7% [-2.7, +12.1]` (`0.251`) | `-0.4% [-2.3, +1.6]` |
+| `T0 greedy` | `1.45 (68.8/99.6%)` | `1.39 (71.1/99.2%)` | `1.41 (69.9/98.8%)` | `+0.016 [-0.105, +0.141]` | `-1.2% [-8.2, +5.9]` (`0.830`) | `-0.4% [-2.3, +1.2]` |
+| `T1 sample` | `1.44 (75.8/97.7%)` | `1.43 (73.4/97.7%)` | `1.45 (73.8/97.7%)` | `+0.020 [-0.113, +0.152]` | `+0.4% [-5.9, +6.6]` (`1.000`) | `+0.0% [-2.3, +2.3]` |
+| `T1 greedy` | `1.36 (80.1/98.8%)` | `1.30 (78.9/98.8%)` | **`1.27 (83.2/98.8%)`** | `-0.035 [-0.148, +0.082]` | `+4.3% [-1.6, +10.2]` (`0.185`) | `+0.0% [-2.0, +2.0]` |
+| `T2 sample` | `2.59 (50.4/82.8%)` | `2.41 (48.0/85.9%)` | **`2.33 (55.1/85.2%)`** | `-0.074 [-0.348, +0.207]` | **`+7.0% [+0.4, +13.7]*`** (`0.050`) | `-0.8% [-6.2, +4.7]` |
+| `T2 greedy` | `2.41 (52.0/82.8%)` | `2.04 (57.0/90.6%)` | **`1.91 (62.5/91.0%)`** | `-0.133 [-0.367, +0.105]` | `+5.5% [-0.8, +11.7]` (`0.109`) | `+0.4% [-3.9, +4.7]` |
+| `T3 sample` | `5.01 (24.6/38.3%)` | `4.98 (24.2/43.0%)` | `5.00 (25.0/41.4%)` | `+0.012 [-0.406, +0.434]` | `+0.8% [-5.5, +7.0]` (`0.901`) | `-1.6% [-9.0, +5.9]` |
+| **`T3 greedy`** | `4.62 (27.3/49.6%)` | `4.72 (25.8/44.9%)` | **`4.30 (36.3/49.2%)`** | **`-0.414 [-0.789, -0.035]*`** | **`+10.5% [+4.7, +16.4]*`** (`0.001`) | `+4.3% [-2.7, +11.3]` |
+| `T4 sample` | `7.55 (3.5/5.1%)` | `7.49 (4.3/5.9%)` | `7.52 (2.3/5.1%)` | `+0.023 [-0.230, +0.277]` | `-2.0% [-5.1, +1.2]` (`0.332`) | `-0.8% [-5.1, +3.1]` |
+| **`T4 greedy`** | `7.60 (1.6/4.7%)` | `7.61 (0.8/3.9%)` | **`7.41 (4.7/7.4%)`** | `-0.195 [-0.449, +0.043]` | **`+3.9% [+1.2, +7.0]*`** (`0.013`) | `+3.5% [-0.4, +7.4]` |
+| `T5 greedy` | `7.98 (0.0/0.0%)` | `7.95 (0.0/0.8%)` | `7.91 (0.8/1.2%)` | `-0.035 [-0.141, +0.059]` | `+0.8% [+0.0, +2.0]` (`0.500`) | `+0.4% [-1.2, +2.0]` |
+| **Pooled `T2+T3+T4 greedy` (`n=768`)** | `4.878` | `4.789` | **`4.542`** | **`-0.247 [-0.417, -0.077]*`** | **`+6.64% [+3.65, +9.64]*`** (`<0.0001`) | `+2.73% [-0.39, +5.86]` |
+| **Pooled `T2+T3+T4 sample` (`n=768`)** | `5.052` | `4.961` | `4.948` | `-0.013 [-0.204, +0.175]` | `+1.95% [-1.30, +5.21]` (`0.264`) | `-1.04% [-4.43, +2.34]` |
+| `R2` (288 tasks) | `33.34%` (`28.8/34.2`) | `29.81%` (`27.5/30.3`) | `30.73%` (`26.3/31.6`) | — | McNemar `+16 / -15` (`p = 1.000`) | — |
+
+- **Mechanistic Diagnostics & Decision**:
+  1. **Placement-distribution shift verified**: On `T3 greedy` (`1st..8th`), `parent = [70, 29, 11, 17, 10, 16, 15, 88]`; `linear` pushed 8th places (`88 → 70`) into 5th–7th (`41 → 71`) while losing 1st–2nd (`99 → 84`); `firstplace` cut 8th places identically (`88 → 69`) while lifting 1st places to **`93` (`+27` wins over `linear`)**.
+  2. **Source of short-horizon gain (honest caveat)**: Over 24 short iters (only 18 full iters at `alpha = 1.0`), Turn 12 Tavern Tier remained low (`T3 greedy`: `firstplace 2.27` vs `linear 2.37`; `T4 greedy`: `2.22` vs `2.43`). The immediate gain came from sharper late-game board building and tighter gold use (`T3 greedy` T12 stats `904 vs 848`, T14 `1,681 vs 1,537`; `T4 greedy` T12 stats `1,073 vs 870`, survival `23 vs 14`). Breaking into Tier 5–6 late-game scaling requires the full **9h S3-M3b (`1,300` iters / `340.8M` decisions)** scale.
+  3. **Verdict**: **Lock `first_place_mild`** and upgrade `configs/ppo_stage3_main_paper18m.yaml` to the **9h Phase 1 production preset** (`1,300` iters = `340.8M` decisions, `lr_decay_start_iter=900`, `placement_reward` ramp `10M → 25M`, `keep_slim=28`), launching **S3-M3b (`s3_m3b_main_paper18m`)** on top of `PR #49` (`92ee3a9`) initialized from `s3_m3a_warmup_paper18m slim_step_00000200.pt`.
+
 
 
 

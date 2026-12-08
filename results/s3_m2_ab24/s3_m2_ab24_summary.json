@@ -1,0 +1,2259 @@
+{
+  "experiment": "S3-M2 24-Iter First-Place Reward A/B Acceptance",
+  "date": "2026-12-08",
+  "single_variable_parity_verified": true,
+  "manifest_diff_fields": [
+    "created_at",
+    "extra.reward_scheme",
+    "extra.reward_end_decisions",
+    "extra.reward_target_table"
+  ],
+  "eval_config_parity": {
+    "seedset": "accept",
+    "r1_games_per_tier": 256,
+    "r1_tiers": [
+      "T0",
+      "T1",
+      "T2",
+      "T3",
+      "T4",
+      "T5"
+    ],
+    "decoding": [
+      "sample",
+      "greedy"
+    ],
+    "env_preset": "37.2",
+    "r1_backend": "rust",
+    "only_diff_field": "ckpt_sha256"
+  },
+  "training": {
+    "linear": {
+      "run": "s3_m2_ab24_linear",
+      "git_commit": "0fd03b45701f4dda53a1ae363ece6c06bd02be9c",
+      "init_from_name": "slim_step_00000200.pt",
+      "init_from_sha256": "c8954fbdf1beb68cda42df686b4021b54da1d447897e3b820a0a32e654682470",
+      "library_sha256": "f22dff164f4f2e0467f9a2708c52e43013130ec725b17f4eae10296f63341c5e",
+      "curves_sha256": "1ea4acb7bdcb0485c44edce6e3c8cd2553c63fde7c6ef2f3761b5ad2b7ce0079",
+      "reward_scheme": "linear",
+      "reward_start_decisions": 0,
+      "reward_end_decisions": 0,
+      "reward_target_table": [
+        1.0,
+        0.714286,
+        0.428571,
+        0.142857,
+        -0.142857,
+        -0.428571,
+        -0.714286,
+        -1.0
+      ],
+      "iterations": 24,
+      "total_decisions": 6291456,
+      "elapsed_s": 599.54,
+      "steady_sps": 10630.8,
+      "max_first_mb_ratio_err": 9.5367431640625e-06,
+      "max_approx_kl": 0.021416,
+      "kl_aborts": 0,
+      "nan_count": 0,
+      "rust_lib_errors": 0,
+      "rust_dropped_trinkets": 0,
+      "rust_dropped_secrets": 0,
+      "avg_placement_it1_6": 4.0275,
+      "avg_placement_it19_24": 3.3491,
+      "top1_it19_24": 0.4078,
+      "top4_it19_24": 0.6807,
+      "ev_it19_24": 0.7248,
+      "entropy_it19_24": 1.2682,
+      "grad_norm_it19_24": 0.1712,
+      "reward_alpha_end": 0.0,
+      "v_vs_aux_reward_mae_it19_24": 0.3297,
+      "v_vs_aux_reward_gap_it24": 0.298,
+      "upgrade_per_end_turn_it19_24": 0.1756
+    },
+    "firstplace": {
+      "run": "s3_m2_ab24_firstplace",
+      "git_commit": "0fd03b45701f4dda53a1ae363ece6c06bd02be9c",
+      "init_from_name": "slim_step_00000200.pt",
+      "init_from_sha256": "c8954fbdf1beb68cda42df686b4021b54da1d447897e3b820a0a32e654682470",
+      "library_sha256": "f22dff164f4f2e0467f9a2708c52e43013130ec725b17f4eae10296f63341c5e",
+      "curves_sha256": "1ea4acb7bdcb0485c44edce6e3c8cd2553c63fde7c6ef2f3761b5ad2b7ce0079",
+      "reward_scheme": "first_place_mild",
+      "reward_start_decisions": 0,
+      "reward_end_decisions": 1500000,
+      "reward_target_table": [
+        1.31292,
+        0.606059,
+        0.217783,
+        -0.041068,
+        -0.230228,
+        -0.429344,
+        -0.618504,
+        -0.817619
+      ],
+      "iterations": 24,
+      "total_decisions": 6291456,
+      "elapsed_s": 588.27,
+      "steady_sps": 10749.4,
+      "max_first_mb_ratio_err": 1.049041748046875e-05,
+      "max_approx_kl": 0.021416,
+      "kl_aborts": 0,
+      "nan_count": 0,
+      "rust_lib_errors": 0,
+      "rust_dropped_trinkets": 0,
+      "rust_dropped_secrets": 0,
+      "avg_placement_it1_6": 4.0336,
+      "avg_placement_it19_24": 3.3248,
+      "top1_it19_24": 0.4121,
+      "top4_it19_24": 0.6875,
+      "ev_it19_24": 0.7821,
+      "entropy_it19_24": 1.2275,
+      "grad_norm_it19_24": 0.1572,
+      "reward_alpha_end": 1.0,
+      "v_vs_aux_reward_mae_it19_24": 0.3473,
+      "v_vs_aux_reward_gap_it24": 0.35,
+      "upgrade_per_end_turn_it19_24": 0.161
+    }
+  },
+  "r1_pooled_high_pressure": {
+    "T2_T3_T4_greedy": {
+      "n": 768,
+      "parent_place": 4.8776,
+      "linear_place": 4.7891,
+      "firstplace_place": 4.5417,
+      "linear_top1": 0.2786,
+      "firstplace_top1": 0.3451,
+      "linear_top4": 0.4648,
+      "firstplace_top4": 0.4922,
+      "fp_minus_linear": {
+        "placement": {
+          "mean": -0.247396,
+          "ci_lo": -0.416667,
+          "ci_hi": -0.076823
+        },
+        "top1": {
+          "mean": 0.066406,
+          "ci_lo": 0.036458,
+          "ci_hi": 0.096354,
+          "mcnemar_p": 2.4e-05
+        },
+        "top4": {
+          "mean": 0.027344,
+          "ci_lo": -0.003906,
+          "ci_hi": 0.058594,
+          "mcnemar_p": 0.094083
+        }
+      }
+    },
+    "T2_T3_T4_sample": {
+      "n": 768,
+      "parent_place": 5.0521,
+      "linear_place": 4.9609,
+      "firstplace_place": 4.9479,
+      "linear_top1": 0.2552,
+      "firstplace_top1": 0.2747,
+      "linear_top4": 0.4492,
+      "firstplace_top4": 0.4388,
+      "fp_minus_linear": {
+        "placement": {
+          "mean": -0.013021,
+          "ci_lo": -0.20446,
+          "ci_hi": 0.174512
+        },
+        "top1": {
+          "mean": 0.019531,
+          "ci_lo": -0.013021,
+          "ci_hi": 0.052083,
+          "mcnemar_p": 0.263796
+        },
+        "top4": {
+          "mean": -0.010417,
+          "ci_lo": -0.044271,
+          "ci_hi": 0.023438,
+          "mcnemar_p": 0.595776
+        }
+      }
+    }
+  },
+  "r1_cells": {
+    "T0_sample": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 1.543,
+        "top1": 0.6016,
+        "top4": 0.9805,
+        "hist_1_to_8": [
+          154,
+          78,
+          19,
+          0,
+          3,
+          1,
+          1,
+          0
+        ],
+        "decisions_per_game": 356.77,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 2.055,
+            "board_stats": 189.2,
+            "unspent_gold": 0.316
+          },
+          "T10": {
+            "alive": 256,
+            "tier": 2.34,
+            "board_stats": 410.0,
+            "unspent_gold": 0.484
+          },
+          "T12": {
+            "alive": 254,
+            "tier": 2.827,
+            "board_stats": 713.2,
+            "unspent_gold": 0.425
+          },
+          "T14": {
+            "alive": 240,
+            "tier": 3.392,
+            "board_stats": 1087.4,
+            "unspent_gold": 1.288
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 1.6484,
+        "top1": 0.6055,
+        "top4": 0.9883,
+        "hist_1_to_8": [
+          155,
+          59,
+          26,
+          13,
+          1,
+          1,
+          0,
+          1
+        ],
+        "decisions_per_game": 345.34,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 2.004,
+            "board_stats": 192.6,
+            "unspent_gold": 0.453
+          },
+          "T10": {
+            "alive": 255,
+            "tier": 2.208,
+            "board_stats": 409.0,
+            "unspent_gold": 0.62
+          },
+          "T12": {
+            "alive": 254,
+            "tier": 2.732,
+            "board_stats": 694.9,
+            "unspent_gold": 0.988
+          },
+          "T14": {
+            "alive": 221,
+            "tier": 3.439,
+            "board_stats": 1031.8,
+            "unspent_gold": 1.647
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 1.4883,
+        "top1": 0.6523,
+        "top4": 0.9844,
+        "hist_1_to_8": [
+          167,
+          66,
+          14,
+          5,
+          4,
+          0,
+          0,
+          0
+        ],
+        "decisions_per_game": 352.82,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.996,
+            "board_stats": 197.2,
+            "unspent_gold": 0.438
+          },
+          "T10": {
+            "alive": 256,
+            "tier": 2.18,
+            "board_stats": 417.3,
+            "unspent_gold": 0.457
+          },
+          "T12": {
+            "alive": 256,
+            "tier": 2.562,
+            "board_stats": 720.2,
+            "unspent_gold": 0.562
+          },
+          "T14": {
+            "alive": 235,
+            "tier": 3.183,
+            "board_stats": 1114.1,
+            "unspent_gold": 1.357
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": -0.160156,
+          "ci_lo": -0.300781,
+          "ci_hi": -0.023438
+        },
+        "top1": {
+          "mean": 0.046875,
+          "ci_lo": -0.027344,
+          "ci_hi": 0.121094,
+          "mcnemar_p": 0.251322
+        },
+        "top4": {
+          "mean": -0.003906,
+          "ci_lo": -0.023438,
+          "ci_hi": 0.015625,
+          "mcnemar_p": 1.0
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.054688,
+          "ci_lo": -0.183594,
+          "ci_hi": 0.070312
+        },
+        "top1": {
+          "mean": 0.050781,
+          "ci_lo": -0.019531,
+          "ci_hi": 0.121094
+        },
+        "top4": {
+          "mean": 0.003906,
+          "ci_lo": -0.019531,
+          "ci_hi": 0.027344
+        }
+      }
+    },
+    "T0_greedy": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 1.4531,
+        "top1": 0.6875,
+        "top4": 0.9961,
+        "hist_1_to_8": [
+          176,
+          54,
+          19,
+          6,
+          0,
+          0,
+          1,
+          0
+        ],
+        "decisions_per_game": 362.18,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.961,
+            "board_stats": 200.4,
+            "unspent_gold": 0.316
+          },
+          "T10": {
+            "alive": 255,
+            "tier": 2.0,
+            "board_stats": 442.7,
+            "unspent_gold": 0.255
+          },
+          "T12": {
+            "alive": 254,
+            "tier": 2.406,
+            "board_stats": 778.8,
+            "unspent_gold": 0.193
+          },
+          "T14": {
+            "alive": 232,
+            "tier": 2.97,
+            "board_stats": 1153.5,
+            "unspent_gold": 0.237
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 1.3945,
+        "top1": 0.7109,
+        "top4": 0.9922,
+        "hist_1_to_8": [
+          182,
+          57,
+          12,
+          3,
+          1,
+          0,
+          0,
+          1
+        ],
+        "decisions_per_game": 381.87,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.977,
+            "board_stats": 205.3,
+            "unspent_gold": 0.242
+          },
+          "T10": {
+            "alive": 255,
+            "tier": 2.004,
+            "board_stats": 437.3,
+            "unspent_gold": 0.396
+          },
+          "T12": {
+            "alive": 255,
+            "tier": 2.486,
+            "board_stats": 755.7,
+            "unspent_gold": 0.239
+          },
+          "T14": {
+            "alive": 226,
+            "tier": 3.062,
+            "board_stats": 1097.6,
+            "unspent_gold": 0.35
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 1.4102,
+        "top1": 0.6992,
+        "top4": 0.9883,
+        "hist_1_to_8": [
+          179,
+          59,
+          12,
+          3,
+          2,
+          1,
+          0,
+          0
+        ],
+        "decisions_per_game": 384.64,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.973,
+            "board_stats": 199.5,
+            "unspent_gold": 0.234
+          },
+          "T10": {
+            "alive": 256,
+            "tier": 2.0,
+            "board_stats": 420.1,
+            "unspent_gold": 0.223
+          },
+          "T12": {
+            "alive": 256,
+            "tier": 2.262,
+            "board_stats": 702.4,
+            "unspent_gold": 0.121
+          },
+          "T14": {
+            "alive": 236,
+            "tier": 2.949,
+            "board_stats": 1052.1,
+            "unspent_gold": 0.36
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": 0.015625,
+          "ci_lo": -0.105469,
+          "ci_hi": 0.140625
+        },
+        "top1": {
+          "mean": -0.011719,
+          "ci_lo": -0.082031,
+          "ci_hi": 0.058594,
+          "mcnemar_p": 0.830373
+        },
+        "top4": {
+          "mean": -0.003906,
+          "ci_lo": -0.023438,
+          "ci_hi": 0.011719,
+          "mcnemar_p": 1.0
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.042969,
+          "ci_lo": -0.164062,
+          "ci_hi": 0.082031
+        },
+        "top1": {
+          "mean": 0.011719,
+          "ci_lo": -0.058594,
+          "ci_hi": 0.082031
+        },
+        "top4": {
+          "mean": -0.007812,
+          "ci_lo": -0.023438,
+          "ci_hi": 0.007812
+        }
+      }
+    },
+    "T1_sample": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 1.4375,
+        "top1": 0.7578,
+        "top4": 0.9766,
+        "hist_1_to_8": [
+          194,
+          36,
+          12,
+          8,
+          3,
+          2,
+          1,
+          0
+        ],
+        "decisions_per_game": 342.04,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 2.027,
+            "board_stats": 186.3,
+            "unspent_gold": 0.469
+          },
+          "T10": {
+            "alive": 256,
+            "tier": 2.328,
+            "board_stats": 391.1,
+            "unspent_gold": 0.43
+          },
+          "T12": {
+            "alive": 256,
+            "tier": 2.738,
+            "board_stats": 687.6,
+            "unspent_gold": 0.652
+          },
+          "T14": {
+            "alive": 231,
+            "tier": 3.329,
+            "board_stats": 1086.1,
+            "unspent_gold": 0.87
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 1.4258,
+        "top1": 0.7344,
+        "top4": 0.9766,
+        "hist_1_to_8": [
+          188,
+          45,
+          14,
+          3,
+          3,
+          3,
+          0,
+          0
+        ],
+        "decisions_per_game": 348.11,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 2.02,
+            "board_stats": 201.0,
+            "unspent_gold": 0.41
+          },
+          "T10": {
+            "alive": 256,
+            "tier": 2.227,
+            "board_stats": 408.5,
+            "unspent_gold": 0.531
+          },
+          "T12": {
+            "alive": 256,
+            "tier": 2.73,
+            "board_stats": 693.3,
+            "unspent_gold": 0.758
+          },
+          "T14": {
+            "alive": 225,
+            "tier": 3.409,
+            "board_stats": 1032.7,
+            "unspent_gold": 1.764
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 1.4453,
+        "top1": 0.7383,
+        "top4": 0.9766,
+        "hist_1_to_8": [
+          189,
+          42,
+          12,
+          7,
+          3,
+          3,
+          0,
+          0
+        ],
+        "decisions_per_game": 349.4,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.965,
+            "board_stats": 190.5,
+            "unspent_gold": 0.316
+          },
+          "T10": {
+            "alive": 256,
+            "tier": 2.199,
+            "board_stats": 409.6,
+            "unspent_gold": 0.395
+          },
+          "T12": {
+            "alive": 256,
+            "tier": 2.555,
+            "board_stats": 694.7,
+            "unspent_gold": 0.762
+          },
+          "T14": {
+            "alive": 229,
+            "tier": 3.157,
+            "board_stats": 1019.1,
+            "unspent_gold": 1.472
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": 0.019531,
+          "ci_lo": -0.113281,
+          "ci_hi": 0.152344
+        },
+        "top1": {
+          "mean": 0.003906,
+          "ci_lo": -0.058594,
+          "ci_hi": 0.066406,
+          "mcnemar_p": 1.0
+        },
+        "top4": {
+          "mean": 0.0,
+          "ci_lo": -0.023438,
+          "ci_hi": 0.023438,
+          "mcnemar_p": 1.0
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": 0.007812,
+          "ci_lo": -0.125,
+          "ci_hi": 0.140625
+        },
+        "top1": {
+          "mean": -0.019531,
+          "ci_lo": -0.082031,
+          "ci_hi": 0.046875
+        },
+        "top4": {
+          "mean": 0.0,
+          "ci_lo": -0.023438,
+          "ci_hi": 0.023438
+        }
+      }
+    },
+    "T1_greedy": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 1.3594,
+        "top1": 0.8008,
+        "top4": 0.9883,
+        "hist_1_to_8": [
+          205,
+          28,
+          11,
+          9,
+          1,
+          1,
+          1,
+          0
+        ],
+        "decisions_per_game": 354.13,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.969,
+            "board_stats": 193.9,
+            "unspent_gold": 0.344
+          },
+          "T10": {
+            "alive": 256,
+            "tier": 1.996,
+            "board_stats": 419.4,
+            "unspent_gold": 0.254
+          },
+          "T12": {
+            "alive": 256,
+            "tier": 2.375,
+            "board_stats": 737.6,
+            "unspent_gold": 0.156
+          },
+          "T14": {
+            "alive": 240,
+            "tier": 2.929,
+            "board_stats": 1166.5,
+            "unspent_gold": 0.225
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 1.3047,
+        "top1": 0.7891,
+        "top4": 0.9883,
+        "hist_1_to_8": [
+          202,
+          39,
+          9,
+          3,
+          3,
+          0,
+          0,
+          0
+        ],
+        "decisions_per_game": 377.41,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.988,
+            "board_stats": 203.7,
+            "unspent_gold": 0.355
+          },
+          "T10": {
+            "alive": 256,
+            "tier": 2.008,
+            "board_stats": 426.4,
+            "unspent_gold": 0.316
+          },
+          "T12": {
+            "alive": 256,
+            "tier": 2.496,
+            "board_stats": 727.7,
+            "unspent_gold": 0.27
+          },
+          "T14": {
+            "alive": 240,
+            "tier": 3.121,
+            "board_stats": 1085.9,
+            "unspent_gold": 0.292
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 1.2695,
+        "top1": 0.832,
+        "top4": 0.9883,
+        "hist_1_to_8": [
+          213,
+          29,
+          7,
+          4,
+          1,
+          2,
+          0,
+          0
+        ],
+        "decisions_per_game": 373.45,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.961,
+            "board_stats": 200.3,
+            "unspent_gold": 0.25
+          },
+          "T10": {
+            "alive": 256,
+            "tier": 2.004,
+            "board_stats": 424.6,
+            "unspent_gold": 0.27
+          },
+          "T12": {
+            "alive": 256,
+            "tier": 2.301,
+            "board_stats": 743.0,
+            "unspent_gold": 0.164
+          },
+          "T14": {
+            "alive": 227,
+            "tier": 2.956,
+            "board_stats": 1118.0,
+            "unspent_gold": 0.322
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": -0.035156,
+          "ci_lo": -0.148438,
+          "ci_hi": 0.082031
+        },
+        "top1": {
+          "mean": 0.042969,
+          "ci_lo": -0.015625,
+          "ci_hi": 0.101562,
+          "mcnemar_p": 0.18485
+        },
+        "top4": {
+          "mean": 0.0,
+          "ci_lo": -0.019531,
+          "ci_hi": 0.019531,
+          "mcnemar_p": 1.0
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.089844,
+          "ci_lo": -0.210938,
+          "ci_hi": 0.035156
+        },
+        "top1": {
+          "mean": 0.03125,
+          "ci_lo": -0.023438,
+          "ci_hi": 0.085938
+        },
+        "top4": {
+          "mean": 0.0,
+          "ci_lo": -0.019531,
+          "ci_hi": 0.019531
+        }
+      }
+    },
+    "T2_sample": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 2.5938,
+        "top1": 0.5039,
+        "top4": 0.8281,
+        "hist_1_to_8": [
+          129,
+          35,
+          22,
+          26,
+          9,
+          10,
+          10,
+          15
+        ],
+        "decisions_per_game": 324.87,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 254,
+            "tier": 1.98,
+            "board_stats": 194.0,
+            "unspent_gold": 0.378
+          },
+          "T10": {
+            "alive": 242,
+            "tier": 2.273,
+            "board_stats": 420.3,
+            "unspent_gold": 0.38
+          },
+          "T12": {
+            "alive": 232,
+            "tier": 2.698,
+            "board_stats": 749.5,
+            "unspent_gold": 0.509
+          },
+          "T14": {
+            "alive": 195,
+            "tier": 3.385,
+            "board_stats": 1261.4,
+            "unspent_gold": 0.749
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 2.4062,
+        "top1": 0.4805,
+        "top4": 0.8594,
+        "hist_1_to_8": [
+          123,
+          46,
+          30,
+          21,
+          12,
+          8,
+          9,
+          7
+        ],
+        "decisions_per_game": 343.57,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.984,
+            "board_stats": 201.4,
+            "unspent_gold": 0.387
+          },
+          "T10": {
+            "alive": 251,
+            "tier": 2.235,
+            "board_stats": 413.0,
+            "unspent_gold": 0.538
+          },
+          "T12": {
+            "alive": 244,
+            "tier": 2.656,
+            "board_stats": 718.9,
+            "unspent_gold": 0.725
+          },
+          "T14": {
+            "alive": 207,
+            "tier": 3.391,
+            "board_stats": 1174.1,
+            "unspent_gold": 1.623
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 2.332,
+        "top1": 0.5508,
+        "top4": 0.8516,
+        "hist_1_to_8": [
+          141,
+          34,
+          26,
+          17,
+          10,
+          13,
+          6,
+          9
+        ],
+        "decisions_per_game": 342.36,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.98,
+            "board_stats": 193.2,
+            "unspent_gold": 0.379
+          },
+          "T10": {
+            "alive": 250,
+            "tier": 2.176,
+            "board_stats": 412.2,
+            "unspent_gold": 0.324
+          },
+          "T12": {
+            "alive": 238,
+            "tier": 2.555,
+            "board_stats": 738.2,
+            "unspent_gold": 0.66
+          },
+          "T14": {
+            "alive": 207,
+            "tier": 3.208,
+            "board_stats": 1204.7,
+            "unspent_gold": 1.309
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": -0.074219,
+          "ci_lo": -0.347656,
+          "ci_hi": 0.207031
+        },
+        "top1": {
+          "mean": 0.070312,
+          "ci_lo": 0.003906,
+          "ci_hi": 0.136719,
+          "mcnemar_p": 0.050452
+        },
+        "top4": {
+          "mean": -0.007812,
+          "ci_lo": -0.0625,
+          "ci_hi": 0.046875,
+          "mcnemar_p": 0.887725
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.261719,
+          "ci_lo": -0.566406,
+          "ci_hi": 0.03125
+        },
+        "top1": {
+          "mean": 0.046875,
+          "ci_lo": -0.019531,
+          "ci_hi": 0.113281
+        },
+        "top4": {
+          "mean": 0.023438,
+          "ci_lo": -0.03125,
+          "ci_hi": 0.078125
+        }
+      }
+    },
+    "T2_greedy": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 2.4062,
+        "top1": 0.5195,
+        "top4": 0.8281,
+        "hist_1_to_8": [
+          133,
+          39,
+          27,
+          13,
+          18,
+          10,
+          6,
+          10
+        ],
+        "decisions_per_game": 346.39,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 254,
+            "tier": 1.965,
+            "board_stats": 201.2,
+            "unspent_gold": 0.327
+          },
+          "T10": {
+            "alive": 247,
+            "tier": 2.0,
+            "board_stats": 423.0,
+            "unspent_gold": 0.206
+          },
+          "T12": {
+            "alive": 240,
+            "tier": 2.45,
+            "board_stats": 738.2,
+            "unspent_gold": 0.208
+          },
+          "T14": {
+            "alive": 199,
+            "tier": 2.94,
+            "board_stats": 1212.3,
+            "unspent_gold": 0.241
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 2.0391,
+        "top1": 0.5703,
+        "top4": 0.9062,
+        "hist_1_to_8": [
+          146,
+          45,
+          28,
+          13,
+          10,
+          3,
+          6,
+          5
+        ],
+        "decisions_per_game": 369.98,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.965,
+            "board_stats": 206.6,
+            "unspent_gold": 0.309
+          },
+          "T10": {
+            "alive": 253,
+            "tier": 2.02,
+            "board_stats": 440.3,
+            "unspent_gold": 0.352
+          },
+          "T12": {
+            "alive": 246,
+            "tier": 2.472,
+            "board_stats": 777.8,
+            "unspent_gold": 0.256
+          },
+          "T14": {
+            "alive": 213,
+            "tier": 3.042,
+            "board_stats": 1307.8,
+            "unspent_gold": 0.263
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 1.9062,
+        "top1": 0.625,
+        "top4": 0.9102,
+        "hist_1_to_8": [
+          160,
+          42,
+          21,
+          10,
+          11,
+          4,
+          2,
+          6
+        ],
+        "decisions_per_game": 372.7,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 256,
+            "tier": 1.941,
+            "board_stats": 212.4,
+            "unspent_gold": 0.297
+          },
+          "T10": {
+            "alive": 252,
+            "tier": 2.0,
+            "board_stats": 435.1,
+            "unspent_gold": 0.278
+          },
+          "T12": {
+            "alive": 246,
+            "tier": 2.276,
+            "board_stats": 744.0,
+            "unspent_gold": 0.15
+          },
+          "T14": {
+            "alive": 223,
+            "tier": 2.91,
+            "board_stats": 1177.9,
+            "unspent_gold": 0.278
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": -0.132812,
+          "ci_lo": -0.367188,
+          "ci_hi": 0.105469
+        },
+        "top1": {
+          "mean": 0.054688,
+          "ci_lo": -0.007812,
+          "ci_hi": 0.117188,
+          "mcnemar_p": 0.108857
+        },
+        "top4": {
+          "mean": 0.003906,
+          "ci_lo": -0.039062,
+          "ci_hi": 0.046875,
+          "mcnemar_p": 1.0
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.5,
+          "ci_lo": -0.769531,
+          "ci_hi": -0.222656
+        },
+        "top1": {
+          "mean": 0.105469,
+          "ci_lo": 0.042969,
+          "ci_hi": 0.167969
+        },
+        "top4": {
+          "mean": 0.082031,
+          "ci_lo": 0.027344,
+          "ci_hi": 0.136719
+        }
+      }
+    },
+    "T3_sample": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 5.0117,
+        "top1": 0.2461,
+        "top4": 0.3828,
+        "hist_1_to_8": [
+          63,
+          18,
+          10,
+          7,
+          23,
+          24,
+          21,
+          90
+        ],
+        "decisions_per_game": 257.87,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 243,
+            "tier": 2.021,
+            "board_stats": 190.4,
+            "unspent_gold": 0.444
+          },
+          "T10": {
+            "alive": 177,
+            "tier": 2.26,
+            "board_stats": 440.1,
+            "unspent_gold": 0.339
+          },
+          "T12": {
+            "alive": 131,
+            "tier": 2.71,
+            "board_stats": 853.4,
+            "unspent_gold": 0.305
+          },
+          "T14": {
+            "alive": 98,
+            "tier": 3.265,
+            "board_stats": 1594.0,
+            "unspent_gold": 0.827
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 4.9844,
+        "top1": 0.2422,
+        "top4": 0.4297,
+        "hist_1_to_8": [
+          62,
+          15,
+          15,
+          18,
+          12,
+          19,
+          27,
+          88
+        ],
+        "decisions_per_game": 266.08,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 248,
+            "tier": 1.976,
+            "board_stats": 198.2,
+            "unspent_gold": 0.456
+          },
+          "T10": {
+            "alive": 186,
+            "tier": 2.188,
+            "board_stats": 428.1,
+            "unspent_gold": 0.403
+          },
+          "T12": {
+            "alive": 143,
+            "tier": 2.699,
+            "board_stats": 793.7,
+            "unspent_gold": 0.538
+          },
+          "T14": {
+            "alive": 99,
+            "tier": 3.343,
+            "board_stats": 1456.6,
+            "unspent_gold": 1.576
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 4.9961,
+        "top1": 0.25,
+        "top4": 0.4141,
+        "hist_1_to_8": [
+          64,
+          19,
+          12,
+          11,
+          11,
+          21,
+          28,
+          90
+        ],
+        "decisions_per_game": 266.73,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 247,
+            "tier": 1.947,
+            "board_stats": 192.7,
+            "unspent_gold": 0.393
+          },
+          "T10": {
+            "alive": 175,
+            "tier": 2.2,
+            "board_stats": 438.4,
+            "unspent_gold": 0.343
+          },
+          "T12": {
+            "alive": 127,
+            "tier": 2.504,
+            "board_stats": 895.6,
+            "unspent_gold": 0.472
+          },
+          "T14": {
+            "alive": 99,
+            "tier": 3.232,
+            "board_stats": 1666.2,
+            "unspent_gold": 1.343
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": 0.011719,
+          "ci_lo": -0.40625,
+          "ci_hi": 0.433594
+        },
+        "top1": {
+          "mean": 0.007812,
+          "ci_lo": -0.054688,
+          "ci_hi": 0.070312,
+          "mcnemar_p": 0.900653
+        },
+        "top4": {
+          "mean": -0.015625,
+          "ci_lo": -0.089844,
+          "ci_hi": 0.058594,
+          "mcnemar_p": 0.759649
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.015625,
+          "ci_lo": -0.402344,
+          "ci_hi": 0.378906
+        },
+        "top1": {
+          "mean": 0.003906,
+          "ci_lo": -0.054688,
+          "ci_hi": 0.0625
+        },
+        "top4": {
+          "mean": 0.03125,
+          "ci_lo": -0.039062,
+          "ci_hi": 0.101562
+        }
+      }
+    },
+    "T3_greedy": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 4.625,
+        "top1": 0.2734,
+        "top4": 0.4961,
+        "hist_1_to_8": [
+          70,
+          29,
+          11,
+          17,
+          10,
+          16,
+          15,
+          88
+        ],
+        "decisions_per_game": 285.82,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 243,
+            "tier": 1.971,
+            "board_stats": 201.2,
+            "unspent_gold": 0.42
+          },
+          "T10": {
+            "alive": 191,
+            "tier": 2.005,
+            "board_stats": 458.3,
+            "unspent_gold": 0.34
+          },
+          "T12": {
+            "alive": 144,
+            "tier": 2.319,
+            "board_stats": 889.7,
+            "unspent_gold": 0.104
+          },
+          "T14": {
+            "alive": 119,
+            "tier": 2.941,
+            "board_stats": 1622.9,
+            "unspent_gold": 0.227
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 4.7188,
+        "top1": 0.2578,
+        "top4": 0.4492,
+        "hist_1_to_8": [
+          66,
+          18,
+          17,
+          14,
+          18,
+          22,
+          31,
+          70
+        ],
+        "decisions_per_game": 288.41,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 251,
+            "tier": 1.952,
+            "board_stats": 202.9,
+            "unspent_gold": 0.414
+          },
+          "T10": {
+            "alive": 194,
+            "tier": 2.01,
+            "board_stats": 436.5,
+            "unspent_gold": 0.314
+          },
+          "T12": {
+            "alive": 145,
+            "tier": 2.372,
+            "board_stats": 848.4,
+            "unspent_gold": 0.262
+          },
+          "T14": {
+            "alive": 104,
+            "tier": 3.0,
+            "board_stats": 1537.5,
+            "unspent_gold": 0.183
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 4.3047,
+        "top1": 0.3633,
+        "top4": 0.4922,
+        "hist_1_to_8": [
+          93,
+          12,
+          11,
+          10,
+          22,
+          23,
+          16,
+          69
+        ],
+        "decisions_per_game": 301.38,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 246,
+            "tier": 1.931,
+            "board_stats": 207.7,
+            "unspent_gold": 0.305
+          },
+          "T10": {
+            "alive": 202,
+            "tier": 2.0,
+            "board_stats": 476.8,
+            "unspent_gold": 0.178
+          },
+          "T12": {
+            "alive": 163,
+            "tier": 2.27,
+            "board_stats": 904.0,
+            "unspent_gold": 0.166
+          },
+          "T14": {
+            "alive": 123,
+            "tier": 2.967,
+            "board_stats": 1681.4,
+            "unspent_gold": 0.252
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": -0.414062,
+          "ci_lo": -0.789062,
+          "ci_hi": -0.035156
+        },
+        "top1": {
+          "mean": 0.105469,
+          "ci_lo": 0.046777,
+          "ci_hi": 0.164062,
+          "mcnemar_p": 0.000898
+        },
+        "top4": {
+          "mean": 0.042969,
+          "ci_lo": -0.027344,
+          "ci_hi": 0.113281,
+          "mcnemar_p": 0.277999
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.320312,
+          "ci_lo": -0.722656,
+          "ci_hi": 0.085938
+        },
+        "top1": {
+          "mean": 0.089844,
+          "ci_lo": 0.023438,
+          "ci_hi": 0.15625
+        },
+        "top4": {
+          "mean": -0.003906,
+          "ci_lo": -0.074219,
+          "ci_hi": 0.066504
+        }
+      }
+    },
+    "T4_sample": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 7.5508,
+        "top1": 0.0352,
+        "top4": 0.0508,
+        "hist_1_to_8": [
+          9,
+          0,
+          3,
+          1,
+          6,
+          5,
+          5,
+          227
+        ],
+        "decisions_per_game": 151.43,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 180,
+            "tier": 2.022,
+            "board_stats": 193.3,
+            "unspent_gold": 0.417
+          },
+          "T10": {
+            "alive": 36,
+            "tier": 2.194,
+            "board_stats": 483.4,
+            "unspent_gold": 0.667
+          },
+          "T12": {
+            "alive": 19,
+            "tier": 2.368,
+            "board_stats": 1070.8,
+            "unspent_gold": 0.579
+          },
+          "T14": {
+            "alive": 11,
+            "tier": 3.273,
+            "board_stats": 2279.9,
+            "unspent_gold": 0.0
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 7.4922,
+        "top1": 0.043,
+        "top4": 0.0586,
+        "hist_1_to_8": [
+          11,
+          1,
+          1,
+          2,
+          2,
+          5,
+          18,
+          216
+        ],
+        "decisions_per_game": 159.84,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 197,
+            "tier": 1.98,
+            "board_stats": 195.8,
+            "unspent_gold": 0.452
+          },
+          "T10": {
+            "alive": 45,
+            "tier": 2.156,
+            "board_stats": 477.2,
+            "unspent_gold": 0.356
+          },
+          "T12": {
+            "alive": 19,
+            "tier": 2.684,
+            "board_stats": 1178.3,
+            "unspent_gold": 0.737
+          },
+          "T14": {
+            "alive": 14,
+            "tier": 3.429,
+            "board_stats": 2177.9,
+            "unspent_gold": 2.143
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 7.5156,
+        "top1": 0.0234,
+        "top4": 0.0508,
+        "hist_1_to_8": [
+          6,
+          2,
+          4,
+          1,
+          5,
+          7,
+          17,
+          214
+        ],
+        "decisions_per_game": 160.98,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 196,
+            "tier": 1.898,
+            "board_stats": 193.3,
+            "unspent_gold": 0.413
+          },
+          "T10": {
+            "alive": 39,
+            "tier": 2.103,
+            "board_stats": 501.2,
+            "unspent_gold": 0.513
+          },
+          "T12": {
+            "alive": 20,
+            "tier": 2.4,
+            "board_stats": 1103.8,
+            "unspent_gold": 0.7
+          },
+          "T14": {
+            "alive": 13,
+            "tier": 3.154,
+            "board_stats": 1950.6,
+            "unspent_gold": 1.0
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": 0.023438,
+          "ci_lo": -0.230469,
+          "ci_hi": 0.277344
+        },
+        "top1": {
+          "mean": -0.019531,
+          "ci_lo": -0.050781,
+          "ci_hi": 0.011719,
+          "mcnemar_p": 0.332306
+        },
+        "top4": {
+          "mean": -0.007812,
+          "ci_lo": -0.050781,
+          "ci_hi": 0.03125,
+          "mcnemar_p": 0.850554
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.035156,
+          "ci_lo": -0.292969,
+          "ci_hi": 0.21875
+        },
+        "top1": {
+          "mean": -0.011719,
+          "ci_lo": -0.042969,
+          "ci_hi": 0.019531
+        },
+        "top4": {
+          "mean": 0.0,
+          "ci_lo": -0.039062,
+          "ci_hi": 0.039062
+        }
+      }
+    },
+    "T4_greedy": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 7.6016,
+        "top1": 0.0156,
+        "top4": 0.0469,
+        "hist_1_to_8": [
+          4,
+          6,
+          2,
+          0,
+          2,
+          6,
+          10,
+          226
+        ],
+        "decisions_per_game": 157.16,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 188,
+            "tier": 1.947,
+            "board_stats": 201.5,
+            "unspent_gold": 0.351
+          },
+          "T10": {
+            "alive": 29,
+            "tier": 2.0,
+            "board_stats": 516.6,
+            "unspent_gold": 0.31
+          },
+          "T12": {
+            "alive": 14,
+            "tier": 2.429,
+            "board_stats": 1030.7,
+            "unspent_gold": 0.071
+          },
+          "T14": {
+            "alive": 11,
+            "tier": 3.0,
+            "board_stats": 1679.1,
+            "unspent_gold": 0.182
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 7.6094,
+        "top1": 0.0078,
+        "top4": 0.0391,
+        "hist_1_to_8": [
+          2,
+          4,
+          2,
+          2,
+          5,
+          6,
+          17,
+          218
+        ],
+        "decisions_per_game": 164.07,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 207,
+            "tier": 1.947,
+            "board_stats": 203.3,
+            "unspent_gold": 0.324
+          },
+          "T10": {
+            "alive": 36,
+            "tier": 2.0,
+            "board_stats": 460.4,
+            "unspent_gold": 0.278
+          },
+          "T12": {
+            "alive": 14,
+            "tier": 2.429,
+            "board_stats": 869.6,
+            "unspent_gold": 0.143
+          },
+          "T14": {
+            "alive": 7,
+            "tier": 3.143,
+            "board_stats": 1721.9,
+            "unspent_gold": 0.143
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 7.4141,
+        "top1": 0.0469,
+        "top4": 0.0742,
+        "hist_1_to_8": [
+          12,
+          5,
+          2,
+          0,
+          3,
+          3,
+          11,
+          220
+        ],
+        "decisions_per_game": 168.56,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 191,
+            "tier": 1.895,
+            "board_stats": 204.4,
+            "unspent_gold": 0.304
+          },
+          "T10": {
+            "alive": 40,
+            "tier": 1.975,
+            "board_stats": 498.1,
+            "unspent_gold": 0.25
+          },
+          "T12": {
+            "alive": 23,
+            "tier": 2.217,
+            "board_stats": 1072.7,
+            "unspent_gold": 0.174
+          },
+          "T14": {
+            "alive": 20,
+            "tier": 2.95,
+            "board_stats": 1873.8,
+            "unspent_gold": 0.2
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": -0.195312,
+          "ci_lo": -0.449219,
+          "ci_hi": 0.042969
+        },
+        "top1": {
+          "mean": 0.039062,
+          "ci_lo": 0.011719,
+          "ci_hi": 0.070312,
+          "mcnemar_p": 0.012939
+        },
+        "top4": {
+          "mean": 0.035156,
+          "ci_lo": -0.003906,
+          "ci_hi": 0.074219,
+          "mcnemar_p": 0.107752
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.1875,
+          "ci_lo": -0.425781,
+          "ci_hi": 0.050781
+        },
+        "top1": {
+          "mean": 0.03125,
+          "ci_lo": 0.003906,
+          "ci_hi": 0.0625
+        },
+        "top4": {
+          "mean": 0.027344,
+          "ci_lo": -0.007812,
+          "ci_hi": 0.0625
+        }
+      }
+    },
+    "T5_sample": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 7.9844,
+        "top1": 0.0,
+        "top4": 0.0,
+        "hist_1_to_8": [
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          1,
+          254
+        ],
+        "decisions_per_game": 123.15,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 111,
+            "tier": 1.955,
+            "board_stats": 194.2,
+            "unspent_gold": 0.378
+          },
+          "T10": {
+            "alive": 2,
+            "tier": 2.0,
+            "board_stats": 434.5,
+            "unspent_gold": 1.0
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 7.9219,
+        "top1": 0.0039,
+        "top4": 0.0117,
+        "hist_1_to_8": [
+          1,
+          0,
+          0,
+          2,
+          0,
+          0,
+          5,
+          248
+        ],
+        "decisions_per_game": 131.46,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 137,
+            "tier": 1.964,
+            "board_stats": 204.3,
+            "unspent_gold": 0.46
+          },
+          "T10": {
+            "alive": 5,
+            "tier": 2.0,
+            "board_stats": 605.6,
+            "unspent_gold": 0.4
+          },
+          "T12": {
+            "alive": 3,
+            "tier": 2.333,
+            "board_stats": 1243.3,
+            "unspent_gold": 0.0
+          },
+          "T14": {
+            "alive": 1,
+            "tier": 4.0,
+            "board_stats": 2079.0,
+            "unspent_gold": 0.0
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 7.9648,
+        "top1": 0.0,
+        "top4": 0.0,
+        "hist_1_to_8": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          7,
+          248
+        ],
+        "decisions_per_game": 129.14,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 126,
+            "tier": 1.921,
+            "board_stats": 197.2,
+            "unspent_gold": 0.5
+          },
+          "T10": {
+            "alive": 5,
+            "tier": 2.0,
+            "board_stats": 598.2,
+            "unspent_gold": 0.2
+          },
+          "T12": {
+            "alive": 1,
+            "tier": 2.0,
+            "board_stats": 1111.0,
+            "unspent_gold": 0.0
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": 0.042969,
+          "ci_lo": -0.019531,
+          "ci_hi": 0.121094
+        },
+        "top1": {
+          "mean": -0.003906,
+          "ci_lo": -0.011719,
+          "ci_hi": 0.0,
+          "mcnemar_p": 1.0
+        },
+        "top4": {
+          "mean": -0.011719,
+          "ci_lo": -0.027344,
+          "ci_hi": 0.0,
+          "mcnemar_p": 0.25
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.019531,
+          "ci_lo": -0.050781,
+          "ci_hi": 0.007812
+        },
+        "top1": {
+          "mean": 0.0,
+          "ci_lo": 0.0,
+          "ci_hi": 0.0
+        },
+        "top4": {
+          "mean": 0.0,
+          "ci_lo": 0.0,
+          "ci_hi": 0.0
+        }
+      }
+    },
+    "T5_greedy": {
+      "parent": {
+        "n": 256,
+        "avg_placement": 7.9844,
+        "top1": 0.0,
+        "top4": 0.0,
+        "hist_1_to_8": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          2,
+          253
+        ],
+        "decisions_per_game": 132.76,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 117,
+            "tier": 1.932,
+            "board_stats": 199.5,
+            "unspent_gold": 0.265
+          },
+          "T10": {
+            "alive": 2,
+            "tier": 2.0,
+            "board_stats": 498.0,
+            "unspent_gold": 1.0
+          }
+        }
+      },
+      "linear": {
+        "n": 256,
+        "avg_placement": 7.9492,
+        "top1": 0.0,
+        "top4": 0.0078,
+        "hist_1_to_8": [
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          3,
+          251
+        ],
+        "decisions_per_game": 137.16,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 140,
+            "tier": 1.936,
+            "board_stats": 219.3,
+            "unspent_gold": 0.35
+          },
+          "T10": {
+            "alive": 7,
+            "tier": 2.0,
+            "board_stats": 692.9,
+            "unspent_gold": 0.571
+          },
+          "T12": {
+            "alive": 2,
+            "tier": 2.5,
+            "board_stats": 1004.5,
+            "unspent_gold": 0.0
+          },
+          "T14": {
+            "alive": 2,
+            "tier": 3.0,
+            "board_stats": 1225.5,
+            "unspent_gold": 0.0
+          }
+        }
+      },
+      "firstplace": {
+        "n": 256,
+        "avg_placement": 7.9141,
+        "top1": 0.0078,
+        "top4": 0.0117,
+        "hist_1_to_8": [
+          2,
+          0,
+          1,
+          0,
+          0,
+          0,
+          3,
+          250
+        ],
+        "decisions_per_game": 137.45,
+        "truncated": 0,
+        "rust_lib_errors": 0,
+        "turns": {
+          "T8": {
+            "alive": 130,
+            "tier": 1.915,
+            "board_stats": 209.1,
+            "unspent_gold": 0.331
+          },
+          "T10": {
+            "alive": 4,
+            "tier": 2.0,
+            "board_stats": 688.8,
+            "unspent_gold": 0.0
+          },
+          "T12": {
+            "alive": 3,
+            "tier": 2.333,
+            "board_stats": 1572.7,
+            "unspent_gold": 0.0
+          },
+          "T14": {
+            "alive": 2,
+            "tier": 3.0,
+            "board_stats": 2149.5,
+            "unspent_gold": 1.0
+          }
+        }
+      },
+      "fp_minus_linear": {
+        "placement": {
+          "mean": -0.035156,
+          "ci_lo": -0.140625,
+          "ci_hi": 0.058594
+        },
+        "top1": {
+          "mean": 0.007812,
+          "ci_lo": 0.0,
+          "ci_hi": 0.019531,
+          "mcnemar_p": 0.5
+        },
+        "top4": {
+          "mean": 0.003906,
+          "ci_lo": -0.011719,
+          "ci_hi": 0.019531,
+          "mcnemar_p": 1.0
+        }
+      },
+      "fp_minus_parent": {
+        "placement": {
+          "mean": -0.070312,
+          "ci_lo": -0.164062,
+          "ci_hi": 0.003906
+        },
+        "top1": {
+          "mean": 0.007812,
+          "ci_lo": 0.0,
+          "ci_hi": 0.019531
+        },
+        "top4": {
+          "mean": 0.011719,
+          "ci_lo": 0.0,
+          "ci_hi": 0.027344
+        }
+      }
+    }
+  },
+  "r2": {
+    "parent": {
+      "decision_accuracy": 0.3334,
+      "policy_map_acc": 0.2875,
+      "value_rank_acc": 0.3421,
+      "engine_combat_acc": 1.0,
+      "fallback_count": 0
+    },
+    "linear": {
+      "decision_accuracy": 0.2981,
+      "policy_map_acc": 0.275,
+      "value_rank_acc": 0.3026,
+      "engine_combat_acc": 1.0,
+      "fallback_count": 0
+    },
+    "firstplace": {
+      "decision_accuracy": 0.3073,
+      "policy_map_acc": 0.2625,
+      "value_rank_acc": 0.3158,
+      "engine_combat_acc": 1.0,
+      "fallback_count": 0
+    },
+    "fp_vs_linear_mcnemar": {
+      "fp_only": 16,
+      "linear_only": 15,
+      "p": 1.0
+    }
+  },
+  "verdict": {
+    "winner": "first_place_mild",
+    "s3_m3b_reward_scheme": "first_place_mild",
+    "rationale": "On pooled T2+T3+T4 greedy (n=768 paired seeds), first_place_mild improves Top1 by +6.64% (p<0.0001), improves average placement by -0.247 [-0.417, -0.077], and trends +2.73% higher on Top4; on T3 greedy specifically, Top1 jumps +10.5% (25.8% -> 36.3%, p=0.001) and placement improves -0.414. On sample decoding, T2 Top1 gains +7.0% (p=0.050) and pooled Top4 stays within -1.04% (<= 2% guard). Tavern Tier at Turn 12 remains ~2.3 in 24 short iters, motivating the 7h 1,100-iter S3-M3b run."
+  }
+}
