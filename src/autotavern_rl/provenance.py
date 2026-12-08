@@ -148,6 +148,23 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "mix_library_k_nearest",
         "mix_library_sigma",
         "mix_library_rung_mix",
+        "env_preset",
+        "library_backend",
+        "r2_compat_note",
+        "r3_cross_rules_note",
+        "rust_lib_seats",
+        "rust_lib_rung_mix",
+        "rust_lib_pool_size",
+        "rust_lib_late",
+        "rust_lib_sigma",
+        "rust_lib_extras",
+        "rust_lib_k_nearest",
+        "rust_lib_max_rung",
+        "reward_scheme",
+        "reward_start_decisions",
+        "reward_end_decisions",
+        "reward_standardize",
+        "reward_target_table",
     }
 )
 

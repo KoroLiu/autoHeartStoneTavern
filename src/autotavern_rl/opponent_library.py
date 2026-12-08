@@ -29,7 +29,7 @@ import torch
 
 from autotavern_rl.action_filter import ActionFilter, F_TURN
 from autotavern_rl.checkpoint import _sha256_file
-from autotavern_rl.env_runner import build_env_config
+from autotavern_rl.env_runner import assert_env_preset_supported, build_env_config
 from autotavern_rl.firestone_curves import _fill_log_linear
 from autotavern_rl.provenance import write_manifest
 from autotavern_rl.stats import mean_ci
@@ -54,7 +54,10 @@ MAX_STALL_STEPS = 200  # Review Focus 1: library actions without turn progress b
 _SINK_HEALTH = 1_000_000
 RELATIVE_CURVE_SOURCE = "sim_bot_relative"
 DEFAULT_LADDER_RATIOS = (1.0, 1.5, 2.25, 3.375)  # T1..T4 = bot median x ratio (architecture review 2026-12-05)
+DEFAULT_37_2_LADDER_RATIOS = (1.0, 1.5, 2.25, 3.375, 5.0625)  # T1..T5 (T5 exam-only headroom for Stage 3)
 _TIER_NAMES = ("T1", "T2", "T3", "T4")  # collection-only: keeps the single controlled (non-sampled) seat alive
+_TIER_NAMES_5 = ("T1", "T2", "T3", "T4", "T5")
+DEFAULT_STAGE3_MAX_TRAIN_RUNG = 3.5
 
 
 def _board_stats(board: Sequence[Mapping[str, Any]]) -> int:
@@ -79,8 +82,13 @@ def _entry_from_player(
         "source_seat": int(seat),
         "board_stats": _board_stats(board),
     }
-    if include_stats and isinstance(p.get("stats"), Mapping):
-        entry["stats"] = copy.deepcopy(dict(p["stats"]))
+    if include_stats:
+        if isinstance(p.get("stats"), Mapping):
+            entry["stats"] = copy.deepcopy(dict(p["stats"]))
+        if p.get("trinkets"):
+            entry["trinkets"] = copy.deepcopy(list(p["trinkets"]))
+        if p.get("secrets"):
+            entry["secrets"] = copy.deepcopy(list(p["secrets"]))
     return entry  # type: ignore[return-value]
 
 
@@ -92,6 +100,7 @@ def collect_entries(
     max_steps: int = 20_000,
     *,
     include_stats: bool = False,
+    preset: str | None = None,
 ) -> list[LibraryEntry]:
     """Snapshot every alive engine-bot seat (1..7) at the start of each recruit turn 1..max_turn.
 
@@ -100,8 +109,13 @@ def collect_entries(
     Seat 0 only ends its turn and is made unkillable (it is never sampled) so the bot lobby keeps
     playing until `max_turn` instead of restarting when seat 0 would be eliminated.
     """
+    eff_preset = assert_env_preset_supported(preset)
     env = taverngym.BatchEnv(
-        n_games=int(n_games), seed=int(seed_base), controlled=(0,), config=build_env_config(), threads=int(threads)
+        n_games=int(n_games),
+        seed=int(seed_base),
+        controlled=(0,),
+        config=build_env_config(preset=eff_preset),
+        threads=int(threads),
     )
     n = env.n_slots
     last_f = np.full(n, -1.0, dtype=np.float32)
@@ -184,6 +198,7 @@ def collect_policy_entries(
     include_stats: bool = True,
     max_consecutive_rejected: int = 10,
     blocked_sha256: Sequence[str] = (),
+    preset: str | None = None,
 ) -> list[LibraryEntry]:
     """Collect pre-combat board/hand/tier/stats snapshots from 8-seat policy lobbies (strictly excluding HELD_OUT).
 
@@ -192,6 +207,7 @@ def collect_policy_entries(
     """
     from autotavern_rl.arena import load_policy
 
+    eff_preset = assert_env_preset_supported(preset)
     if not ckpt_paths:
         raise ValueError("collect_policy_entries requires at least one policy checkpoint")
     if int(n_games) < 1:
@@ -214,7 +230,7 @@ def collect_policy_entries(
         n_games=int(n_games),
         seed=int(seed_base),
         controlled=tuple(range(8)),
-        config=build_env_config(),
+        config=build_env_config(preset=eff_preset),
         threads=int(threads),
     )
     n_slots = env.n_slots
@@ -623,7 +639,7 @@ class LibrarySeatController:
 
 
 def load_tier_curves(path: Path) -> tuple[dict[str, dict[int, float]], dict[str, Any]]:
-    """Load T1..T4 curves JSON (`curves_sim_bot_relative.json`) and validate all four tiers exist."""
+    """Load T1..T4 (and optional T5) curves JSON (`curves_sim_bot_relative.json`) and validate required tiers."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     raw_curves = raw.get("curves")
     if not isinstance(raw_curves, Mapping) or not raw_curves:
@@ -634,20 +650,60 @@ def load_tier_curves(path: Path) -> tuple[dict[str, dict[int, float]], dict[str,
         if not isinstance(mapping, Mapping) or not mapping:
             raise ValueError(f"Curves JSON {Path(path).name} missing required tier {tier!r}")
         parsed[tier] = {int(t): float(v) for t, v in mapping.items()}
+    if "T5" in raw_curves:
+        mapping_t5 = raw_curves.get("T5")
+        if not isinstance(mapping_t5, Mapping) or not mapping_t5:
+            raise ValueError(f"Curves JSON {Path(path).name} has invalid optional tier 'T5'")
+        parsed["T5"] = {int(t): float(v) for t, v in mapping_t5.items()}
     meta = {k: v for k, v in raw.items() if k != "curves"}
     return parsed, meta
 
 
+def validate_stage3_curves_meta(
+    curves_path: Path,
+    curves: Mapping[str, Mapping[int, float]],
+    meta: Mapping[str, Any],
+    *,
+    expected_preset: str | None = "37.2",
+    require_t5: bool = True,
+) -> None:
+    """Enforce Stage 3 curve provenance: approved preset, T1..T5 completeness, and zero exam leakage."""
+    name = Path(curves_path).name
+    if require_t5:
+        missing = [t for t in _TIER_NAMES_5 if t not in curves or not curves[t]]
+        if missing:
+            raise ValueError(f"Stage 3 curves {name} missing required tier(s) {missing} (expected T1..T5)")
+    if expected_preset is not None and meta.get("env_preset") != expected_preset:
+        raise ValueError(
+            f"Stage 3 curves {name} must have env_preset={expected_preset!r}, got {meta.get('env_preset')!r}"
+        )
+    if meta.get("curve_source") != RELATIVE_CURVE_SOURCE:
+        raise ValueError(
+            f"Stage 3 curves {name} must use curve_source={RELATIVE_CURVE_SOURCE!r}, got {meta.get('curve_source')!r}"
+        )
+    lib_shas = meta.get("library_sha256")
+    if not isinstance(lib_shas, Mapping) or not lib_shas:
+        raise ValueError(f"Stage 3 curves {name} missing provenance 'library_sha256' mapping")
+    exam_sources = [str(k) for k in lib_shas.keys() if "exam" in str(k).lower()]
+    if exam_sources:
+        raise ValueError(
+            f"Stage 3 curves {name} must be anchored strictly to training bot entries (zero exam leakage), "
+            f"but library_sha256 references exam file(s): {exam_sources}"
+        )
+
+
 def interpolate_tier_curve(curves: Mapping[str, Mapping[int, float]], rung: float) -> dict[int, float]:
-    """Log-linearly interpolate a continuous difficulty rung `d in [1.0, 4.0]` across T1..T4 curves."""
+    """Log-linearly interpolate a continuous difficulty rung `d` across T1..T4 (or T1..T5 when T5 is present)."""
+    tier_names = _TIER_NAMES_5 if "T5" in curves else _TIER_NAMES
+    max_tier = float(len(tier_names))
     d = float(rung)
-    if not math.isfinite(d) or d < 1.0 or d > float(len(_TIER_NAMES)):
-        raise ValueError(f"rung must be finite and within [1.0, {float(len(_TIER_NAMES))}], got {rung!r}")
+    if not math.isfinite(d) or d < 1.0 or d > max_tier:
+        raise ValueError(f"rung must be finite and within [1.0, {max_tier}], got {rung!r}")
     lo_idx = int(math.floor(d))
-    hi_idx = min(len(_TIER_NAMES), lo_idx + 1)
+    hi_idx = min(len(tier_names), lo_idx + 1)
     alpha = d - float(lo_idx)
-    lo_tier = _TIER_NAMES[lo_idx - 1]
-    hi_tier = _TIER_NAMES[hi_idx - 1]
+    lo_tier = tier_names[lo_idx - 1]
+    hi_tier = tier_names[hi_idx - 1]
     if lo_tier not in curves or hi_tier not in curves:
         raise ValueError(f"Curves missing required tiers {lo_tier!r}/{hi_tier!r}")
     lo_c = {int(t): float(v) for t, v in curves[lo_tier].items()}
@@ -899,13 +955,16 @@ def format_rung_key(rung: float) -> str:
     return s + "0" if s.endswith(".") else s
 
 
-def normalize_rung_mix(raw: Any) -> list[tuple[float, float]]:
+def normalize_rung_mix(raw: Any, *, max_rung: float = 4.0) -> list[tuple[float, float]]:
     """Validate and normalize a fixed difficulty-rung mixture `[{rung, weight}, ...]`.
 
     Returns a sorted list of `(rung, prob)` pairs whose probabilities sum to 1.0.
     """
     if not isinstance(raw, (list, tuple)) or len(raw) == 0:
         raise ValueError("opponent_mix.library_rung_mix must be a non-empty list of {rung, weight} dicts")
+    max_r = float(max_rung)
+    if not math.isfinite(max_r) or max_r < 1.0:
+        raise ValueError(f"max_rung must be finite and >= 1.0, got {max_rung!r}")
     entries: list[tuple[float, float]] = []
     seen: set[float] = set()
     for idx, item in enumerate(raw):
@@ -923,8 +982,8 @@ def normalize_rung_mix(raw: Any) -> list[tuple[float, float]]:
             raise ValueError(f"library_rung_mix[{idx}].weight must be a finite number, got {w_raw!r}")
         r_float = float(r_raw)
         w_val = float(w_raw)
-        if not (1.0 <= r_float <= 4.0):
-            raise ValueError(f"library_rung_mix[{idx}].rung must lie in [1.0, 4.0], got {r_float}")
+        if not (1.0 <= r_float <= max_r):
+            raise ValueError(f"library_rung_mix[{idx}].rung must lie in [1.0, {max_r}], got {r_float}")
         if w_val <= 0.0:
             raise ValueError(f"library_rung_mix[{idx}].weight must be > 0, got {w_val}")
         r_val = round(r_float, 6)
@@ -1018,32 +1077,85 @@ def relative_ladder_curves(
     ratios: Sequence[float] = DEFAULT_LADDER_RATIOS,
     max_turn: int = 15,
     sim_version: str | None = None,
+    *,
+    tiers: Sequence[str] | None = None,
+    env_preset: str | None = None,
 ) -> dict[str, Any]:
-    """R1-v0 tier curves relative to engine-bot strength.
+    """R1 tier curves relative to engine-bot strength.
 
-    base[t] = median `board_stats` of all bot entries at turn t (pass train AND exam entries: the base
-    only describes bot strength, it is not an exam question); T_i = base x ratios[i]. Turns without
+    base[t] = median `board_stats` of bot entries at turn t; T_i = base x ratios[i]. Turns without
     entries (or a non-positive median) are filled log-linearly. Empty boards (0) count toward the median.
-    `sim_version` defaults to the installed simulator; pass the library's own when re-deriving. Replaces the Firestone 37.2 curves for tiering, which do not
-    separate the MMR brackets (new-season reset + survivorship).
+    Supports both legacy 4-tier (`T1..T4`) and Stage 3 5-tier (`T1..T5`, where `T5` is exam-only headroom).
     """
     r = [float(x) for x in ratios]
-    if len(r) != len(_TIER_NAMES) or r[0] <= 0 or any(b <= a for a, b in zip(r, r[1:])):
-        raise ValueError(f"ratios must be {len(_TIER_NAMES)} positive, strictly increasing numbers, got {ratios}")
+    if tiers is None:
+        tier_names = _TIER_NAMES_5 if len(r) == len(_TIER_NAMES_5) else _TIER_NAMES
+    else:
+        tier_names = tuple(str(t) for t in tiers)
+    if len(r) != len(tier_names) or r[0] <= 0 or any(b <= a for a, b in zip(r, r[1:])):
+        raise ValueError(f"ratios must be {len(tier_names)} positive, strictly increasing numbers, got {ratios}")
     by_turn: dict[int, list[int]] = defaultdict(list)
     for e in entries:
         if 1 <= int(e["turn"]) <= max_turn:
             by_turn[int(e["turn"])].append(int(e["board_stats"]))
     medians = {t: float(np.median(v)) for t, v in by_turn.items()}
     base = _fill_log_linear({t: m for t, m in medians.items() if m > 0}, max_turn)
-    return {
+    out: dict[str, Any] = {
         "curve_source": RELATIVE_CURVE_SOURCE,
         "ratios": r,
+        "tiers": list(tier_names),
         "base": base,
         "n_by_turn": {t: len(by_turn.get(t, [])) for t in range(1, max_turn + 1)},
         "sim_version": sim_version or taverngym.game_version(),
-        "curves": {tier: {t: base[t] * k for t in base} for tier, k in zip(_TIER_NAMES, r)},
+        "sim_source_hash": taverngym.source_hash(),
+        "curves": {tier: {t: base[t] * k for t in base} for tier, k in zip(tier_names, r)},
     }
+    if env_preset is not None:
+        out["env_preset"] = str(env_preset)
+    return out
+
+
+def _canonical_board_fingerprint(entry: Mapping[str, Any]) -> str:
+    """Canonical hash of `(turn, tier, board[(card, atk, hp, kw, golden)])` for collision auditing."""
+    board_sig = [
+        (
+            m.get("card"),
+            int(m.get("atk", 0)),
+            int(m.get("hp", 0)),
+            m.get("kw"),
+            bool(m.get("golden", False)),
+        )
+        for m in (entry.get("board") or ())
+        if isinstance(m, Mapping)
+    ]
+    payload = json.dumps(
+        {"turn": int(entry.get("turn", 0)), "tier": int(entry.get("tier", 1)), "board": board_sig},
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def early_turn_collision_report(
+    train_entries: Sequence[Mapping[str, Any]],
+    exam_entries: Sequence[Mapping[str, Any]],
+    *,
+    max_turn: int = 3,
+) -> dict[str, dict[str, float]]:
+    """Measure exact board-hash collision rates between train and exam splits on early turns (`1..max_turn`)."""
+    report: dict[str, dict[str, float]] = {}
+    for t in range(1, int(max_turn) + 1):
+        tr_hashes = {_canonical_board_fingerprint(e) for e in train_entries if int(e.get("turn", 0)) == t}
+        ex_list = [e for e in exam_entries if int(e.get("turn", 0)) == t]
+        if not ex_list:
+            report[str(t)] = {"exam_entries": 0.0, "matched_exam_entries": 0.0, "collision_rate": 0.0}
+            continue
+        matched = sum(1 for e in ex_list if _canonical_board_fingerprint(e) in tr_hashes)
+        report[str(t)] = {
+            "exam_entries": float(len(ex_list)),
+            "matched_exam_entries": float(matched),
+            "collision_rate": float(matched / len(ex_list)),
+        }
+    return report
 
 
 def write_relative_curves(out: Path, ladder: Mapping[str, Any], library_paths: Sequence[Path]) -> None:
@@ -1098,6 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-turn", type=int, default=15)
     ap.add_argument("--exam-frac", type=float, default=0.2)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--preset", default=None, help="Optional TavernGym RulesConfig preset (e.g. '37.2')")
     ap.add_argument("--emit-relative-curves", default=None, help="Also write the R1-v0 bot-relative tier curves here")
     ap.add_argument("--curves-only", action="store_true", help="Skip collection; derive curves from the library in --out-dir")
     args = ap.parse_args(argv)
@@ -1118,12 +1231,16 @@ def main(argv: list[str] | None = None) -> int:
         _emit_curves(Path(args.emit_relative_curves), entries, paths, max_turn, sim_version=versions.pop())
         return 0
 
-    entries = collect_entries(args.games, args.seed_base, threads=args.threads, max_turn=args.max_turn)
+    eff_preset = assert_env_preset_supported(args.preset)
+    entries = collect_entries(
+        args.games, args.seed_base, threads=args.threads, max_turn=args.max_turn, preset=eff_preset
+    )
     train, exam = split_train_exam(entries, args.exam_frac)
     common = {
         "library": "R1-v0",
         "source": "engine_bots",
         "curve_source": None,  # entries are unscaled; scaling to a curve happens at eval time
+        "env_preset": eff_preset,
         "games": args.games,
         "seed_base": args.seed_base,
         "max_turn": args.max_turn,

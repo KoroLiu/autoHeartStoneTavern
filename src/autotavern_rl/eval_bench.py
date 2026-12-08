@@ -19,7 +19,7 @@ import taverngym
 from autotavern_rl.action_filter import F_TURN, ActionFilter
 from autotavern_rl.card_text_emb import load_or_build_card_tables
 from autotavern_rl.dashboard import push_eval_json_if_configured
-from autotavern_rl.env_runner import EnvRunner
+from autotavern_rl.env_runner import EnvRunner, assert_env_preset_supported
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
 from autotavern_rl.provenance import build_manifest
@@ -656,6 +656,7 @@ def evaluate_vs_bots(
     greedy_mode: str = "joint",
     max_wave_steps: int = 4000,
     max_consecutive_rejected: int = 10,
+    env_preset: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate greedy/stochastic policy against 7 scripted bots over `n_games` complete games.
 
@@ -665,11 +666,12 @@ def evaluate_vs_bots(
       - Rollout safety fuses matching `episode_buffer.py` (all-zero legal mask, consecutive
         rejected actions, and `max_wave_steps`) so rank-0 periodic eval can never hang DDP.
     """
+    eff_preset = assert_env_preset_supported(env_preset)
     raw_model = model.module if hasattr(model, "module") else model
     was_training = raw_model.training
     raw_model.eval()
 
-    runner = EnvRunner(n_games=n_games, seed=seed, threads=threads, controlled=(0,))
+    runner = EnvRunner(n_games=n_games, seed=seed, threads=threads, controlled=(0,), preset=eff_preset)
     env = runner.make_wave_env()
     action_filter = ActionFilter.from_model(env.n_slots, raw_model)
     slot_done = np.zeros(env.n_slots, dtype=bool)
@@ -873,6 +875,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     ap.add_argument("--bot-games", type=int, default=200)
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--env-preset", default=None, help="Optional TavernGym RulesConfig preset (e.g. '37.2')")
     ap.add_argument(
         "--compare-stochastic",
         action="store_true",
@@ -880,6 +883,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
+    eff_preset = assert_env_preset_supported(args.env_preset)
 
     device = torch.device(args.device)
     model_cfg = ModelConfig.from_yaml(args.model_cfg)
@@ -909,6 +913,7 @@ def main(argv: list[str] | None = None) -> None:
                 "bot_games": args.bot_games,
                 "tb_mode": args.tb_mode,
                 "value_readout": args.value_readout,
+                "env_preset": eff_preset,
             },
         )
     }
@@ -921,6 +926,7 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             deterministic=True,
             greedy_mode="joint",
+            env_preset=eff_preset,
         )
         if args.compare_stochastic:
             res["vs_bots_hierarchical"] = evaluate_vs_bots(
@@ -931,6 +937,7 @@ def main(argv: list[str] | None = None) -> None:
                 device=device,
                 deterministic=True,
                 greedy_mode="hierarchical",
+                env_preset=eff_preset,
             )
             res["vs_bots_stochastic"] = evaluate_vs_bots(
                 model,
@@ -939,6 +946,7 @@ def main(argv: list[str] | None = None) -> None:
                 threads=args.threads,
                 device=device,
                 deterministic=False,
+                env_preset=eff_preset,
             )
     if args.bench_root:
         out_json_path = Path(args.out_json) if args.out_json else None
