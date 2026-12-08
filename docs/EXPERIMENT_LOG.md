@@ -283,6 +283,36 @@ Archived in `results/stage2c_run1/run1_eval_summary.json`, `results/stage2c_audi
   2. **Consistent behavioral shift without scaling breakthrough**: `mix325_375` stayed lower-tier at Turn 12 across all 4 T3/T4 cells (`-0.073` to `-0.155` tier vs `ctrl325`), confirming that a 100-iter (6.55M decisions) difficulty bump on an un-scaled `text_emb=0` baseline nudges low-tier tempo rather than unlocking Tier 5–6 late-game scaling.
   3. **37.0.2 Closure Decision**: Freeze `stage2c_run1_paper18m slim_step_00000800.pt` (`2C-800`) as the canonical 37.0.2 baseline; skip high-power `SEEDSET_ACCEPT` follow-up and close 37.0.2 experimentation in favor of Stage 3 (`37.2` foundation overhaul — see `docs/PROJECT_GUIDE_ZH.md` and `docs/STAGE3_BLUEPRINT_37_2.md`).
 
+---
+
+## 9. Stage 3 (Patch 37.2) Foundation Verification & 4×RTX 4090 Benchmark (2026-12-08)
+
+All Stage 3 foundation milestones (`S3-M0`, `S3-M1a`, `S3-M1b`) were verified on both the Windows development machine and `node01` (`4 × RTX 4090 48 GB`, `main@f71a392`, `openskill 6.2.0`, `pip check` clean).
+
+### 9.1 S3-M0 (Engine 37.2) & S3-M1a (Real Card Rule-Text Embeddings)
+- **Pinned 37.2 engine**: `PrentendYan/taverngym-37.2` (MIT) @ `90ee2b55bb6c8ac8a2890316378116adac5b221d` (`N_CARDS=4288`, `OBS_FLOATS=3227`, `OBS_CARDS=124`, `N_ACTIONS=245`, `source_hash=2151d60ffc08a9a6`).
+  - Upstream Rust unit tests: **1,411 passed, 0 failed** on both machines; `test_observe_into.py`: **3 passed, 0 failed** on both.
+  - `scripts/verify_engine_37_2.py`: `PASS` on both machines (`supports_preset_37_2=true`, `observe_into` exact bit parity, Timewarp/Resilient/Mission active, Rust `LibrarySpec` `lib_errors=0`, `fallbacks=0`, single-thread vs multi-thread exact match).
+- **Offline 37.2 rule-text embeddings (`card_text_emb_37_2.npy`)**:
+  - Built with `BAAI/bge-small-en-v1.5` (`TEXT_FORMAT_VERSION="v2_rich_rule_text"`) on both Windows and `node01` (`4288 × 384`, `float32`, row 0 exact zero, **4,287/4,287 = 100.0%** real cards non-zero, `sim_catalog_sha256=310a877b292a8442a21404c004e9eda2431e61274b99a732934caf34e71eb183`, strict sibling `.manifest.json` + SHA-256 verification passed).
+- **Full unit test suite**: **416 passed, 0 failed** locally in `autoHeartStoneTavern372` (`pytest -v`).
+
+### 9.2 S3-M1b 4×RTX 4090 DDP Throughput & Precision Benchmark (`main@f71a392`)
+- **Setup**: `4 × RTX 4090 48 GB` DDP (`scripts/bench_stage3_throughput.py`), identical 18M initial weights, `preset="37.2"`, real `card_text_emb_37_2.npy`, 6 iterations per cell (2 warmup + 4 steady-state measured). All 4 cells passed the script's numerical gates (`0` NaNs, `0` fuses).
+
+| Config | 4-GPU Throughput (dec/s) | Est. dec/hr | Est. hrs / 310M Stage | Speedup vs Legacy | Peak VRAM / GPU | First-MB Max `\|ratio - 1\|` | Gate Verdict |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `legacy_fp32_wave32` (32 games, mb=512, FP32) | `3,715.9` | `13.38M` | `23.17 h` | `1.00×` | `6.28 GiB` | `9.54e-7` | PASS (strict `< 1e-4`) |
+| **`s3_tf32_fs256_mb2048` (256 games, mb=2048, FP32+TF32)** | **`11,156.1`** | **`40.16M`** | **`7.72 h`** | **`3.00×`** | **`23.64 GiB`** | **`1.43e-6`** | **PASS (strict `< 1e-4`) — LOCKED DEFAULT** |
+| `s3_bf16_fs256_mb2048` (256 games, mb=2048, BF16) | `14,317.9` | `51.54M` | `6.01 h` | `3.85×` | `13.95 GiB` | `1.89e-3` | PASS (low-prec KL gate) — Optional Fast |
+| `s3_bf16_fs512_mb4096` (512 games, mb=4096, BF16) | `13,877.7` | `49.96M` | `6.20 h` | `3.73×` | `27.34 GiB` | `2.15e-3` | PASS (eliminated: slower + 2× VRAM) |
+
+- **Locked Stage 3 Training Preset (User Decision)**:
+  - **Default**: **`s3_tf32_fs256_mb2048`** (`fixed_step`, `256 games/rank × 256 steps`, `micro_batch_size=2048`, `FP32 + TF32`) — delivers an exact **3.00×** throughput jump (`40.16M dec/hr`, ~`7.72 h` per 310M-decision stage) while maintaining strict `< 1e-4` on-policy parity (`1.43e-6`) and comfortable VRAM headroom (`23.64 GiB / 48 GiB`).
+  - **Optional Fast Preset**: `s3_bf16_fs256_mb2048` (`3.85×`, `51.54M dec/hr`, `13.95 GiB/GPU`) remains verified and available if even higher scale is needed after a short stability check.
+  - **Eliminated**: `512 games/rank` (`mb=4096`) slightly regresses throughput (`14,317.9 -> 13,877.7 dec/s`) while nearly doubling VRAM (`27.34 GiB`).
+
+
 
 
 
