@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-08（**S3-M3a 37.2 4v4 热身（5,243 万决策）+ 8 点全量冻结外考全部双端收官**！`s3_m3a_warmup_paper18m` 第 200 轮权重在 37.2 冻结考场拿下 **`T0 = 1.54/1.45`（前四 `98.0%/99.6%`）、`T1 = 1.44/1.36`、`T2 = 2.59/2.41`、`T3 = 5.01/4.62`、`T4 = 7.55/7.60`、`T5 = 7.98/7.98`、`R2 = 33.3% (PM 28.7%)`**，全 8 点 24,576 局 **0 报错 0 丢弃**；`/home` 已清出 **`679 GiB`** 空余，VPS 看板已热更适配 Stage 3。新对话直接接手：**24 轮 S3-M2 冲冠 A/B 验收 → 7 小时档 S3-M3b 主线长训（1,100 轮 / 2.88 亿决策）**）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-08（**24 轮 S3-M2 冲冠 A/B 双臂验收已收官并拍板锁定 `first_place_mild`**！从 `s3_m3a_warmup_paper18m step200` 同起点起跑，合并 `T2+T3+T4 greedy`（768 同种子对局）温和冲冠臂吃鸡率 **`+6.64%`（`p < 0.0001`）**、平均名次 **`-0.247`（显著）**、前四率反升 **`+2.73%`**；其中 `T3 greedy` 吃鸡率 **`25.8% → 36.3%`（`+10.5%`, `p = 0.001`）**、`T4 greedy` 吃鸡率 **`0.8% → 4.7%`（`p = 0.013`）**；`sample` 口径 `T2` 吃鸡率 **`+7.0%`（`p = 0.050`）** 且合并前四率降幅 `-1.04% <= 2%`。详细账本见 `docs/EXPERIMENT_LOG.md` §9.5 与 `results/s3_m2_ab24/s3_m2_ab24_summary.json`。下一步直接启动：**9 小时档 S3-M3b 正式第 1 阶段主线长训（1,300 轮 / 3.41 亿决策，超原论文单阶段 3.1 亿）→ Plan B 4 卡多点外考**）。
 > **新对话冷启动必读顺序**：① 本文件 `docs/HANDOFF.md` → ② `AGENTS.md` → ③ `docs/PROJECT_GUIDE_ZH.md`（全白话全景与反思） → ④ `docs/STAGE3_BLUEPRINT_37_2.md`（37.2 五大底座蓝图）。
 
 ---
@@ -16,7 +16,7 @@
 | Stage 2B | `fp32_eager` 锁定 + PFSP `2/4/2/0` + KL Anchor 主线 800 轮（5,240 万决策）+ 6 组 small 消融 + 2 组 18M 因果对照 | 已完成并双盲复盘（`docs/EXPERIMENT_LOG.md` §6～§7、§8.3，`docs/audits/2026-12-07_cross_model_stage2b_controls.md`） |
 | **Stage 2C** | 校准训练库（`R2C`：`stats` 往返 + 策略轨迹补强）+ `2/2/1/3` 自适应难度控制器 + 800 轮（5,240 万决策） | **已完成并冻结为 37.0.2 官方基线**（`stage2c_run1_paper18m slim_step_00000800.pt`：R1 T3 `2.35/2.23`、T4 `5.25/5.09`、R2 Decision `37.46%`、R3 `+16.01`） |
 | Stage 2D | 机制 A（禁立即撤销 Move，128 对离线诊断证伪跳过）；机制 B（`75% T3.25 + 25% T3.75` vs `100% T3.25` 双臂 100 轮，三方同种子外考 + 双盲复盘确认无显著增益，仅轻度压低酒馆等级） | **已完成并正式收官 37.0.2**（`results/stage2d_mB/stage2d_mB_summary.json`、`docs/audits/2026-12-07_cross_model_stage2d_mB.md`、`docs/EXPERIMENT_LOG.md` §8.4～§8.5） |
-| **Stage 3（当前焦点）** | **全面转向 Patch 37.2（Season 15）与五块底层底座重建**：① 接入社区 MIT 开源 `PrentendYan/taverngym-37.2`（含 Rust 原生对手库 `LibrarySpec`）；② 打开真实卡牌规则文本向量 `card_text_emb.npy`（彻底告别全 0 文盲）；③ 论文级固定步长大并发（`256 局/卡 × 256 步`）+ 大 `micro_batch=2048` + `TF32/BF16` 压测，把 4 × 48GB 4090 吞吐放大 3～3.85 倍；④ 引入原论文 `TA-3` 思路的 `first-place goal` 冲冠奖励动力学；⑤ 构建合规高质量 37.2 对手库 | **S3-M0 / S3-M1a / S3-M1b / S3-M2 底座 / S3-M3a 热身全部双端收官**（PR #41～#47，`s3_m3a_warmup_paper18m slim_step_00000200.pt` 已成 37.2 起跑基线）；**下一步：24 轮冲冠 A/B 验收 → 7 小时档 S3-M3b（2.88 亿决策）长训** |
+| **Stage 3（当前焦点）** | **全面转向 Patch 37.2（Season 15）与五块底层底座重建**：① 接入社区 MIT 开源 `PrentendYan/taverngym-37.2`（含 Rust 原生对手库 `LibrarySpec`）；② 打开真实卡牌规则文本向量 `card_text_emb.npy`（彻底告别全 0 文盲）；③ 论文级固定步长大并发（`256 局/卡 × 256 步`）+ 大 `micro_batch=2048` + `TF32/BF16` 压测，把 4 × 48GB 4090 吞吐放大 3～3.85 倍；④ 引入原论文 `TA-3` 思路的 `first-place goal` 冲冠奖励动力学；⑤ 构建合规高质量 37.2 对手库 | **S3-M0 / S3-M1a / S3-M1b / S3-M2 底座与 24 轮冲冠 A/B 验收 / S3-M3a 热身全部收官**（`first_place_mild` 在 `T2+T3+T4 greedy` 768 局吃鸡率 `+6.64%` `p<0.0001` 正式锁档，PR #49 单卡耗时监控与零拷贝已合入）；**当前推进：9 小时档 S3-M3b（1,300 轮 / 3.41 亿决策）正式第 1 阶段主线长训** |
 
 ---
 
@@ -87,15 +87,16 @@
 
 ---
 
-## 6. 新对话第一步（验收 24 轮冲冠 A/B → 起跑 7 小时档 S3-M3b 长训）
+## 6. 新对话第一步（验收 9 小时档 S3-M3b 正式第 1 阶段长训 → Plan B 多点外考与对手库迭代）
 
 - **已完成（无需返工）**：
   - ✅ **S3-M0 / S3-M1a / S3-M1b / S3-M2 底座**（PR #41～#46）：37.2 引擎、真卡牌向量、固定步长锁档、Rust 原生 37.2 对手库与冻结考场、冲冠残局奖励全套已在双端验绿。
-  - ✅ **S3-M3a 热身与 8 点外考 + 看板 37.2 升级**（PR #47，VPS 看板已热更）：`s3_m3a_warmup_paper18m` 200 轮（5,243 万决策）产出扎实热身起跑权重 `slim_step_00000200.pt`（`T0=1.54/1.45`、`T2=2.59/2.41`、`T3=5.01/4.62`、`T4=7.55/7.60`、`R2=33.3%`，但第 12 回合仅 `2.36` 本，正待高阶库与冲冠奖励打破低本瓶颈）。
-- **新对话立刻推进**：
-  1. **验收 24 轮 S3-M2 冲冠 A/B（从 `s3_m3a_warmup_paper18m/checkpoints/slim_step_00000200.pt` 起跑）**：
-     - 两臂配置：`configs/ppo_stage3_m2_ab_linear.yaml` vs `configs/ppo_stage3_m2_ab_firstplace.yaml`（24 轮 ≈ 630 万决策 / 约 9 分钟每臂），按 Plan B 双卡并行考终局 `slim_step_00000024.pt`（全量 `T0～T5` + `sample,greedy` + `R2`，`--r1-chunk 128`）；
-     - 核对 `T2/T3/T4` 吃鸡率、前四率与第 10～12 回合平均酒馆等级，拍板 `first_place_mild` vs `linear`。
-  2. **启动 7 小时档 S3-M3b 主线长训（1,100 轮 / 2.88 亿决策）**：
-     - 使用 `configs/ppo_stage3_main_paper18m.yaml --init-from $AUTOTAVERN_ROOT/runs/s3_m3a_warmup_paper18m/checkpoints/slim_step_00000200.pt`（如 A/B 偏向线性则把 `placement_reward.scheme` 切回 `linear`）；
-     - 跑完后按 **Plan B** 4 卡分片追考过程点 + 终点全量考；并从中期/终局 37.2 强权重采样策略轨迹升级下一轮训练库、冻结 37.2 `R3` 参照考官池。
+  - ✅ **S3-M3a 热身与 8 点外考 + 看板 37.2 升级 + 单卡拖尾监控**（PR #47～#49）：`s3_m3a_warmup_paper18m` 200 轮（5,243 万决策）产出扎实热身起跑权重 `slim_step_00000200.pt`，PR #49 补齐每卡分阶段耗时监控与零拷贝 `keep_idx`。
+  - ✅ **24 轮 S3-M2 冲冠 A/B 双臂验收**（`results/s3_m2_ab24/s3_m2_ab24_summary.json`、`docs/EXPERIMENT_LOG.md` §9.5）：严格单变量配对证实 **`first_place_mild`** 在 `T2+T3+T4 greedy`（768 局）吃鸡率 `+6.64%`（`p < 0.0001`）、平均名次 `-0.247`、前四率 `+2.73%`，且训练更稳（`EV = 0.782` vs `0.725`）；但 24 轮短训酒馆等级仍停在 `~2.3` 本，正式锁定 `first_place_mild` 进入 9 小时档长训。
+- **当前推进 / 下一步**：
+  1. **运行 9 小时档 S3-M3b 正式第 1 阶段长训（`s3_m3b_main_paper18m`，1,300 轮 / 3.41 亿决策，约 8.8 小时）**：
+     - 直接使用 `configs/ppo_stage3_main_paper18m.yaml`（已锁定 `first_place_mild`、`10M → 25M` 退火、`lr_decay_start_iter=900`、`keep_slim=28`，`--init-from $AUTOTAVERN_ROOT/runs/s3_m3a_warmup_paper18m/checkpoints/slim_step_00000200.pt`），每 50 轮留存 1 个 slim 权重（共 26 个里程碑 `step 50..1300`）。
+  2. **跑完后按 Plan B 4 卡分片外考 + 第 2 阶段对手库升级**：
+     - 过程曲线点（`step 200, 400, 600, 800, 1000, 1200`）用 4 卡分片 + `T0,T2,T3,T4 --decoding sample --r1-chunk 128` 极速画成长曲线（约 20～25 分钟）；
+     - 终局 `step 1300`（及曲线峰值候选点）单独跑全量 `T0～T5` + `sample,greedy` + `R2`；
+     - 重点复核 `T3/T4/T5` 突破幅度与第 10～12 回合酒馆等级是否跃升到 4～6 本，再采样强策略轨迹升级下一阶段 37.2 对手库、冻结 37.2 `R3` 参照池，接力第二晚 9 小时 Phase 2 滚雪球长训。
