@@ -1,9 +1,9 @@
-# Stage 3 / S3-M3b Main Training Config (Patch 37.2, 18M paper model, 4 x RTX 4090 48GB)
+# Stage 3 / S3-M3b Main Training Config (Patch 37.2, 18M paper model, 4 x RTX 4090 48GB, ~7h budget)
 # IMPORTANT: MUST start from a warmed-up 37.2 checkpoint via `--init-from <s3_m3a_warmup_ckpt>`!
 # Do NOT launch from random weights directly into 1v7 T1.5/T2.5/T3.25 (S3-M2 trial proved random init
 # finishes 8th 99.9% of games -> zero reward variance). Run `ppo_stage3_m3a_warmup_paper18m.yaml` first.
 # Locked S3-M1b throughput profile: TF32, 256 games/rank x 256 steps, micro_batch=2048 (~262k dec/iter, ~42M dec/hr).
-# 600 iters ~= 157M decisions (~3.7h); scale total_iterations=1200 for ~314M decisions (~7.5h).
+# 1100 iters = 288.4M decisions (~6.9h at 42M dec/hr / ~7.2h at 40M dec/hr), emitting slim milestones every 50 iters.
 # Pass `--init-from <s3_m3a_ckpt>`, `--library` (`s3_train_37_2.jsonl.gz`),
 # `--curves` (`curves_37_2_bot_relative.json`), and `--text-emb-cache` (`card_text_emb_37_2.npy`) via CLI.
 seed: 42
@@ -12,9 +12,9 @@ n_games_per_rank: 256
 threads_per_rank: 16
 target_decisions_per_iter: 262144
 max_aligned_decisions_per_iter: 262144
-total_iterations: 600
+total_iterations: 1100
 turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
-dashboard_every_iters: 5
+dashboard_every_iters: 10
 
 env_preset: "37.2"
 rollout_mode: "fixed_step"
@@ -34,7 +34,7 @@ aux_coef: 0.1
 lr: 1.5e-4
 lr_warmup_iters: 10
 lr_warmup_start: 3.0e-5
-lr_decay_start_iter: 400
+lr_decay_start_iter: 750
 lr_min: 5.0e-5
 grad_norm_clip: 0.5
 minibatch_size: 32768
@@ -61,16 +61,17 @@ rust_library:
   extras: true
   fail_on_dropped: true
 
-# Hold linear warmup through first 40M decisions (~150 iters), then ramp smoothly to first_place_mild over 25M decisions
+# Hold linear adaptation for first 20M decisions (~76 iters) from S3-M3a warmup, then ramp smoothly to first_place_mild
+# over 25M decisions (switch scheme to `linear` if the 24-iter S3-M2 A/B favors linear).
 placement_reward:
   scheme: "first_place_mild"
-  start_decisions: 40000000
-  end_decisions: 65000000
+  start_decisions: 20000000
+  end_decisions: 45000000
   standardize: true
 
-checkpoint_every_iters: 25
-slim_every_iters: 25
-keep_slim: 12
+checkpoint_every_iters: 50
+slim_every_iters: 50
+keep_slim: 24
 keep_full_checkpoints: 2
 eval_every_iters: 0
 diag_sample_frac: 0.05
@@ -82,7 +83,7 @@ max_runs_gb: 15.0
 min_partition_free_gb: 20.0
 
 task_brief:
-  tag: "主线长训 · S3-M3b (37.2)"
-  what: "从 S3-M3a 热身权重起跑的 37.2 补丁 18M 大模型 4 卡高吞吐主线长训（约 1.57 亿决策），开启真实卡牌规则文本向量、Rust 原生多层对手库，并平滑退火到冲冠奖励。"
-  why: "在具备基本功的热身权重上接入高阶 37.2 对手库与冲冠残局动力学，拉升后期升五六本做大阵容与吃鸡上限。"
-  watch: "重点看「冻结 R1-37.2 T3 / T4 / T5 多点折线名次与吃鸡率」「后期平均酒馆等级」「v_vs_aux_reward_mae 与 rust_lib_errors == 0」。"
+  tag: "主线长训 · S3-M3b (37.2 · 7小时档)"
+  what: "从 S3-M3a 热身权重起跑的 37.2 补丁 18M 大模型 4 卡高吞吐长训（1,100 轮约 2.88 亿决策 / 约 7 小时），开启真实卡牌规则文本向量、Rust 原生多层对手库与冲冠残局奖励。"
+  why: "打破热身阶段停留在 2.36 本的低本瓶颈，在充足训练规模下向 T3/T4/T5 强敌与 5 到 6 本后期大阵容发起总攻。"
+  watch: "重点看「冻结 R1-37.2 T3 / T4 / T5 多点折线名次与吃鸡率」「第 10 到 12 回合平均酒馆等级抬升」「v_vs_aux_reward_mae 与 rust_lib_errors == 0」。"

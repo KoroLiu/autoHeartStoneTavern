@@ -1,15 +1,16 @@
-# Stage 3 / S3-M2 First-Place Reward A/B — Treatment Arm (`first_place_mild` annealed 0 -> 1M decisions)
+# Stage 3 / S3-M2 First-Place Reward A/B — Treatment Arm (`first_place_mild` annealed 0 -> 1.5M decisions)
 # Uses the S3-M1b locked 4x4090 preset: TF32, 256 games/rank x 256 steps, micro_batch=2048 (~262k dec/iter).
-# 8 iterations ~= 2.1M decisions (~3 min on 4x4090). Pass `--library`, `--curves`, `--text-emb-cache`, `--init-from` via CLI.
+# 24 iterations ~= 6.3M decisions (~9 min on 4x4090; 6 iters smooth anneal + 18 full iters at alpha=1.0).
+# MUST initialize from warmed-up S3-M3a `slim_step_00000200.pt` via `--init-from`.
 seed: 42
 mode: "bots"
 n_games_per_rank: 256
 threads_per_rank: 16
 target_decisions_per_iter: 262144
 max_aligned_decisions_per_iter: 262144
-total_iterations: 8
+total_iterations: 24
 turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
-dashboard_every_iters: 2
+dashboard_every_iters: 3
 
 env_preset: "37.2"
 rollout_mode: "fixed_step"
@@ -55,11 +56,11 @@ rust_library:
 placement_reward:
   scheme: "first_place_mild"
   start_decisions: 0
-  end_decisions: 1000000
+  end_decisions: 1500000
   standardize: true
 
-checkpoint_every_iters: 4
-slim_every_iters: 4
+checkpoint_every_iters: 12
+slim_every_iters: 12
 keep_slim: 4
 keep_full_checkpoints: 2
 eval_every_iters: 0
@@ -72,7 +73,7 @@ max_runs_gb: 15.0
 min_partition_free_gb: 20.0
 
 task_brief:
-  tag: "实验组 · S3-M2 冲冠奖励 A/B"
-  what: "37.2 引擎 4 卡固定步长短训实验组（约 210 万决策），在 Rust 原生 T2/T3 混合对手库下将终局奖励平滑退火至温和冲冠档（盈亏比约 2.3 : 1）。"
-  why: "验证零均值等标准差冲冠奖励在固定步长截断下是否能拉升吃鸡意愿与后期升本，同时避免价值头失真和暴毙掉前四。"
-  watch: "重点看「冻结 R1-37.2 外考 Top1 是否显著高于线性对照组、Top4 降幅 <= 2%」「v_vs_aux_reward_mae 是否收敛」。"
+  tag: "实验组 · S3-M2 24轮冲冠 A/B"
+  what: "从 S3-M3a 第 200 轮热身权重起跑的 37.2 冲冠实验组（24 轮约 630 万决策），在 Rust 原生 T2/T3 混合对手库下将终局奖励在前 150 万步平滑退火至温和冲冠档（盈亏比约 2.3 : 1），后 18 轮满额运行。"
+  why: "在已站稳 T2/T3 的热身起点上检验冲冠奖励能否打破低本滞留（2.36 本）、真正拉升吃鸡率且不伤前四率。"
+  watch: "重点看「冻结 R1-37.2 T2/T3/T4 Top1 吃鸡率是否高于线性臂且 Top4 降幅 <= 2%」「后期酒馆等级是否抬升」「v_vs_aux_reward_mae 是否收敛」。"

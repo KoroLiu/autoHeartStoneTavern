@@ -320,6 +320,28 @@ All Stage 3 foundation milestones (`S3-M0`, `S3-M1a`, `S3-M1b`) were verified on
   - **Critical Curriculum Finding (Cold-Start Reward Starvation)**: Dropping a randomly initialized 18M policy directly into `1v7` against `T2/T3` Rust opponents yields `avg_placement = 7.998 ～ 7.999` (`99.9%` 8th place, `top1 = 0%`, `top4 = 0%`) across all 8 iterations (`explained_variance = -0.12 ～ -3.22`, `placement_acc = 99.9%` by predicting 8th place constantly; frozen exam `T1..T5 = 8.000`, `T0 = 7.980` vs `7.996`, `R2 decision = 17.55%` vs `17.66%`).
   - **Action Taken**: Split Stage 3 training into **S3-M3a** (multi-seat `fixed_step` `mode="mixed"` 4v4 warmup for `~52.4M` decisions, `configs/ppo_stage3_m3a_warmup_paper18m.yaml`, giving immediate 1–8 placement spread from iteration 1 as proven in `paper18m_stage1`) → **S3-M2 First-Place A/B Verification** initialized from the warmed-up `S3-M3a` checkpoint → **S3-M3b** main Rust-library training (`configs/ppo_stage3_main_paper18m.yaml --init-from <s3_m3a_ckpt>`).
 
+### 9.4 S3-M3a 37.2 4v4 Fixed-Step Warmup (`s3_m3a_warmup_paper18m`, `main@406ac66`, 2026-12-08)
+- **Setup**: `4 × RTX 4090`, `preset="37.2"`, real `card_text_emb_37_2.npy` (`4,287/4,287`), `mode="mixed"` (`4v4`), `rollout_mode="fixed_step"`, `128 games/rank × 256 steps`, `200` iters = `52,428,800` decisions (`0` NaNs, `0` KL aborts).
+- **Training Trajectory**: `avg_placement` (4 learner seats vs 4 bots; theoretical sweep floor = `2.500`) improved monotonically from `6.521` (iter 1) → `5.809` (iter 25) → `4.851` (iter 50) → `3.539` (iter 75) → `3.278` (iter 100) → `2.998` (iter 125) → `2.800` (iter 150) → **`2.757`** (iter 200; `Top4 = 88.26%`, `Top1 = 23.89%` = 95.6% combined learner table wins, `EV = +0.743`, `entropy = 1.381`, `kl = 0.0018`).
+- **Frozen 37.2 Evaluation Suite (`SEEDSET_ACCEPT`, `n=256`/tier × `sample/greedy` = `24,576` exam games + `2,304` R2 tasks across 8 milestones; `rust_lib_errors = 0`, `dropped_trinkets = 0`, `dropped_secrets = 0`, `r2_fallback = 0`)**:
+
+| Step | Decisions | `T0` (s / g) | `T1` (s / g) | `T2` (s / g) | `T3` (s / g) | `T4` (s / g) | `T5` (s / g) | `T2` Top1 / Top4 (s) | `T3` Top1 / Top4 (s) | `R2` Dec (`PM` / `VR`) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `25` | `6.55M` | `6.35 / 5.82` | `6.86 / 6.49` | `7.70 / 7.50` | `7.91 / 7.91` | `8.00 / 7.99` | `8.00 / 8.00` | `0.0% / 0.0%` | `0.0% / 0.4%` | `31.6%` (`33.8%` / `31.6%`) |
+| `50` | `13.11M` | `4.67 / 4.02` | `5.05 / 4.65` | `6.75 / 5.98` | `7.80 / 7.58` | `7.98 / 7.94` | `8.00 / 8.00` | `1.2% / 10.2%` | `0.0% / 0.4%` | `33.9%` (`23.8%` / `36.2%`) |
+| `75` | `19.66M` | `2.80 / 2.65` | `2.86 / 2.48` | `4.71 / 4.50` | `6.93 / 6.86` | `7.93 / 7.96` | `8.00 / 8.00` | `17.2% / 47.7%` | `3.9% / 12.5%` | `31.6%` (`13.8%` / `34.9%`) |
+| `100` | `26.21M` | `2.14 / 1.83` | `1.84 / 1.86` | `3.64 / 3.15` | `6.36 / 5.73` | `7.92 / 7.69` | `7.99 / 7.99` | `30.9% / 66.0%` | `9.8% / 21.5%` | `31.6%` (`23.8%` / `32.9%`) |
+| `125` | `32.77M` | `1.99 / 1.66` | `1.96 / 1.60` | `3.12 / 2.81` | `5.56 / 5.25` | `7.71 / 7.74` | `7.98 / 8.00` | `43.0% / 71.1%` | `17.6% / 31.6%` | `32.9%` (`28.7%` / `34.2%`) |
+| `150` | `39.32M` | `1.75 / 1.62` | `1.62 / 1.55` | `3.05 / 2.60` | `5.45 / 5.18` | `7.75 / 7.68` | `7.97 / 7.98` | `44.5% / 74.6%` | `19.9% / 33.2%` | `33.9%` (`32.5%` / `34.2%`) |
+| `175` | `45.88M` | `1.67 / 1.57` | `1.53 / 1.47` | `2.93 / 2.49` | `5.16 / 5.24` | `7.60 / 7.49` | `7.97 / 7.98` | `43.8% / 75.8%` | `23.4% / 38.7%` | `32.0%` (`30.0%` / `32.2%`) |
+| **`200`** | **`52.43M`** | **`1.54 / 1.45`** | **`1.44 / 1.36`** | **`2.59 / 2.41`** | **`5.01 / 4.62`** | **`7.55 / 7.60`** | **`7.98 / 7.98`** | **`50.4% / 82.8%`** | **`24.6% / 38.3%`** | **`33.3%` (`28.7%` / `34.2%`)** |
+
+- **Key Takeaways**:
+  1. At `step 200` (`52.4M` decisions), `T0 = 1.54 / 1.45` (`Top4 = 98.0% / 99.6%`, `Top1 = 60.2% / 68.8%`) beats 37.0.2 `paper18m_stage1` (`80.4M` decisions, `T0 = 1.77`, `Top4 = 96.5%`) with 35% fewer samples.
+  2. Turn diagnostics at iter 200 show tight low-tier economy (`Turn 12 stats = 742.6`, `unspent_gold = 0.44`) but low Tavern Tier (`Turn 10 tier = 2.16`, `Turn 12 tier = 2.36`), explaining `T4 = 7.55` / `T5 = 7.98` and confirming why S3-M2 A/B + S3-M3b (`Rust LibrarySpec` + `first-place goal`) are needed next.
+  3. `slim_step_00000200.pt` sits right at the center of the `50% T2 + 50% T3` placement distribution (`avg ~3.8`, `Top1 ~37%`, `Top4 ~60%`), providing ideal signal for the 24-iter S3-M2 A/B and the ~7h (`1,100`-iter / `288.4M`-decision) S3-M3b main run.
+
+
 
 
 

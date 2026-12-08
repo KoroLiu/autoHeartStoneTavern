@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-08（**S3-M2 双端实机工程验收全绿 + S3-M3a 多席固定步长热身与看板 37.2 升级完成**：`node01` 已建好 37.2 正式训练库（1,600 种子 / 144,662 条）与冻结考场库（400 种子 / 36,011 条，`T1～T5` 零报错），4 × 4090 开 Rust `LibrarySpec` 实测吞吐 **`11,503～12,376 决策/秒`**（零掉速）、`rust_lib_errors = 0`、首小批误差 `<= 9.54e-7`；同时实证发现随机初启不可直接 1v7 进 `T2/T3`（99.9% 速八无回报方差），已扩展 `FixedStepRolloutCollector` 支持多席 `mixed`/`selfplay` 并配好 **S3-M3a（4v4 固定步长热身，5,240 万决策）** 配置及 VPS 看板 37.2 适配）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-08（**S3-M3a 37.2 4v4 热身（5,243 万决策）+ 8 点全量冻结外考全部双端收官**！`s3_m3a_warmup_paper18m` 第 200 轮权重在 37.2 冻结考场拿下 **`T0 = 1.54/1.45`（前四 `98.0%/99.6%`）、`T1 = 1.44/1.36`、`T2 = 2.59/2.41`、`T3 = 5.01/4.62`、`T4 = 7.55/7.60`、`T5 = 7.98/7.98`、`R2 = 33.3% (PM 28.7%)`**，全 8 点 24,576 局 **0 报错 0 丢弃**；`/home` 已清出 **`679 GiB`** 空余，VPS 看板已热更适配 Stage 3。新对话直接接手：**24 轮 S3-M2 冲冠 A/B 验收 → 7 小时档 S3-M3b 主线长训（1,100 轮 / 2.88 亿决策）**）。
 > **新对话冷启动必读顺序**：① 本文件 `docs/HANDOFF.md` → ② `AGENTS.md` → ③ `docs/PROJECT_GUIDE_ZH.md`（全白话全景与反思） → ④ `docs/STAGE3_BLUEPRINT_37_2.md`（37.2 五大底座蓝图）。
 
 ---
@@ -16,7 +16,7 @@
 | Stage 2B | `fp32_eager` 锁定 + PFSP `2/4/2/0` + KL Anchor 主线 800 轮（5,240 万决策）+ 6 组 small 消融 + 2 组 18M 因果对照 | 已完成并双盲复盘（`docs/EXPERIMENT_LOG.md` §6～§7、§8.3，`docs/audits/2026-12-07_cross_model_stage2b_controls.md`） |
 | **Stage 2C** | 校准训练库（`R2C`：`stats` 往返 + 策略轨迹补强）+ `2/2/1/3` 自适应难度控制器 + 800 轮（5,240 万决策） | **已完成并冻结为 37.0.2 官方基线**（`stage2c_run1_paper18m slim_step_00000800.pt`：R1 T3 `2.35/2.23`、T4 `5.25/5.09`、R2 Decision `37.46%`、R3 `+16.01`） |
 | Stage 2D | 机制 A（禁立即撤销 Move，128 对离线诊断证伪跳过）；机制 B（`75% T3.25 + 25% T3.75` vs `100% T3.25` 双臂 100 轮，三方同种子外考 + 双盲复盘确认无显著增益，仅轻度压低酒馆等级） | **已完成并正式收官 37.0.2**（`results/stage2d_mB/stage2d_mB_summary.json`、`docs/audits/2026-12-07_cross_model_stage2d_mB.md`、`docs/EXPERIMENT_LOG.md` §8.4～§8.5） |
-| **Stage 3（当前焦点）** | **全面转向 Patch 37.2（Season 15）与五块底层底座重建**：① 接入社区 MIT 开源 `PrentendYan/taverngym-37.2`（含 Rust 原生对手库 `LibrarySpec`）；② 打开真实卡牌规则文本向量 `card_text_emb.npy`（彻底告别全 0 文盲）；③ 论文级固定步长大并发（`256 局/卡 × 256 步`）+ 大 `micro_batch=2048` + `TF32/BF16` 压测，把 4 × 48GB 4090 吞吐放大 3～3.85 倍；④ 引入原论文 `TA-3` 思路的 `first-place goal` 冲冠奖励动力学；⑤ 构建合规高质量 37.2 对手库 | **S3-M0 / S3-M1a / S3-M1b 全部双端完成**（PR #41～#44）；**S3-M2 本地开发与跨模型审阅全部完成**（待 `node01` 建库、吞吐复测与 200 万决策冲冠奖励 A/B 验收后启动 **S3-M3**） |
+| **Stage 3（当前焦点）** | **全面转向 Patch 37.2（Season 15）与五块底层底座重建**：① 接入社区 MIT 开源 `PrentendYan/taverngym-37.2`（含 Rust 原生对手库 `LibrarySpec`）；② 打开真实卡牌规则文本向量 `card_text_emb.npy`（彻底告别全 0 文盲）；③ 论文级固定步长大并发（`256 局/卡 × 256 步`）+ 大 `micro_batch=2048` + `TF32/BF16` 压测，把 4 × 48GB 4090 吞吐放大 3～3.85 倍；④ 引入原论文 `TA-3` 思路的 `first-place goal` 冲冠奖励动力学；⑤ 构建合规高质量 37.2 对手库 | **S3-M0 / S3-M1a / S3-M1b / S3-M2 底座 / S3-M3a 热身全部双端收官**（PR #41～#47，`s3_m3a_warmup_paper18m slim_step_00000200.pt` 已成 37.2 起跑基线）；**下一步：24 轮冲冠 A/B 验收 → 7 小时档 S3-M3b（2.88 亿决策）长训** |
 
 ---
 
@@ -50,7 +50,7 @@
 
 ### 本机（Windows）
 - 独立双 conda 环境：`autoHeartStoneTavern`（冻结的 37.0.2 环境）与 **`autoHeartStoneTavern372`**（Stage 3 新 37.2 引擎环境，`N_CARDS=4288`、`source_hash=2151d60ffc08a9a6`）。
-- 全仓测试：`PYTHONPATH=<repo>/src`，`AUTOTAVERN_BENCH_ROOT=<AutoTavern 仓库>/tavernbench`，`pytest -v`（当前 37.2 环境 **428 passed, 0 failed**，37.0.2 环境向后兼容全绿）。
+- 全仓测试：`PYTHONPATH=<repo>/src`，`AUTOTAVERN_BENCH_ROOT=<AutoTavern 仓库>/tavernbench`，`pytest -v`（当前 37.2 环境 **432 passed, 0 failed**，37.0.2 环境向后兼容全绿）。
 - 37.2 一键体检：`python scripts/verify_engine_37_2.py`（核验 `preset="37.2"`、时空扭曲、`Resilient`/`Mission`、`observe_into` 逐位一致、Rust 原生 `LibrarySpec` 零报错且多线程一致）。
 - 37.2 卡牌规则文本向量构建：`python scripts/build_card_text_emb.py --out <data-root>/stage3/card_text_emb_37_2.npy`（默认 `BAAI/bge-small-en-v1.5`，实测 `4288 × 384`，`4287/4287` 100% 覆盖，`sha256=74890263e820c79a0f59b8ce1c77fc34fdc30670c4df1ca6466b4de97156646d`，`sim_catalog_sha256=310a877b292a8442a21404c004e9eda2431e61274b99a732934caf34e71eb183`；下载遇 `hf-xet` 代理报错时加 `HF_HUB_DISABLE_XET=1`）。
 - 本机大数据归档根目录（不进 Git）：由环境变量 `AUTOTAVERN_LOCAL_DATA_ROOT` 指定。
@@ -59,8 +59,10 @@
 - 仓库与数据在 `$HOME/autoHeartStoneTavern/`（通过 `$AUTOTAVERN_ROOT/env_node01.sh` 加载）；直连 GitHub 易超时，拉代码走 `https://ghfast.top/https://github.com/KoroLiu/autoHeartStoneTavern`。
 - 独立 37.2 环境：`$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern372`（已独立装好 `taverngym-37.2`、`torch 2.9.1+cu128`、`sentence-transformers 6.3.0`、`openskill 6.2.0`，`pip check` 全绿；旧 37.0.2 环境保留冻结）。
 - 37.2 真实卡牌规则文本向量：`$AUTOTAVERN_ROOT/data/card_text_emb_37_2.npy`（含同名 `.manifest.json`，`4288 × 384`，`4,287/4,287` 100% 覆盖，已与引擎目录哈希和 SHA-256 严格验过）。
-- 用卡纪律与空间：单用户最多同时占 4 张；严格遵守 `--wait-idle` 等空闲卡与副任务自动礼让；`/data` 为他人分区无写权限，`/home` 清理缓存后可用约 `28 GiB`（高于 `20 GiB` 训练启动门槛），`runs/` 上限 15 GB，大权重靠 VPS 与 GitHub Releases 留存。
-- 37.0.2 冻结基线权重：`runs/stage2c_run1_paper18m/checkpoints/slim_step_00000800.pt`（VPS 已备份）。
+- 用卡纪律与空间：单用户最多同时占 4 张；严格遵守 `--wait-idle` 等空闲卡与副任务自动礼让；清理废弃归档后 `/home` 实测可用 **`679 GiB`**（空间充裕），`runs/` 上限 15 GB，大权重靠 VPS 与 GitHub Releases 留存。
+- **37.2 正式对手库与考场库**：`$AUTOTAVERN_ROOT/data/stage3_lib_37_2/`（`s3_train_37_2.jsonl.gz` 1,600 种子 144,662 条、`s3_exam_37_2.jsonl.gz` 400 种子 36,011 条、`curves_37_2_bot_relative.json`，`T1～T5` Rust 零报错验绿）。
+- **37.2 热身起跑权重（S3-M3a 冠军）**：`$AUTOTAVERN_ROOT/runs/s3_m3a_warmup_paper18m/checkpoints/slim_step_00000200.pt`（5,243 万决策，`T0=1.54/1.45`、`T2=2.59/2.41`、`T3=5.01/4.62`、`T4=7.55/7.60`、`R2=33.3%`）。
+- 37.0.2 冻结基线权重：`runs/stage2c_run1_paper18m/checkpoints/slim_step_00000800.pt`（VPS 已备份；旧 37.0.2 conda 环境已从 `node01` 退役删除）。
 
 ### VPS（只读监控与数据中转）
 - 通过 `ssh autotavern-vps`（2222 端口）或 `python scripts/pull_vps_data.py`（读取 gitignored `.env.vps.local`）增量拉取遥测与评测明细。
@@ -78,21 +80,22 @@
 7. **S3-M2 37.2 对手库与考场关键实证结论（`docs/audits/2026-12-08_cross_model_s3_m2_design.md`）**：
    - `taverngym-37.2` 新卡编码为 `PREVIEW_001..PREVIEW_304`（无 `BG37_*`），202 局本地 37.2 Firestone 实战回放随从直接命中率仅 `69.4%`（整盘无损仅 `40/202`），且 `curves_37.2.json` 各分段曲线非单调并高于引擎机器人 5～15 倍。因此 **严禁**把 Firestone 回放强行转成模拟库或用 `curves_37.2.json` 直接做 T1～T4 标尺；S3-M2 统一用引擎原生 `preset="37.2"` 轨迹建库，并锚定严格单调的 5 档阶梯（`T1..T5 = 1.0, 1.5, 2.25, 3.375, 5.0625`，`T5` 仅作考场天花板，训练档位上限硬锁 `<= 3.5`），Firestone 37.2 统计仅作外部只读诊断参照。
    - Rust `LibrarySpec` 的回合随机种子只依赖 `(game_idx * 1_000_003 + episode_index) mod 2^64`，不依赖 `Game.seed`：`eval_r1` 已在 `_seeded_env` 中用反算 `Episode.index` 锁死分片逐位一致，`FixedStepRolloutCollector._reset_game` 也已推进 `Episode.index` 防止同一环境槽位重采样旧对手。
+8. **Stage 3 外考提速永久规范（Plan B，2026-12-08 Koro 拍板）**：
+   - **禁止再用单卡 `chunk=64` 串行全量考全部过程点**（8 点单卡耗 3.5 小时太慢）。
+   - **过程曲线点**一律用 **4 卡分片并行**（`--shard-total 4 --shard-index 0..3`）+ **精简档位**（`--r1-tiers T0,T2,T3,T4 --decoding sample --r1-chunk 128`），把多点曲线外考压到 **15～25 分钟**；
+   - **终局/冠军候选存档**再单独考全量 `T0,T1,T2,T3,T4,T5` + `--decoding sample,greedy --r1-chunk 128`（+ `R2`）留作正式成绩单。
 
 ---
 
-## 6. 新对话第一步（`node01` 验完 S3-M2，随即进入 S3-M3）
+## 6. 新对话第一步（验收 24 轮冲冠 A/B → 起跑 7 小时档 S3-M3b 长训）
 
 - **已完成（无需返工）**：
-  - ✅ **S3-M0（37.2 引擎接入与双端核验）**：固定 `PrentendYan/taverngym-37.2 @ 90ee2b55bb6c8ac8a2890316378116adac5b221d`，`preset="37.2"`、时空扭曲、`Resilient`/`Mission`、`observe_into` 与 Rust 原生 `LibrarySpec` 均已双端验绿（PR #41）。
-  - ✅ **S3-M1a（真实卡牌识字与防退化硬门禁）**：`card_text_emb_37_2.npy`（`4288 × 384`，100% 覆盖）已在双端生成并配齐启动强校验 + DDP 协调报错（PR #42）。
-  - ✅ **S3-M1b（固定步长高并发底座与 4×4090 锁档）**：`FixedStepRolloutCollector` + `env_preset="37.2"` + 压测脚本落地（PR #43），`node01` 4 × 4090 实测完成并锁定默认档 **`TF32 · 256 局/卡 × 256 步 · 微批 2048`**（`3.00×`、`4,016 万决策每小时`）。
-  - ✅ **S3-M2 代码与本地验证（双盲方案审阅 + 1 轮 Codex 红队审计全闭环）**：
-    - 独立 37.2 建库工具 `scripts/build_stage3_library.py`（训练/考场严格隔离种子段、预校验防考场泄漏、暂存目录原子落盘、全量 `T1..T5` `verify_rust_library_spec` 零报错校验）。
-    - `rust_library.py` 多档位精确配权编译 + 16～20 回合外推 + 跨卡去相关种子；`ppo_train.py` 与 `episode_buffer.py` 完整接入 Rust `LibrarySpec`、全卡更新前零报错/零丢弃硬门禁与 `--resume` 指纹锁。
-    - 冻结 37.2 考场：`eval_r1` 新增 `T5` 档与默认 Rust 后端（分片逐位一致），`eval_suite` / `arena` / `eval_bench` 全链路透传 `env_preset="37.2"` 并为 `R2`（跨版本 37.0.2 题库）与 `R3` 补齐防误读标注。
-    - `placement_reward.py` 冲冠残局奖励（默认 `first_place_mild`，零均值、标准差严格锚定线性奖励 `sqrt(3/7)`、支持按累计决策数线性退火与 `v_vs_aux_reward_gap/mae` 诊断），以及 3 套锁定 37.2 配置（`configs/ppo_stage3_m2_ab_linear.yaml`、`configs/ppo_stage3_m2_ab_firstplace.yaml`、`configs/ppo_stage3_main_paper18m.yaml`）。
-- **下一步立刻推进**：
-  1. **`node01` 跑 S3-M3a（37.2 4v4 固定步长热身，约 5,240 万决策 / 1.2 小时）**：使用 `configs/ppo_stage3_m3a_warmup_paper18m.yaml`（每 25 轮落盘 1 个 slim 权重，共 8 个里程碑）并挂 `--watch --every-slim` 冻结 37.2 外考（`T0～T5 + R2`），拿到具备扎实基本功的 37.2 热身权重。
-  2. **从 S3-M3a 热身权重补做真正有效的 S3-M2 冲冠 A/B 验收**（`--init-from <s3_m3a_ckpt>`，约 10～15 分钟）：确认 `first_place_mild` 在有真实 1～8 名分布时的吃鸡率收益。
-  3. **S3-M3b（37.2 大规模主线长训，1.57 亿～3.14 亿决策）**：使用 `configs/ppo_stage3_main_paper18m.yaml --init-from <s3_m3a_ckpt>` 接入 Rust 原生多层对手库与冲冠奖励；首轮中期权重产出后追加 37.2 策略轨迹升级训练库并冻结 37.2 `R3` 参照池。
+  - ✅ **S3-M0 / S3-M1a / S3-M1b / S3-M2 底座**（PR #41～#46）：37.2 引擎、真卡牌向量、固定步长锁档、Rust 原生 37.2 对手库与冻结考场、冲冠残局奖励全套已在双端验绿。
+  - ✅ **S3-M3a 热身与 8 点外考 + 看板 37.2 升级**（PR #47，VPS 看板已热更）：`s3_m3a_warmup_paper18m` 200 轮（5,243 万决策）产出扎实热身起跑权重 `slim_step_00000200.pt`（`T0=1.54/1.45`、`T2=2.59/2.41`、`T3=5.01/4.62`、`T4=7.55/7.60`、`R2=33.3%`，但第 12 回合仅 `2.36` 本，正待高阶库与冲冠奖励打破低本瓶颈）。
+- **新对话立刻推进**：
+  1. **验收 24 轮 S3-M2 冲冠 A/B（从 `s3_m3a_warmup_paper18m/checkpoints/slim_step_00000200.pt` 起跑）**：
+     - 两臂配置：`configs/ppo_stage3_m2_ab_linear.yaml` vs `configs/ppo_stage3_m2_ab_firstplace.yaml`（24 轮 ≈ 630 万决策 / 约 9 分钟每臂），按 Plan B 双卡并行考终局 `slim_step_00000024.pt`（全量 `T0～T5` + `sample,greedy` + `R2`，`--r1-chunk 128`）；
+     - 核对 `T2/T3/T4` 吃鸡率、前四率与第 10～12 回合平均酒馆等级，拍板 `first_place_mild` vs `linear`。
+  2. **启动 7 小时档 S3-M3b 主线长训（1,100 轮 / 2.88 亿决策）**：
+     - 使用 `configs/ppo_stage3_main_paper18m.yaml --init-from $AUTOTAVERN_ROOT/runs/s3_m3a_warmup_paper18m/checkpoints/slim_step_00000200.pt`（如 A/B 偏向线性则把 `placement_reward.scheme` 切回 `linear`）；
+     - 跑完后按 **Plan B** 4 卡分片追考过程点 + 终点全量考；并从中期/终局 37.2 强权重采样策略轨迹升级下一轮训练库、冻结 37.2 `R3` 参照考官池。
