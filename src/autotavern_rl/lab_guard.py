@@ -194,6 +194,26 @@ def validate_cpu_budget(n_gpus: int, threads_per_gpu: int, max_total: int = 112)
         )
 
 
+def resolve_omp_threads(
+    guard_cfg: dict[str, Any] | None,
+    threads_per_gpu: int,
+    cli_override: int | None = None,
+) -> int:
+    """Resolve OMP_NUM_THREADS independently of RAYON_NUM_THREADS (defaults to `threads_per_gpu`)."""
+    raw = cli_override if cli_override is not None else (guard_cfg or {}).get("omp_threads_per_gpu")
+    if raw is None:
+        return int(threads_per_gpu)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"omp_threads_per_gpu must be a positive int or None, got {raw!r}")
+    if raw < 1:
+        raise ValueError(f"omp_threads_per_gpu must be >= 1, got {raw}")
+    if raw > int(threads_per_gpu):
+        raise ValueError(
+            f"omp_threads_per_gpu ({raw}) must not exceed threads_per_gpu ({int(threads_per_gpu)})"
+        )
+    return int(raw)
+
+
 def build_cpu_affinity_range(n_gpus: int, threads_per_gpu: int, start_core: int = 0) -> str:
     total = int(n_gpus) * int(threads_per_gpu)
     return f"{start_core}-{start_core + total - 1}"
@@ -264,10 +284,12 @@ def launch_guarded_stage(
     wait_poll_s: float | None = None,
     wait_confirm_polls: int | None = None,
     yield_on_collision: bool | None = None,
+    omp_threads_per_gpu: int | None = None,
 ) -> int:
     guard_cfg = yaml.safe_load(guard_cfg_path.read_text(encoding="utf-8"))
     wait_poll_s, wait_confirm_polls = resolve_wait_settings(guard_cfg, wait_poll_s, wait_confirm_polls)
     threads_per_gpu = int(guard_cfg.get("threads_per_gpu", 16))
+    omp_threads = resolve_omp_threads(guard_cfg, threads_per_gpu, cli_override=omp_threads_per_gpu)
     max_total_cpu = int(guard_cfg.get("max_total_cpu_threads", 112))
     max_vram = int(guard_cfg.get("max_free_vram_mib", 1024))
     poll_s = int(guard_cfg.get("poll_interval_s", 30))
@@ -346,7 +368,7 @@ def launch_guarded_stage(
 
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in selected)
-        env["OMP_NUM_THREADS"] = str(threads_per_gpu)
+        env["OMP_NUM_THREADS"] = str(omp_threads)
         env["RAYON_NUM_THREADS"] = str(threads_per_gpu)
         if guard_cfg.get("nccl_p2p_disable", False):
             env["NCCL_P2P_DISABLE"] = "1"
@@ -377,13 +399,18 @@ def launch_guarded_stage(
         if curves_path:
             torchrun_cmd.extend(["--curves", str(curves_path)])
 
+        affinity: str | None = None
         if shutil.which("taskset"):
             affinity = build_cpu_affinity_range(n_gpus, threads_per_gpu)
             cmd = ["taskset", "-c", affinity] + torchrun_cmd
         else:
             cmd = torchrun_cmd
 
-        print(f"[lab_guard] Launching on GPUs {selected}: {' '.join(cmd)}", flush=True)
+        print(
+            f"[lab_guard] Launching on GPUs {selected} "
+            f"(OMP={omp_threads}, RAYON={threads_per_gpu}, affinity={affinity}): {' '.join(cmd)}",
+            flush=True,
+        )
         start_reason = (
             f"撞卡礼让后已重新分配 GPU {selected}，自动断点续训"
             if resumed_after_collision
@@ -1141,6 +1168,12 @@ def main() -> None:
         default=None,
         help="Override lab_guard.yaml yield_on_collision (default: false, warn without exiting)",
     )
+    ap.add_argument(
+        "--omp-threads-per-gpu",
+        type=int,
+        default=None,
+        help="Optional OMP_NUM_THREADS override decoupled from RAYON_NUM_THREADS (default: threads_per_gpu)",
+    )
     args = ap.parse_args()
 
     if args.side_worker:
@@ -1213,6 +1246,7 @@ def main() -> None:
         wait_poll_s=args.wait_poll_s,
         wait_confirm_polls=args.wait_confirm_polls,
         yield_on_collision=args.yield_on_collision,
+        omp_threads_per_gpu=args.omp_threads_per_gpu,
     )
     raise SystemExit(code)
 

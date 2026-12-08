@@ -3,6 +3,9 @@ max_free_vram_mib: 1024
 poll_interval_s: 30
 max_total_cpu_threads: 112
 threads_per_gpu: 16
+# Optional OMP_NUM_THREADS override decoupled from RAYON_NUM_THREADS (null keeps threads_per_gpu;
+# set e.g. 2 or 4 or pass --omp-threads-per-gpu for reversible single-factor A/B testing).
+omp_threads_per_gpu: null
 max_runs_gb: 15.0
 min_partition_free_gb: 20.0
 keep_full_checkpoints: 2

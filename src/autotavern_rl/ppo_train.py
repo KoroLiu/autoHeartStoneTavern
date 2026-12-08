@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
+import hashlib
 import io
 import json
 import math
@@ -12,6 +13,7 @@ import random
 import signal
 import sys
 import time
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -349,7 +351,16 @@ UPDATE_AVG_KEYS: tuple[str, ...] = (
     "v_vs_aux_reward_gap",
     "v_vs_aux_reward_mae",
 )
-UPDATE_TIMING_KEYS: tuple[str, ...] = ("t_backward", "t_optimizer", "t_ddp_sync")
+UPDATE_TIMING_KEYS: tuple[str, ...] = (
+    "t_backward",
+    "t_optimizer",
+    "t_ddp_sync",
+    "t_align_copy",
+    "t_norm_sync",
+    "t_post_kl",
+    "t_upd_other",
+)
+UPDATE_DIAG_KEYS: tuple[str, ...] = ("local_len", "trimmed")
 ROLLOUT_TIMING_KEYS: tuple[str, ...] = (
     "env_step",
     "obs_encode",
@@ -357,7 +368,10 @@ ROLLOUT_TIMING_KEYS: tuple[str, ...] = (
     "snapshot_infer",
     "library_inject",
     "rollout_other",
+    "diag_summary",
+    "batch_pack",
 )
+OUTER_TIMING_KEYS: tuple[str, ...] = ("t_rollout_wall", "t_pre_upd_sync", "t_update_wall", "t_upd_other")
 
 
 def _maybe_cuda_sync(device: torch.device, enabled: bool) -> None:
@@ -420,11 +434,15 @@ def ppo_update_step(
     Timing: `t_backward` includes DDP's gradient all-reduce (overlapped inside backward); `t_ddp_sync`
     counts only the explicit control/metric collectives (0.0 in a single process).
     """
+    t_upd_start = time.perf_counter()
     amp_dt = _amp_dtype(cfg.precision, device)
     timing_on = bool(getattr(cfg, "timing_breakdown", True))
     t_backward = 0.0
     t_optimizer = 0.0
     t_ddp_sync = 0.0
+    t_align_copy = 0.0
+    t_norm_sync = 0.0
+    t_post_kl = 0.0
 
     micro_bs = int(cfg.micro_batch_size)
     grad_accum = max(1, round(cfg.minibatch_size / max(1, world_size * micro_bs)))
@@ -466,13 +484,17 @@ def ppo_update_step(
     # Uniformly subsample before cross-rank/chunk trimming so late-finishing (1st/2nd place)
     # trajectories are NEVER systematically dropped by episode-completion-order prefix slicing.
     # Include `iteration` in seed so identical `local_len` across iterations never reuses the same rows.
+    # Zero-copy observation alignment: never materialize full-batch copies of features/cards/action_mask
+    # (~0.88 GB/rank at 65,536 rows in 37.2); microbatch & post-update KL map logical_idx -> keep_idx[logical_idx].
+    t_ac0 = time.perf_counter()
+    features = batch.features
+    cards = batch.cards
+    masks = batch.action_mask
+    keep_idx: np.ndarray | None = None
     if aligned_len < local_len:
         trim_gen = torch.Generator(device="cpu")
         trim_gen.manual_seed(cfg.seed + rank * 19937 + int(iteration) * 1_000_003 + local_len)
         keep_idx = torch.randperm(local_len, generator=trim_gen).numpy()[:aligned_len]
-        features = batch.features[keep_idx]
-        cards = batch.cards[keep_idx]
-        masks = batch.action_mask[keep_idx]
         actions_np = batch.actions[keep_idx]
         raw_adv_np = batch.advantages[keep_idx]
         actions_t = torch.from_numpy(actions_np).to(device)
@@ -483,9 +505,6 @@ def ppo_update_step(
         placements_t = torch.from_numpy(batch.placements[keep_idx]).to(device)
         has_pl_t = torch.from_numpy(batch.has_placement[keep_idx]).to(device)
     else:
-        features = batch.features
-        cards = batch.cards
-        masks = batch.action_mask
         actions_np = batch.actions
         raw_adv_np = batch.advantages
         actions_t = torch.from_numpy(batch.actions).to(device)
@@ -495,8 +514,10 @@ def ppo_update_step(
         raw_adv_t = torch.from_numpy(batch.advantages).to(device)
         placements_t = torch.from_numpy(batch.placements).to(device)
         has_pl_t = torch.from_numpy(batch.has_placement).to(device)
+    t_align_copy = time.perf_counter() - t_ac0
 
-    # 2. Global cross-rank advantage normalization & explained variance
+    # 2. Global cross-rank advantage normalization, explained variance, & per-group advantage stats
+    t_ns0 = time.perf_counter()
     adv_t, g_adv_mean, g_adv_std = _global_normalize_advantages(raw_adv_t, device, world_size)
     explained_var = _compute_explained_variance(returns_t, values_t, device, world_size)
 
@@ -512,11 +533,14 @@ def ppo_update_step(
             ]
         )
     ).to(device)
+    t_adv_ar = 0.0
     if _is_distributed(world_size):
         t0 = time.perf_counter()
         dist.all_reduce(adv_vec, op=dist.ReduceOp.SUM)
-        t_ddp_sync += time.perf_counter() - t0
+        t_adv_ar = time.perf_counter() - t0
+        t_ddp_sync += t_adv_ar
     adv_arr = adv_vec.cpu().numpy().reshape(3, _N_GROUPS)
+    t_norm_sync = max(0.0, (time.perf_counter() - t_ns0) - t_adv_ar)
     adv_by_type: dict[str, dict[str, float]] = {}
     for gi, name in enumerate(ACTION_GROUP_NAMES):
         n_g = float(adv_arr[0, gi])
@@ -604,10 +628,11 @@ def ppo_update_step(
 
             for acc_i in range(grad_accum):
                 mb_start = start + acc_i * micro_bs
-                idx = perm[mb_start : mb_start + micro_bs]
-                mb_obs = adapter.encode_batch(features[idx], cards[idx], device=device)
-                mb_mask = torch.from_numpy(masks[idx]).to(device, non_blocking=True)
-                idx_t = torch.from_numpy(idx).to(device)
+                logical_idx = perm[mb_start : mb_start + micro_bs]
+                obs_idx = keep_idx[logical_idx] if keep_idx is not None else logical_idx
+                mb_obs = adapter.encode_batch(features[obs_idx], cards[obs_idx], device=device)
+                mb_mask = torch.from_numpy(masks[obs_idx]).to(device, non_blocking=True)
+                idx_t = torch.from_numpy(logical_idx).to(device)
 
                 mb_act = actions_t[idx_t]
                 mb_old_lp = old_lp_t[idx_t]
@@ -860,10 +885,29 @@ def ppo_update_step(
     if stopped_early:
         kl_post_update = float("nan")
     else:
+        t_pk0 = time.perf_counter()
         kl_post_update = _post_update_kl(
-            model, adapter, features, cards, masks, actions_t, old_lp_t, aligned_len, micro_bs, device, amp_dt,
+            model,
+            adapter,
+            features,
+            cards,
+            masks,
+            actions_t,
+            old_lp_t,
+            aligned_len,
+            micro_bs,
+            device,
+            amp_dt,
             world_size,
+            keep_idx=keep_idx,
         )
+        t_post_kl = time.perf_counter() - t_pk0
+
+    t_upd_wall = time.perf_counter() - t_upd_start
+    t_upd_other = max(
+        0.0,
+        t_upd_wall - t_backward - t_optimizer - t_ddp_sync - t_align_copy - t_norm_sync - t_post_kl,
+    )
 
     denom = max(1, n_measured)
     no_measure = nan_detected and n_measured == 0
@@ -884,8 +928,14 @@ def ppo_update_step(
         "t_backward": t_backward,
         "t_optimizer": t_optimizer,
         "t_ddp_sync": t_ddp_sync,
+        "t_align_copy": t_align_copy,
+        "t_norm_sync": t_norm_sync,
+        "t_post_kl": t_post_kl,
+        "t_upd_other": t_upd_other,
+        "local_len": float(local_len),
+        "trimmed": 1.0 if keep_idx is not None else 0.0,
     }
-    gather_keys = (*UPDATE_AVG_KEYS, *UPDATE_TIMING_KEYS)
+    gather_keys = (*UPDATE_AVG_KEYS, *UPDATE_TIMING_KEYS, *UPDATE_DIAG_KEYS)
     rows = _gather_per_rank([local[k] for k in gather_keys], device, world_size)
     per_rank = {str(r): {k: float(v) for k, v in zip(gather_keys, row)} for r, row in enumerate(rows)}
     rank_avg = {k: float(np.mean([row[i] for row in rows])) for i, k in enumerate(UPDATE_AVG_KEYS)}
@@ -912,6 +962,10 @@ def ppo_update_step(
         "t_backward": t_backward,
         "t_optimizer": t_optimizer,
         "t_ddp_sync": t_ddp_sync,
+        "t_align_copy": t_align_copy,
+        "t_norm_sync": t_norm_sync,
+        "t_post_kl": t_post_kl,
+        "t_upd_other": t_upd_other,
         "per_rank": per_rank,
         "stopped_early": 1.0 if stopped_early else 0.0,
         "kl_aborted": 1.0 if kl_aborted else 0.0,
@@ -933,6 +987,7 @@ def _post_update_kl(
     device: torch.device,
     amp_dt: torch.dtype | None,
     world_size: int,
+    keep_idx: np.ndarray | None = None,
 ) -> float:
     """Rank-weighted mean of k3 KL estimator E[(r-1) - log r] under the updated policy (eval mode)."""
     raw = model.module if hasattr(model, "module") else model
@@ -943,18 +998,19 @@ def _post_update_kl(
     try:
         step = max(1, int(micro_bs))
         for start in range(0, int(aligned_len), step):
-            idx = np.arange(start, min(int(aligned_len), start + step))
-            obs = adapter.encode_batch(features[idx], cards[idx], device=device)
-            m = torch.from_numpy(masks[idx]).to(device, non_blocking=True)
+            logical_idx = np.arange(start, min(int(aligned_len), start + step))
+            obs_idx = keep_idx[logical_idx] if keep_idx is not None else logical_idx
+            obs = adapter.encode_batch(features[obs_idx], cards[obs_idx], device=device)
+            m = torch.from_numpy(masks[obs_idx]).to(device, non_blocking=True)
             with _amp_context(device, amp_dt):
                 logits, _, _ = raw(obs, m)
-            idx_t = torch.from_numpy(idx).to(device)
+            idx_t = torch.from_numpy(logical_idx).to(device)
             # log_softmax instead of Categorical: non-finite logits (NaN-guarded update) must yield a NaN
             # metric (sanitized to null in metrics.jsonl), never a distribution-validation crash.
             new_lp = F.log_softmax(logits.float(), dim=-1).gather(1, actions_t[idx_t].long().unsqueeze(1)).squeeze(1)
             log_ratio = new_lp - old_lp_t[idx_t]
             kl_sum += float(((torch.exp(log_ratio) - 1.0) - log_ratio).double().sum().item())
-            n += len(idx)
+            n += len(logical_idx)
     finally:
         if was_training:
             raw.train()
@@ -1713,6 +1769,71 @@ def _write_run_manifest(
 _FILTER_HIT_FAMILIES: tuple[str, ...] = ("freeze", "cancel", "move_cap", "move_undo", "empty_fallback")
 
 
+def _format_cpu_affinity(cpus: Any) -> str | None:
+    """Format a set/iterable of integer CPU IDs as a compact Linux range string (e.g. '0-63')."""
+    try:
+        vals = sorted({int(c) for c in cpus})
+    except Exception:
+        return None
+    if not vals:
+        return ""
+    ranges: list[str] = []
+    start = prev = vals[0]
+    for c in vals[1:]:
+        if c == prev + 1:
+            prev = c
+        else:
+            ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = prev = c
+    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ",".join(ranges)
+
+
+def _read_proc_status_fields(keys: tuple[str, ...] = ("Cpus_allowed_list", "Mems_allowed_list")) -> dict[str, str | None]:
+    out: dict[str, str | None] = {k: None for k in keys}
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="ignore") as f:
+            for line in f:
+                for k in keys:
+                    prefix = f"{k}:"
+                    if line.startswith(prefix):
+                        out[k] = line[len(prefix) :].strip() or None
+    except OSError:
+        pass
+    return out
+
+
+def _collect_rank_topology(rank: int, device: torch.device, gpu_id: int | None) -> dict[str, Any]:
+    """Read-only, privacy-safe per-rank thread/affinity/NUMA/GPU-UUID-hash snapshot (no raw paths/hostnames)."""
+    affinity: str | None = None
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = _format_cpu_affinity(os.sched_getaffinity(0))
+        except OSError:
+            affinity = None
+    proc_fields = _read_proc_status_fields()
+    gpu_uuid_hash: str | None = None
+    if device.type == "cuda":
+        try:
+            props = torch.cuda.get_device_properties(device)
+            raw_uuid = getattr(props, "uuid", None)
+            if raw_uuid is not None:
+                gpu_uuid_hash = hashlib.sha256(str(raw_uuid).encode("utf-8")).hexdigest()[:12]
+        except Exception:
+            gpu_uuid_hash = None
+    return {
+        "rank": int(rank),
+        "gpu_id": int(gpu_id) if gpu_id is not None else None,
+        "gpu_uuid_hash": gpu_uuid_hash,
+        "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
+        "rayon_num_threads": os.environ.get("RAYON_NUM_THREADS"),
+        "torch_num_threads": int(torch.get_num_threads()),
+        "cpu_affinity": affinity,
+        "cpus_allowed_list": proc_fields.get("Cpus_allowed_list"),
+        "mems_allowed_list": proc_fields.get("Mems_allowed_list"),
+    }
+
+
 def _aggregate_rollout_telemetry(
     batch: RolloutBatch,
     upd: dict[str, Any],
@@ -1721,6 +1842,7 @@ def _aggregate_rollout_telemetry(
     train_cfg: TrainConfig,
     device: torch.device,
     world_size: int,
+    outer_timings: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Cross-rank rollout telemetry; collective, so every rank must call it. Adds timings to `upd["per_rank"]`.
 
@@ -1729,12 +1851,20 @@ def _aggregate_rollout_telemetry(
     optional indices 17..21 = per-family filter hit counts (`_FILTER_HIT_FAMILIES`).
     """
     timing = batch.stats.get("timing", {}) or {}
-    rows = _gather_per_rank([float(timing.get(k, 0.0)) for k in ROLLOUT_TIMING_KEYS], device, world_size)
+    local_vals = [float(timing.get(k, 0.0)) for k in ROLLOUT_TIMING_KEYS]
+    include_outer = outer_timings is not None
+    if include_outer:
+        local_vals.extend(float(outer_timings.get(k, 0.0)) for k in OUTER_TIMING_KEYS)
+    rows = _gather_per_rank(local_vals, device, world_size)
     per_rank = upd.setdefault("per_rank", {})
+    n_roll_k = len(ROLLOUT_TIMING_KEYS)
     for r, row in enumerate(rows):
         dst = per_rank.setdefault(str(r), {})
-        for k, v in zip(ROLLOUT_TIMING_KEYS, row):
+        for k, v in zip(ROLLOUT_TIMING_KEYS, row[:n_roll_k]):
             dst[f"t_{k}"] = float(v)
+        if include_outer:
+            for k, v in zip(OUTER_TIMING_KEYS, row[n_roll_k:]):
+                dst[k] = float(v)
 
     g_raw_dec = float(roll_vec[6].item())
     g_rej = float(roll_vec[7].item())
@@ -1750,6 +1880,7 @@ def _aggregate_rollout_telemetry(
     out: dict[str, Any] = {
         # this rank's (rank 0 in metrics.jsonl) rollout timings at top level; all ranks in per_rank
         **{f"t_{k}": float(timing.get(k, 0.0)) for k in ROLLOUT_TIMING_KEYS},
+        **({k: float(outer_timings.get(k, 0.0)) for k in OUTER_TIMING_KEYS} if include_outer else {}),
         "rejected_actions": g_rej,
         "rejected_rate": g_rej / max(1.0, g_raw_dec),
         "filter_cap_hits": float(roll_vec[8].item()),
@@ -2676,13 +2807,14 @@ def run_training(
     stopped_by_signal = False
     halted_by_watchdog = False
 
-    # Rank 0 samples GPU/CPU/RSS/disk into resources.jsonl; gather every rank's PID & actual GPU ID.
+    # Rank 0 samples GPU/CPU/RSS/disk into resources.jsonl; gather every rank's PID, GPU ID, & host topology.
     local_dev_idx = (
         (device.index if device.index is not None else torch.cuda.current_device())
         if device.type == "cuda"
         else None
     )
-    local_rank_info = (os.getpid(), resolve_rank_gpu_id(device.type, local_dev_idx))
+    local_gpu_id = resolve_rank_gpu_id(device.type, local_dev_idx)
+    local_rank_info = (os.getpid(), local_gpu_id, _collect_rank_topology(rank, device, local_gpu_id))
     if _is_distributed(world_size):
         all_rank_info: list[Any] = [None] * world_size
         dist.all_gather_object(all_rank_info, local_rank_info)
@@ -2690,6 +2822,33 @@ def run_training(
         all_rank_info = [local_rank_info]
     all_pids = [int(info[0]) for info in all_rank_info]
     monitor_gpu_ids = aggregate_rank_gpu_ids(info[1] for info in all_rank_info)
+    if rank == 0:
+        topo_rows = [info[2] for info in all_rank_info if len(info) >= 3 and isinstance(info[2], dict)]
+        if topo_rows:
+            topo_parts = [
+                (
+                    f"rk{row['rank']}:gpu={row['gpu_id']}(uuid={row['gpu_uuid_hash']})"
+                    f"/omp={row['omp_num_threads']}/rayon={row['rayon_num_threads']}"
+                    f"/torch={row['torch_num_threads']}/aff={row['cpu_affinity']}"
+                    f"/mems={row['mems_allowed_list']}"
+                )
+                for row in topo_rows
+            ]
+            print(f"[ppo_train] rank topology: {' | '.join(topo_parts)}", flush=True)
+            try:
+                topo_path = run_dir / "rank_topology.json"
+                tmp_topo = topo_path.with_suffix(".json.tmp")
+                tmp_topo.write_text(
+                    json.dumps({"world_size": world_size, "ranks": topo_rows}, indent=2, sort_keys=True),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_topo, topo_path)
+            except OSError as exc:
+                print(
+                    f"[ppo_train] rank_topology.json write failed (non-fatal): "
+                    f"{type(exc).__name__} (errno={exc.errno})",
+                    flush=True,
+                )
     res_monitor: ResourceMonitor | None = None
     if rank == 0:
         try:
@@ -2825,6 +2984,7 @@ def run_training(
             t_roll = time.perf_counter() - t0
 
             # Lockstep check before update (also handles mid-rollout stop returning batch=None)
+            t_pre_sync0 = time.perf_counter()
             if _sync_stop_flag(lambda: stop_requested["flag"] or (batch is None), device, world_size):
                 stopped_by_signal = True
                 last_runner_waves_by_rank = _gather_runner_waves()
@@ -2849,6 +3009,7 @@ def run_training(
             g_rust_lib_errors = float(rust_err_t[0].item())
             g_rust_dropped_trinkets = float(rust_err_t[1].item())
             g_rust_dropped_secrets = float(rust_err_t[2].item())
+            t_pre_upd_sync = time.perf_counter() - t_pre_sync0
             if rust_library_cfg is not None:
                 if g_rust_lib_errors > 0.0:
                     raise RuntimeError(
@@ -2956,7 +3117,31 @@ def run_training(
             g_lib_scale_in = float(roll_vec[16].item())
             dec_per_game = g_raw_dec / g_games
             action_fracs = action_counts_to_fracs(act_counts_t.cpu().numpy())
-            roll_tel = _aggregate_rollout_telemetry(batch, upd, roll_vec, it, train_cfg, device, world_size)
+            local_t_upd_other = max(
+                0.0,
+                t_upd
+                - float(upd["t_backward"])
+                - float(upd["t_optimizer"])
+                - float(upd["t_ddp_sync"])
+                - float(upd["t_align_copy"])
+                - float(upd["t_norm_sync"])
+                - float(upd["t_post_kl"]),
+            )
+            roll_tel = _aggregate_rollout_telemetry(
+                batch,
+                upd,
+                roll_vec,
+                it,
+                train_cfg,
+                device,
+                world_size,
+                outer_timings={
+                    "t_rollout_wall": t_roll,
+                    "t_pre_upd_sync": t_pre_upd_sync,
+                    "t_update_wall": t_upd,
+                    "t_upd_other": local_t_upd_other,
+                },
+            )
 
             # Gather opponent exposure & table outcomes across ranks; update PFSP pool & adaptive library on rank 0
             agg_exposure: dict[str, int] = {}
