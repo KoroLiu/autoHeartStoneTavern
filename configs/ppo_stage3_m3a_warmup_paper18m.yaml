@@ -1,0 +1,68 @@
+# Stage 3 / S3-M3a Warmup Config (Patch 37.2, 18M paper model, 4v4 mixed fixed-step, 4 x RTX 4090)
+# Solves cold-start reward starvation (observed in S3-M2 1v7 from-scratch trials): 4 learner seats vs 4 bots
+# give immediate 1..8 placement spread from iteration 1 while keeping S3-M1b locked TF32 high throughput.
+# 128 games/rank x 4 controlled seats = 512 slots/rank (~273 ready/step under random/early policy) x 256 steps
+# -> ~70k raw dec/rank cleanly aligned to 65,536/rank = 262,144 dec/iter across 4 GPUs.
+# 200 iters = 52.4M decisions (~1.2h on 4x4090), emitting 8 slim milestones (step 25..200) for --watch evals.
+seed: 42
+mode: "mixed"
+n_games_per_rank: 128
+threads_per_rank: 16
+target_decisions_per_iter: 262144
+max_aligned_decisions_per_iter: 262144
+total_iterations: 200
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 5
+
+env_preset: "37.2"
+rollout_mode: "fixed_step"
+rollout_steps: 256
+strict_text_emb: true
+min_text_emb_coverage: 0.90
+
+gamma: 1.0
+gae_lambda: 0.995
+clip_eps: 0.2
+target_kl: 0.05
+kl_abort_mult: 3.0
+entropy_coef: 0.002
+entropy_mode: "joint"
+value_coef: 0.5
+aux_coef: 0.1
+lr: 1.5e-4
+lr_warmup_iters: 10
+lr_warmup_start: 3.0e-5
+lr_decay_start_iter: 150
+lr_min: 7.5e-5
+grad_norm_clip: 0.5
+minibatch_size: 32768
+micro_batch_size: 2048
+epochs: 1
+
+precision: "fp32"
+allow_tf32: true
+compile: false
+
+placement_reward:
+  scheme: "linear"
+  start_decisions: 0
+  end_decisions: 0
+
+checkpoint_every_iters: 25
+slim_every_iters: 25
+keep_slim: 10
+keep_full_checkpoints: 2
+eval_every_iters: 0
+diag_sample_frac: 0.05
+timing_breakdown: true
+
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+
+task_brief:
+  tag: "热身阶段 · S3-M3a (37.2 4v4)"
+  what: "37.2 补丁 18M 大模型 4 卡高速冷启动热身（200 轮约 5,240 万决策），采用 4 己方 + 4 规则机器人固定步长并跑、打开真实卡牌规则向量与纯线性名次奖励。"
+  why: "先用 4v4 内部竞争从第 1 轮就拉开 1 到 8 名回报方差，快速练出买怪升本基本功，为后续冲冠奖励 A/B 与 Rust 高阶对手库长训（S3-M3b）打好起跑权重。"
+  watch: "重点看「4 席热身平均名次从 6.5 向理论极限 2.5 逼近」「冻结单席 R1-37.2 T0/T1/T2 多点折线持续下降」「首小批比率误差 < 1e-4」。"

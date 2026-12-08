@@ -959,11 +959,15 @@ class FixedStepRolloutCollector:
     ) -> None:
         self.runner = runner
         self._controlled = tuple(int(c) for c in (runner.controlled if controlled is None else controlled))
-        if len(self._controlled) != 1:
+        if (
+            len(self._controlled) == 0
+            or len(self._controlled) > 8
+            or any(c < 0 or c >= 8 for c in self._controlled)
+            or len(set(self._controlled)) != len(self._controlled)
+        ):
             raise ValueError(
-                f"FixedStepRolloutCollector requires a single controlled seat per game "
-                f"(got controlled={self._controlled}); multi-seat cross-horizon delayed combat rewards "
-                f"must use wave_complete until explicitly supported."
+                f"FixedStepRolloutCollector requires 1..8 distinct controlled seats in 0..7 "
+                f"(got controlled={self._controlled})."
             )
         self._library = dict(library) if library is not None else runner.library
         self._env: Any | None = None
@@ -972,6 +976,8 @@ class FixedStepRolloutCollector:
         self._action_filter: ActionFilter | None = None
         self._consec_rejected: np.ndarray | None = None
         self._game_steps: np.ndarray | None = None
+        self._slot_alive: np.ndarray | None = None
+        self._ep_indices: np.ndarray | None = None
         self._reset_counter: int = 0
         self._iter_counter: int = 0
 
@@ -984,6 +990,16 @@ class FixedStepRolloutCollector:
             self._action_filter = ActionFilter.from_model(n_slots, raw_model)
             self._consec_rejected = np.zeros(n_slots, dtype=np.int64)
             self._game_steps = np.zeros(n_slots, dtype=np.int64)
+        n_slots = int(self._env.n_slots)
+        n_ctrl = len(self._controlled)
+        n_games = int(getattr(self._env, "n_games", n_slots // max(1, n_ctrl)))
+        if self._slot_alive is None:
+            self._slot_alive = np.ones(n_slots, dtype=bool)
+        if self._ep_indices is None:
+            self._ep_indices = np.asarray(
+                [int(self._env.episode_index(g)) if hasattr(self._env, "episode_index") else 0 for g in range(n_games)],
+                dtype=np.int64,
+            )
         return self._env
 
     def _observe(self) -> dict[str, np.ndarray]:
@@ -1021,13 +1037,19 @@ class FixedStepRolloutCollector:
             raw_saved = json.dumps(st)
         self._env.load(int(game_i), raw_saved)
 
-        g_slot = np.asarray([int(game_i)], dtype=np.int64)
+        n_ctrl = len(self._controlled)
+        g_slots = np.arange(int(game_i) * n_ctrl, (int(game_i) + 1) * n_ctrl, dtype=np.int64)
         if self._action_filter is not None:
-            self._action_filter.reset_slots(g_slot)
+            self._action_filter.reset_slots(g_slots)
         if self._consec_rejected is not None:
-            self._consec_rejected[int(game_i)] = 0
+            self._consec_rejected[g_slots] = 0
         if self._game_steps is not None:
-            self._game_steps[int(game_i)] = 0
+            self._game_steps[g_slots] = 0
+        if self._slot_alive is not None:
+            self._slot_alive[g_slots] = True
+        if self._ep_indices is not None and int(game_i) < len(self._ep_indices):
+            if hasattr(self._env, "episode_index"):
+                self._ep_indices[int(game_i)] = int(self._env.episode_index(int(game_i)))
 
     @torch.no_grad()
     def collect(
@@ -1060,12 +1082,20 @@ class FixedStepRolloutCollector:
         env = self._ensure_env(raw_model)
         t_env = time.perf_counter() - t0_init
 
-        assert self._action_filter is not None and self._consec_rejected is not None and self._game_steps is not None
+        assert (
+            self._action_filter is not None
+            and self._consec_rejected is not None
+            and self._game_steps is not None
+            and self._slot_alive is not None
+            and self._ep_indices is not None
+        )
         action_filter = self._action_filter
         consec_rejected = self._consec_rejected
         game_steps = self._game_steps
+        slot_alive = self._slot_alive
+        ep_indices = self._ep_indices
         n_slots = int(env.n_slots)
-        n_ctrl = 1
+        n_ctrl = len(self._controlled)
         self._iter_counter += 1
 
         cap_hits_before = int(getattr(action_filter, "cap_hits", 0))
@@ -1105,6 +1135,7 @@ class FixedStepRolloutCollector:
         top4_count = 0
         wave_fuse_triggered = 0
         total_rejected_actions = 0
+        cross_horizon_terminal_slots = 0
         boot_counts = {"successor": 0, "zero": 0, "last_value": 0}
         calib_raw = np.zeros((len(CALIB_BUCKETS), 4), dtype=np.float64)
         diag_acc = TurnStatsAccumulator()
@@ -1234,6 +1265,8 @@ class FixedStepRolloutCollector:
 
                 ready = np.asarray(obs["ready"], dtype=bool)
                 active_idx = np.flatnonzero(ready)
+                if active_idx.size > 0:
+                    slot_alive[active_idx] = True
 
                 # Fuse 1: all-zero legal mask on any ready slot -> force-truncate affected game(s) & reset
                 if active_idx.size > 0:
@@ -1249,12 +1282,15 @@ class FixedStepRolloutCollector:
                         )
                         for g_i in bad_games:
                             wave_fuse_triggered += 1
-                            if diag is not None:
-                                diag.finish(g_i)
-                            if len(slot_buf[g_i]["action"]) > 0:
-                                boot_counts["zero"] += 1
-                            _emit_segment(slot_buf[g_i], placement=0, bootstrap_value=0.0)
-                            slot_buf[g_i] = _empty_sb()
+                            for si in range(g_i * n_ctrl, (g_i + 1) * n_ctrl):
+                                if diag is not None:
+                                    diag.finish(si)
+                                if len(slot_buf[si]["action"]) > 0:
+                                    boot_counts["zero"] += 1
+                                    _emit_segment(slot_buf[si], placement=0, bootstrap_value=0.0)
+                                    slot_buf[si] = _empty_sb()
+                                elif bool(slot_alive[si]):
+                                    _emit_segment(slot_buf[si], placement=0, bootstrap_value=0.0)
                             self._reset_game(g_i)
                         t0 = time.perf_counter()
                         obs = self._observe()
@@ -1262,6 +1298,7 @@ class FixedStepRolloutCollector:
                         ready = np.asarray(obs["ready"], dtype=bool)
                         active_idx = np.flatnonzero(ready)
                         if active_idx.size > 0:
+                            slot_alive[active_idx] = True
                             m_raw2 = np.asarray(obs["action_mask"][active_idx], dtype=bool)
                             if not bool(m_raw2.any(axis=1).all()):
                                 still_bad = active_idx[~m_raw2.any(axis=1)].tolist()
@@ -1351,10 +1388,13 @@ class FixedStepRolloutCollector:
                 if done_slots.size > 0:
                     for slot_i in done_slots:
                         si = int(slot_i)
+                        slot_alive[si] = False
                         pl_val = int(placements[si])
                         if diag is not None:
                             diag.finish(si)
                         sb = slot_buf[si]
+                        if len(sb["action"]) == 0:
+                            cross_horizon_terminal_slots += 1
                         if si not in accepted_slots and len(sb["action"]) > 0 and float(rewards[si]) != 0.0:
                             sb["reward"][-1] += float(rewards[si])
                         if reward_schedule is not None and len(sb["action"]) > 0 and 1 <= pl_val <= 8:
@@ -1364,6 +1404,23 @@ class FixedStepRolloutCollector:
                         consec_rejected[si] = 0
                         game_steps[si] = 0
                     action_filter.reset_slots(done_slots)
+                    # Detect Rust game-level auto-reset so all seats in that game become alive in the new episode
+                    has_ep_idx = hasattr(env, "episode_index")
+                    for g_i in sorted({int(s) // n_ctrl for s in done_slots}):
+                        g_slots = np.arange(g_i * n_ctrl, (g_i + 1) * n_ctrl, dtype=np.int64)
+                        if has_ep_idx and g_i < len(ep_indices):
+                            new_ep = int(env.episode_index(g_i))
+                            if new_ep != int(ep_indices[g_i]):
+                                ep_indices[g_i] = new_ep
+                                slot_alive[g_slots] = True
+                                consec_rejected[g_slots] = 0
+                                game_steps[g_slots] = 0
+                                action_filter.reset_slots(g_slots)
+                        elif n_ctrl == 1 or not bool(slot_alive[g_slots].any()):
+                            slot_alive[g_slots] = True
+                            consec_rejected[g_slots] = 0
+                            game_steps[g_slots] = 0
+                            action_filter.reset_slots(g_slots)
 
                 # Fuse 2 (consecutive rejected) & Fuse 3 (per-game max_episode_steps across iterations)
                 fused_games: set[int] = set()
@@ -1375,13 +1432,13 @@ class FixedStepRolloutCollector:
                         if bool(rejected_np[si]):
                             consec_rejected[si] += 1
                             if consec_rejected[si] >= max_consecutive_rejected:
-                                fused_games.add(si)
+                                fused_games.add(si // n_ctrl)
                         else:
                             consec_rejected[si] = 0
                 if max_episode_steps > 0:
                     over_step = np.flatnonzero((game_steps >= int(max_episode_steps)) & ~dones_np)
                     for si in over_step:
-                        fused_games.add(int(si))
+                        fused_games.add(int(si) // n_ctrl)
 
                 t0 = time.perf_counter()
                 obs = self._observe()
@@ -1389,8 +1446,16 @@ class FixedStepRolloutCollector:
 
                 if fused_games:
                     fused_sorted = sorted(fused_games)
-                    fused_arr = np.asarray(fused_sorted, dtype=np.int64)
-                    v_succ_fuse = _successor_values_ready(obs, fused_arr)
+                    fused_slots_arr = np.asarray(
+                        [
+                            si
+                            for g_i in fused_sorted
+                            for si in range(g_i * n_ctrl, (g_i + 1) * n_ctrl)
+                            if len(slot_buf[si]["action"]) > 0
+                        ],
+                        dtype=np.int64,
+                    )
+                    v_succ_fuse = _successor_values_ready(obs, fused_slots_arr)
                     print(
                         f"[episode_buffer] WARNING: fixed_step iter {self._iter_counter} step {step_i} "
                         f"fuse triggered (rejected/max_episode_steps) on game(s) {fused_sorted}; resetting.",
@@ -1398,14 +1463,17 @@ class FixedStepRolloutCollector:
                     )
                     for g_i in fused_sorted:
                         wave_fuse_triggered += 1
-                        if diag is not None:
-                            diag.finish(g_i)
-                        sb = slot_buf[g_i]
-                        vs = v_succ_fuse[g_i]
-                        if len(sb["action"]) > 0:
-                            boot_counts["successor" if vs is not None else "zero"] += 1
-                        _emit_segment(sb, placement=0, bootstrap_value=0.0 if vs is None else vs)
-                        slot_buf[g_i] = _empty_sb()
+                        for si in range(g_i * n_ctrl, (g_i + 1) * n_ctrl):
+                            if diag is not None:
+                                diag.finish(si)
+                            sb = slot_buf[si]
+                            if len(sb["action"]) > 0:
+                                vs = v_succ_fuse.get(si)
+                                boot_counts["successor" if vs is not None else "zero"] += 1
+                                _emit_segment(sb, placement=0, bootstrap_value=0.0 if vs is None else vs)
+                                slot_buf[si] = _empty_sb()
+                            elif bool(slot_alive[si]):
+                                _emit_segment(sb, placement=0, bootstrap_value=0.0)
                         self._reset_game(g_i)
                     t0 = time.perf_counter()
                     obs = self._observe()
@@ -1465,6 +1533,7 @@ class FixedStepRolloutCollector:
             "valid_placement_games": float(valid_placement_games),
             "truncated_games": float(truncated_games),
             "horizon_truncated_segments": float(horizon_truncated_segments),
+            "cross_horizon_terminal_slots": float(cross_horizon_terminal_slots),
             "placement_sum": float(placement_sum),
             "top1_count": float(top1_count),
             "top4_count": float(top4_count),

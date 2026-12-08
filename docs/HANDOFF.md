@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-08（**Stage 3 / S3-M2 代码、双盲方案审阅与单轮 Codex 红队审计全部完成并验绿**：Rust 原生 37.2 分层对手库构建与训练接入、零泄漏冻结 37.2 考场 `R1-37.2`（含 `T5` 考场天花板）/`R2` 跨版本标注/`R3-37.2` 预设透传、以及 `first-place goal` 冲冠残局奖励与诊断指标均已在本地验绿；下一步在 `node01` 4 × RTX 4090 生成正式 37.2 训练/考场库、复验 Rust 库吞吐，并运行 200 万决策冲冠奖励 A/B 对照后进入 **S3-M3** 大规模正式开训）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-08（**S3-M2 双端实机工程验收全绿 + S3-M3a 多席固定步长热身与看板 37.2 升级完成**：`node01` 已建好 37.2 正式训练库（1,600 种子 / 144,662 条）与冻结考场库（400 种子 / 36,011 条，`T1～T5` 零报错），4 × 4090 开 Rust `LibrarySpec` 实测吞吐 **`11,503～12,376 决策/秒`**（零掉速）、`rust_lib_errors = 0`、首小批误差 `<= 9.54e-7`；同时实证发现随机初启不可直接 1v7 进 `T2/T3`（99.9% 速八无回报方差），已扩展 `FixedStepRolloutCollector` 支持多席 `mixed`/`selfplay` 并配好 **S3-M3a（4v4 固定步长热身，5,240 万决策）** 配置及 VPS 看板 37.2 适配）。
 > **新对话冷启动必读顺序**：① 本文件 `docs/HANDOFF.md` → ② `AGENTS.md` → ③ `docs/PROJECT_GUIDE_ZH.md`（全白话全景与反思） → ④ `docs/STAGE3_BLUEPRINT_37_2.md`（37.2 五大底座蓝图）。
 
 ---
@@ -93,8 +93,6 @@
     - 冻结 37.2 考场：`eval_r1` 新增 `T5` 档与默认 Rust 后端（分片逐位一致），`eval_suite` / `arena` / `eval_bench` 全链路透传 `env_preset="37.2"` 并为 `R2`（跨版本 37.0.2 题库）与 `R3` 补齐防误读标注。
     - `placement_reward.py` 冲冠残局奖励（默认 `first_place_mild`，零均值、标准差严格锚定线性奖励 `sqrt(3/7)`、支持按累计决策数线性退火与 `v_vs_aux_reward_gap/mae` 诊断），以及 3 套锁定 37.2 配置（`configs/ppo_stage3_m2_ab_linear.yaml`、`configs/ppo_stage3_m2_ab_firstplace.yaml`、`configs/ppo_stage3_main_paper18m.yaml`）。
 - **下一步立刻推进**：
-  1. **`node01` 执行 S3-M2 实机三连验**：
-     - 建正式 37.2 训练/考场库（`scripts/build_stage3_library.py`，1,600 局训练机器人 + 400 局冻结考场机器人，`T1..T5`）；
-     - 在锁定 `TF32 · 256 局 × 256 步 · 微批 2048` 档位下复测开启 Rust `LibrarySpec` 的 4 卡吞吐与零报错；
-     - 跑 200 万决策 `linear` vs `first_place_mild` A/B 对照 + 同种子 `eval_suite`（`R1-37.2 T0..T5` + `R2`）验收冲冠奖励收益。
-  2. **S3-M3（37.2 大规模正式开训）**：确认 A/B 胜出配置后，基于 `configs/ppo_stage3_main_paper18m.yaml` 开跑 37.2 主线长训（1.5 亿到 3.1 亿+ 决策），并在首轮中期权重产出后追加 37.2 策略轨迹升级训练库、冻结 37.2 `R3` 参照对手池。
+  1. **`node01` 跑 S3-M3a（37.2 4v4 固定步长热身，约 5,240 万决策 / 1.2 小时）**：使用 `configs/ppo_stage3_m3a_warmup_paper18m.yaml`（每 25 轮落盘 1 个 slim 权重，共 8 个里程碑）并挂 `--watch --every-slim` 冻结 37.2 外考（`T0～T5 + R2`），拿到具备扎实基本功的 37.2 热身权重。
+  2. **从 S3-M3a 热身权重补做真正有效的 S3-M2 冲冠 A/B 验收**（`--init-from <s3_m3a_ckpt>`，约 10～15 分钟）：确认 `first_place_mild` 在有真实 1～8 名分布时的吃鸡率收益。
+  3. **S3-M3b（37.2 大规模主线长训，1.57 亿～3.14 亿决策）**：使用 `configs/ppo_stage3_main_paper18m.yaml --init-from <s3_m3a_ckpt>` 接入 Rust 原生多层对手库与冲冠奖励；首轮中期权重产出后追加 37.2 策略轨迹升级训练库并冻结 37.2 `R3` 参照池。
