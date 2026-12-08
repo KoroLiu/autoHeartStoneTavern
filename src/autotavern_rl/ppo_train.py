@@ -37,7 +37,12 @@ from autotavern_rl.dashboard import (
     write_run_status,
     write_run_task_brief,
 )
-from autotavern_rl.env_runner import DEFAULT_TURN_ACTION_CAPS, EnvRunner
+from autotavern_rl.env_runner import (
+    DEFAULT_TURN_ACTION_CAPS,
+    EnvRunner,
+    assert_env_preset_supported,
+    taverngym_capabilities,
+)
 from autotavern_rl.diagnose import TurnStatsAccumulator
 from autotavern_rl.episode_buffer import (
     CALIB_BUCKETS,
@@ -51,6 +56,7 @@ from autotavern_rl.eval_bench import evaluate_tavernbench, evaluate_vs_bots
 from autotavern_rl.model import EntityTransformerPolicy, ModelConfig
 from autotavern_rl.obs_adapter import ObsAdapter
 from autotavern_rl.opponent_library import (
+    DEFAULT_STAGE3_MAX_TRAIN_RUNG,
     AdaptiveLibraryDifficulty,
     LibrarySeatController,
     LibraryTurnIndex,
@@ -64,10 +70,21 @@ from autotavern_rl.opponent_library import (
     normalize_rung_mix,
     rung_mix_equal,
     sample_rung_from_mix,
+    validate_stage3_curves_meta,
 )
 from autotavern_rl.opponent_pool import OpponentPool, OpponentSeatMixer
+from autotavern_rl.placement_reward import (
+    LINEAR_PLACEMENT_REWARDS,
+    PlacementRewardSchedule,
+    validate_placement_reward_cfg,
+)
 from autotavern_rl.provenance import build_manifest, write_manifest
 from autotavern_rl.resource_monitor import ResourceMonitor, aggregate_rank_gpu_ids, resolve_rank_gpu_id
+from autotavern_rl.rust_library import (
+    compile_rust_library_spec,
+    derive_rank_run_seed,
+    verify_rust_library_spec,
+)
 from autotavern_rl.watchdog import (
     ACTION_GROUP_NAMES,
     ACTION_GROUPS,
@@ -148,10 +165,12 @@ class TrainConfig:
     opponent_mix: dict | None = None
     kl_anchor: dict | None = None
     init_from: str | None = None
-    # Stage 3 engine preset & high-throughput fixed-step rollout mode
+    # Stage 3 engine preset, high-throughput fixed-step rollout, Rust LibrarySpec, and terminal reward shaping
     env_preset: str | None = None  # e.g. "37.2" for Patch 37.2 rules
     rollout_mode: str = "wave_complete"  # "wave_complete" (legacy) or "fixed_step" (Paper Table 7 style)
     rollout_steps: int = 256  # horizon steps per iteration when rollout_mode == "fixed_step"
+    rust_library: dict | None = None  # Stage 3 Rust-native LibrarySpec config (fixed_step only)
+    placement_reward: dict | None = None  # Stage 3 first-place goal terminal reward schedule
 
     # Stage 3 card text-embedding startup gate (prevents silent fallback to all-zero embeddings)
     strict_text_emb: bool = True
@@ -169,15 +188,23 @@ class TrainConfig:
         if self.rollout_mode == "fixed_step" and self.opponent_mix is not None:
             raise ValueError(
                 "rollout_mode='fixed_step' does not support legacy Python-seat opponent_mix; "
-                "use wave_complete for Stage 2 opponent_mix or Rust-native LibrarySpec in Stage 3."
+                "use wave_complete for Stage 2 opponent_mix or rust_library in Stage 3."
             )
+        ctrl = _resolve_controlled_seats(self.mode, self.learner_seats)
         if self.rollout_mode == "fixed_step":
-            ctrl = _resolve_controlled_seats(self.mode, self.learner_seats)
             if len(ctrl) != 1:
                 raise ValueError(
                     f"rollout_mode='fixed_step' requires a single controlled seat per game "
                     f"(got mode={self.mode!r}, learner_seats={self.learner_seats!r} -> {ctrl})."
                 )
+        if self.rust_library is not None:
+            if self.rollout_mode != "fixed_step":
+                raise ValueError("rust_library requires rollout_mode='fixed_step'")
+            if self.opponent_mix is not None:
+                raise ValueError("rust_library and opponent_mix are mutually exclusive")
+            _validate_rust_library(self.rust_library, controlled=ctrl)
+        if self.placement_reward is not None:
+            validate_placement_reward_cfg(self.placement_reward)
         if self.opponent_mix is not None:
             _validate_opponent_mix(self.opponent_mix)
 
@@ -325,6 +352,8 @@ UPDATE_AVG_KEYS: tuple[str, ...] = (
     "kl_anchor_total",
     "kl_anchor_type",
     "kl_anchor_target",
+    "v_vs_aux_reward_gap",
+    "v_vs_aux_reward_mae",
 )
 UPDATE_TIMING_KEYS: tuple[str, ...] = ("t_backward", "t_optimizer", "t_ddp_sync")
 ROLLOUT_TIMING_KEYS: tuple[str, ...] = (
@@ -387,6 +416,7 @@ def ppo_update_step(
     ref_model: EntityTransformerPolicy | None = None,
     kl_anchor_beta: float = 0.0,
     max_first_mb_kl_anchor: float | None = None,
+    reward_table: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     """Run one deadlock-free DDP PPO update with min-length alignment & lockstep stop/KL/NaN checks.
 
@@ -522,6 +552,13 @@ def ppo_update_step(
     tot_kl_anchor_total = 0.0
     tot_kl_anchor_type = 0.0
     tot_kl_anchor_target = 0.0
+    tot_v_aux_gap = 0.0
+    tot_v_aux_mae = 0.0
+    reward_table_t = torch.tensor(
+        tuple(reward_table) if reward_table is not None else LINEAR_PLACEMENT_REWARDS,
+        dtype=torch.float32,
+        device=device,
+    )
     tot_gnorm = 0.0
     cond_ent_sum = np.zeros(_N_GROUPS, dtype=np.float64)
     cond_ent_cnt = np.zeros(_N_GROUPS, dtype=np.float64)
@@ -565,6 +602,8 @@ def ppo_update_step(
             step_ka_total_sum = 0.0
             step_ka_type_sum = 0.0
             step_ka_target_sum = 0.0
+            step_v_aux_gap_sum = 0.0
+            step_v_aux_mae_sum = 0.0
             step_ce_sum = np.zeros(_N_GROUPS, dtype=np.float64)
             step_ce_cnt = np.zeros(_N_GROUPS, dtype=np.float64)
             step_nonfinite = False
@@ -698,6 +737,11 @@ def ppo_update_step(
                 step_ka_total_sum += float(ka_tot.detach().item())
                 step_ka_type_sum += float(ka_type.detach().item())
                 step_ka_target_sum += float(ka_tgt.detach().item())
+                aux_probs = F.softmax(pl_logits.detach().float(), dim=-1)
+                expected_aux_r = (aux_probs * reward_table_t).sum(dim=-1)
+                v_aux_diff = value_pred.detach().float() - expected_aux_r
+                step_v_aux_gap_sum += float(v_aux_diff.mean().item())
+                step_v_aux_mae_sum += float(v_aux_diff.abs().mean().item())
 
             t0 = time.perf_counter()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_norm_clip).item())
@@ -754,6 +798,8 @@ def ppo_update_step(
             tot_kl_anchor_total += step_ka_total_sum / grad_accum
             tot_kl_anchor_type += step_ka_type_sum / grad_accum
             tot_kl_anchor_target += step_ka_target_sum / grad_accum
+            tot_v_aux_gap += step_v_aux_gap_sum / grad_accum
+            tot_v_aux_mae += step_v_aux_mae_sum / grad_accum
             tot_gnorm += grad_norm
             cond_ent_sum += step_ce_sum
             cond_ent_cnt += step_ce_cnt
@@ -839,6 +885,8 @@ def ppo_update_step(
         "kl_anchor_total": tot_kl_anchor_total / denom,
         "kl_anchor_type": tot_kl_anchor_type / denom,
         "kl_anchor_target": tot_kl_anchor_target / denom,
+        "v_vs_aux_reward_gap": float("nan") if no_measure else (tot_v_aux_gap / denom),
+        "v_vs_aux_reward_mae": float("nan") if no_measure else (tot_v_aux_mae / denom),
         "t_backward": t_backward,
         "t_optimizer": t_optimizer,
         "t_ddp_sync": t_ddp_sync,
@@ -952,6 +1000,7 @@ def _run_periodic_eval_rank0(
             greedy_mode="joint",
             max_wave_steps=train_cfg.rollout_max_wave_steps,
             max_consecutive_rejected=train_cfg.rollout_max_consecutive_rejected,
+            env_preset=train_cfg.env_preset,
         )
         out["eval_avg_placement"] = float(bot_res["avg_placement"])
         out["eval_top1_rate"] = float(bot_res["top1_rate"])
@@ -972,6 +1021,7 @@ def _run_periodic_eval_rank0(
                 greedy_mode="hierarchical",
                 max_wave_steps=train_cfg.rollout_max_wave_steps,
                 max_consecutive_rejected=train_cfg.rollout_max_consecutive_rejected,
+                env_preset=train_cfg.env_preset,
             )
             out["eval_hier_avg_placement"] = float(hier_res["avg_placement"])
             out["eval_hier_top1_rate"] = float(hier_res["top1_rate"])
@@ -1448,6 +1498,101 @@ def _validate_opponent_mix(opponent_mix: dict | None) -> dict[str, Any] | None:
     }
 
 
+_RUST_LIBRARY_KEYS: frozenset[str] = frozenset(
+    {
+        "library_path",
+        "curves_path",
+        "seats",
+        "rung_mix",
+        "max_rung",
+        "sigma",
+        "pool_size_per_round",
+        "k_nearest",
+        "late",
+        "extras",
+        "blocked_sha256",
+        "fail_on_dropped",
+    }
+)
+
+
+def _validate_rust_library(
+    rust_library: dict | None,
+    *,
+    controlled: tuple[int, ...],
+) -> dict[str, Any] | None:
+    """Validate Stage 3 `TrainConfig.rust_library` config (training rung capped at `<= 3.5` by default)."""
+    if rust_library is None:
+        return None
+    if not isinstance(rust_library, dict):
+        raise TypeError(f"rust_library must be a dict or None, got {type(rust_library).__name__}")
+    unknown = sorted(set(rust_library) - _RUST_LIBRARY_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown rust_library keys: {unknown}")
+
+    lib_path_raw = rust_library.get("library_path")
+    curves_path_raw = rust_library.get("curves_path")
+    if lib_path_raw is not None and not isinstance(lib_path_raw, str):
+        raise ValueError(f"rust_library.library_path must be a string or None, got {type(lib_path_raw).__name__}")
+    if curves_path_raw is not None and not isinstance(curves_path_raw, str):
+        raise ValueError(f"rust_library.curves_path must be a string or None, got {type(curves_path_raw).__name__}")
+
+    ctrl_set = set(int(c) for c in controlled)
+    raw_seats = rust_library.get("seats")
+    if raw_seats is None:
+        seats = [s for s in range(8) if s not in ctrl_set]
+    else:
+        if not isinstance(raw_seats, (list, tuple)) or not raw_seats:
+            raise ValueError("rust_library.seats must be a non-empty list of seat ints in 0..7")
+        seats = [_require_int_not_bool("rust_library.seats[]", s, min_val=0) for s in raw_seats]
+        if any(s >= 8 for s in seats) or len(set(seats)) != len(seats):
+            raise ValueError(f"rust_library.seats must be unique ints in 0..7, got {seats}")
+        if set(seats) & ctrl_set:
+            raise ValueError(f"rust_library.seats {seats} overlaps controlled seats {sorted(ctrl_set)}")
+
+    max_rung = _require_finite_float(
+        "rust_library.max_rung",
+        rust_library.get("max_rung", DEFAULT_STAGE3_MAX_TRAIN_RUNG),
+        min_val=1.0,
+        max_val=DEFAULT_STAGE3_MAX_TRAIN_RUNG,
+    )
+    rung_mix_raw = rust_library.get("rung_mix")
+    if rung_mix_raw is None:
+        rung_mix_raw = [{"rung": 2.0, "weight": 1.0}]
+    rung_mix = normalize_rung_mix(rung_mix_raw, max_rung=max_rung)
+
+    sigma = _require_finite_float("rust_library.sigma", rust_library.get("sigma", 0.25), min_val=0.0)
+    pool_size = _require_int_not_bool(
+        "rust_library.pool_size_per_round", rust_library.get("pool_size_per_round", 256), min_val=1
+    )
+    k_nearest = _require_int_not_bool("rust_library.k_nearest", rust_library.get("k_nearest", 8), min_val=1)
+    late = _require_int_not_bool("rust_library.late", rust_library.get("late", 20), min_val=1)
+    extras = bool(rust_library.get("extras", True))
+    fail_on_dropped = bool(rust_library.get("fail_on_dropped", True))
+    raw_blocked = rust_library.get("blocked_sha256")
+    if raw_blocked is None:
+        blocked_shas: list[str] = []
+    elif isinstance(raw_blocked, (list, tuple)) and all(isinstance(x, str) for x in raw_blocked):
+        blocked_shas = [x.strip().lower() for x in raw_blocked if x.strip()]
+    else:
+        raise ValueError("rust_library.blocked_sha256 must be a list of SHA-256 hex strings")
+
+    return {
+        "library_path": lib_path_raw,
+        "curves_path": curves_path_raw,
+        "seats": seats,
+        "rung_mix": rung_mix,
+        "max_rung": max_rung,
+        "sigma": sigma,
+        "pool_size_per_round": pool_size,
+        "k_nearest": k_nearest,
+        "late": late,
+        "extras": extras,
+        "fail_on_dropped": fail_on_dropped,
+        "blocked_sha256": blocked_shas,
+    }
+
+
 def _save_pool_snapshot_atomic(
     pool_dir: Path,
     filename: str,
@@ -1691,6 +1836,8 @@ def run_training(
         signal.signal(signal.SIGUSR1, _on_signal)
 
     _seed_everything(train_cfg.seed + rank * 1009)
+    assert_env_preset_supported(train_cfg.env_preset)
+    reward_schedule: PlacementRewardSchedule | None = validate_placement_reward_cfg(train_cfg.placement_reward)
     adapter = ObsAdapter(taverngym.layout())
     strict_emb = bool(model_cfg.use_text_emb and train_cfg.strict_text_emb)
     if strict_emb and _is_distributed(world_size) and text_emb_cache is None:
@@ -1809,7 +1956,20 @@ def run_training(
     resumed_curves_sha256: str | None = None
     resumed_library_rung_mix: list[tuple[float, float]] | None = None
     resumed_ckpt_had_library = False
+    resumed_rust_library_sha256: str | None = None
+    resumed_rust_curves_sha256: str | None = None
+    resumed_rust_library_rung_mix: list[tuple[float, float]] | None = None
+    resumed_rust_library_fp: dict[str, Any] | None = None
+    resumed_reward_fp: dict[str, Any] | None = None
+    resumed_ckpt_had_rust_library = False
+    cur_reward_fp = (
+        reward_schedule.resume_fingerprint()
+        if reward_schedule is not None
+        else PlacementRewardSchedule().resume_fingerprint()
+    )
     manifest_extra: dict[str, Any] = {}
+    if reward_schedule is not None:
+        manifest_extra.update(reward_schedule.manifest_fields())
     if resume:
         ckpt = ckpt_mgr.load_latest(map_location=device)
         if ckpt is not None:
@@ -1857,7 +2017,39 @@ def run_training(
                 or resumed_library_difficulty_state is not None
                 or int(ckpt_mix.get("library", 0) or 0) > 0
             )
+            if isinstance(ckpt.get("rust_library_sha256"), str) and ckpt["rust_library_sha256"]:
+                resumed_rust_library_sha256 = str(ckpt["rust_library_sha256"]).lower()
+            if isinstance(ckpt.get("rust_curves_sha256"), str) and ckpt["rust_curves_sha256"]:
+                resumed_rust_curves_sha256 = str(ckpt["rust_curves_sha256"]).lower()
+            ckpt_rlib = ckpt_tcfg.get("rust_library") if isinstance(ckpt_tcfg.get("rust_library"), dict) else None
+            if isinstance(ckpt.get("rust_library_rung_mix"), (list, tuple)) and ckpt["rust_library_rung_mix"]:
+                resumed_rust_library_rung_mix = normalize_rung_mix(
+                    [{"rung": item[0], "weight": item[1]} for item in ckpt["rust_library_rung_mix"]]
+                )
+            elif ckpt_rlib is not None and ckpt_rlib.get("rung_mix") is not None:
+                resumed_rust_library_rung_mix = normalize_rung_mix(ckpt_rlib["rung_mix"])
+            if isinstance(ckpt.get("rust_library_fingerprint"), dict):
+                resumed_rust_library_fp = dict(ckpt["rust_library_fingerprint"])
+            if isinstance(ckpt.get("reward_schedule_fingerprint"), dict):
+                resumed_reward_fp = dict(ckpt["reward_schedule_fingerprint"])
+            elif ckpt_tcfg.get("placement_reward") is not None:
+                prev_rs = validate_placement_reward_cfg(ckpt_tcfg.get("placement_reward"))
+                resumed_reward_fp = prev_rs.resume_fingerprint() if prev_rs is not None else None
+            else:
+                resumed_reward_fp = PlacementRewardSchedule().resume_fingerprint()
+            resumed_ckpt_had_rust_library = bool(
+                resumed_rust_library_sha256 is not None
+                or resumed_rust_curves_sha256 is not None
+                or resumed_rust_library_fp is not None
+                or ckpt_rlib is not None
+            )
             resumed_from_ckpt = True
+            if resumed_reward_fp is not None and resumed_reward_fp != cur_reward_fp:
+                raise ValueError(
+                    f"Cannot change placement_reward schedule across --resume "
+                    f"(checkpoint={resumed_reward_fp}, current={cur_reward_fp}); "
+                    "use --init-from to switch reward objectives."
+                )
             if rank == 0:
                 print(
                     f"[ppo_train] Resumed from iteration {start_iter} "
@@ -1950,6 +2142,172 @@ def run_training(
                 f"[ppo_train] KL anchor schedule inactive for remaining iters "
                 f"({start_iter + 1}..{train_cfg.total_iterations} >= end_iters={kl_anchor_cfg['end_iters']}); "
                 f"skipping ref_model load",
+                flush=True,
+            )
+
+    rust_library_cfg = _validate_rust_library(train_cfg.rust_library, controlled=controlled_seats)
+    cur_has_rust_library = rust_library_cfg is not None
+    if resumed_from_ckpt and resumed_ckpt_had_rust_library != cur_has_rust_library:
+        raise ValueError(
+            f"Cannot switch Stage 3 rust_library mode across --resume (checkpoint rust_library="
+            f"{resumed_ckpt_had_rust_library}, current config rust_library={cur_has_rust_library}); "
+            "use --init-from to start a new stage"
+        )
+    rust_library_sha256: str | None = resumed_rust_library_sha256
+    rust_curves_sha256: str | None = resumed_rust_curves_sha256
+    rust_library_rung_mix: list[tuple[float, float]] | None = None
+    rust_library_fp: dict[str, Any] | None = None
+    if rust_library_cfg is not None:
+        if not taverngym_capabilities()["has_library_spec"]:
+            raise RuntimeError("rust_library requires a taverngym build with Rust LibrarySpec support")
+        eff_rlib_path = (
+            Path(library_path)
+            if library_path is not None
+            else (Path(rust_library_cfg["library_path"]) if rust_library_cfg["library_path"] else None)
+        )
+        eff_rcurves_path = (
+            Path(curves_path)
+            if curves_path is not None
+            else (Path(rust_library_cfg["curves_path"]) if rust_library_cfg["curves_path"] else None)
+        )
+        if eff_rlib_path is None or eff_rcurves_path is None:
+            raise ValueError("rust_library requires both library_path (--library) and curves_path (--curves)")
+        if not eff_rlib_path.is_file():
+            raise FileNotFoundError(f"Stage 3 training opponent library not found: {eff_rlib_path}")
+        if not eff_rcurves_path.is_file():
+            raise FileNotFoundError(f"Stage 3 tier curves file not found: {eff_rcurves_path}")
+
+        rust_library_sha256 = _sha256_file(eff_rlib_path).lower()
+        rust_curves_sha256 = _sha256_file(eff_rcurves_path).lower()
+        rust_library_rung_mix = rust_library_cfg["rung_mix"]
+        rust_mix_str = format_rung_mix(rust_library_rung_mix)
+        rust_library_fp = {
+            "library_sha256": rust_library_sha256,
+            "curves_sha256": rust_curves_sha256,
+            "rung_mix": rust_mix_str,
+            "seats": list(rust_library_cfg["seats"]),
+            "max_rung": float(rust_library_cfg["max_rung"]),
+            "sigma": float(rust_library_cfg["sigma"]),
+            "pool_size_per_round": int(rust_library_cfg["pool_size_per_round"]),
+            "k_nearest": int(rust_library_cfg["k_nearest"]),
+            "late": int(rust_library_cfg["late"]),
+            "extras": bool(rust_library_cfg["extras"]),
+            "seed": int(train_cfg.seed),
+        }
+        if resumed_from_ckpt:
+            if resumed_rust_library_sha256 is None or resumed_rust_curves_sha256 is None:
+                raise ValueError(
+                    "Cannot --resume Stage 3 rust_library run: checkpoint missing rust_library_sha256/rust_curves_sha256"
+                )
+            if rust_library_sha256 != resumed_rust_library_sha256:
+                raise ValueError(
+                    f"Resumed rust_library sha256 mismatch: checkpoint recorded {resumed_rust_library_sha256[:12]}, "
+                    f"got {rust_library_sha256[:12]} ({eff_rlib_path.name})"
+                )
+            if rust_curves_sha256 != resumed_rust_curves_sha256:
+                raise ValueError(
+                    f"Resumed rust_curves sha256 mismatch: checkpoint recorded {resumed_rust_curves_sha256[:12]}, "
+                    f"got {rust_curves_sha256[:12]} ({eff_rcurves_path.name})"
+                )
+            if not rung_mix_equal(rust_library_rung_mix, resumed_rust_library_rung_mix):
+                raise ValueError(
+                    f"Resumed rust_library rung_mix mismatch: checkpoint recorded "
+                    f"{format_rung_mix(resumed_rust_library_rung_mix)!r}, got {rust_mix_str!r}"
+                )
+            if resumed_rust_library_fp is not None and resumed_rust_library_fp != rust_library_fp:
+                diff_keys = sorted(
+                    k for k in set(resumed_rust_library_fp) | set(rust_library_fp)
+                    if resumed_rust_library_fp.get(k) != rust_library_fp.get(k)
+                )
+                raise ValueError(
+                    f"Cannot change rust_library compilation settings across --resume (changed keys: {diff_keys}); "
+                    "use --init-from to start a new stage."
+                )
+
+        rlib_entries, rlib_meta = load_library(eff_rlib_path)
+        _validate_training_library_meta(
+            eff_rlib_path, rlib_meta, rust_library_cfg["blocked_sha256"], entries=rlib_entries
+        )
+        if train_cfg.env_preset == "37.2" and rlib_meta.get("env_preset") != "37.2":
+            raise ValueError(
+                f"rust_library with env_preset='37.2' requires a 37.2 training library, "
+                f"got env_preset={rlib_meta.get('env_preset')!r}"
+            )
+        if not rlib_entries:
+            raise ValueError(f"Stage 3 training opponent library is empty: {eff_rlib_path.name}")
+        rcurves, rcurves_meta = load_tier_curves(eff_rcurves_path)
+        validate_stage3_curves_meta(
+            eff_rcurves_path,
+            rcurves,
+            rcurves_meta,
+            expected_preset=train_cfg.env_preset,
+            require_t5=(train_cfg.env_preset == "37.2"),
+        )
+
+        # Rank-decorrelated run_seed prevents identical opponent draws across DDP GPUs
+        rank_run_seed = derive_rank_run_seed(int(train_cfg.seed), int(rank), tag="train_rust_lib")
+        shared_compile_seed = derive_rank_run_seed(int(train_cfg.seed), 0, tag="train_rust_compile")
+        rust_spec, rust_cstats = compile_rust_library_spec(
+            group_by_turn(rlib_entries),
+            rcurves,
+            seats=rust_library_cfg["seats"],
+            rung_mix=rust_library_rung_mix,
+            sigma=rust_library_cfg["sigma"],
+            pool_size_per_round=rust_library_cfg["pool_size_per_round"],
+            k_nearest=rust_library_cfg["k_nearest"],
+            run_seed=rank_run_seed,
+            late=rust_library_cfg["late"],
+            extras=rust_library_cfg["extras"],
+            compile_seed=shared_compile_seed,
+            max_rung=rust_library_cfg["max_rung"],
+        )
+
+        # Verify zero lib_errors / dropped extras on rank 0 and broadcast status to avoid DDP deadlock
+        verify_payload: dict[str, Any] = {"ok": True}
+        if rank == 0:
+            try:
+                verify_rust_library_spec(
+                    rust_spec,
+                    preset=train_cfg.env_preset,
+                    controlled=controlled_seats,
+                    check_steps=4,
+                    fail_on_dropped=rust_library_cfg["fail_on_dropped"],
+                )
+            except Exception as exc:
+                verify_payload = {"ok": False, "err_type": type(exc).__name__, "err_msg": str(exc)}
+        if _is_distributed(world_size):
+            vbox: list[Any] = [verify_payload if rank == 0 else None]
+            dist.broadcast_object_list(vbox, src=0)
+            verify_payload = vbox[0]
+        if not verify_payload.get("ok", False):
+            raise _reconstruct_rank0_error(
+                str(verify_payload.get("err_type", "RuntimeError")),
+                str(verify_payload.get("err_msg", "Rust LibrarySpec verification failed")),
+            )
+
+        runner.library = rust_spec
+        fixed_collector = FixedStepRolloutCollector(runner, controlled=controlled_seats, library=rust_spec)
+        manifest_extra.update(
+            {
+                "library_name": eff_rlib_path.name,
+                "library_sha256": rust_library_sha256,
+                "curves_name": eff_rcurves_path.name,
+                "curves_sha256": rust_curves_sha256,
+                "rust_lib_seats": list(rust_library_cfg["seats"]),
+                "rust_lib_rung_mix": rust_mix_str,
+                "rust_lib_max_rung": float(rust_library_cfg["max_rung"]),
+                "rust_lib_pool_size": int(rust_library_cfg["pool_size_per_round"]),
+                "rust_lib_late": int(rust_library_cfg["late"]),
+                "rust_lib_sigma": float(rust_library_cfg["sigma"]),
+                "rust_lib_k_nearest": int(rust_library_cfg["k_nearest"]),
+                "rust_lib_extras": bool(rust_library_cfg["extras"]),
+            }
+        )
+        if rank == 0:
+            print(
+                f"[ppo_train] Compiled Rust LibrarySpec ({eff_rlib_path.name}, sha={rust_library_sha256[:12]}, "
+                f"seats={rust_library_cfg['seats']}, mix={rust_mix_str}, late={rust_library_cfg['late']}, "
+                f"entries={rust_cstats['total_entries']}, scale_in_0.5_2={rust_cstats['frac_scale_in_0p5_to_2p0']*100:.1f}%)",
                 flush=True,
             )
 
@@ -2252,6 +2610,15 @@ def run_training(
                     ),
                     "library_sha256": library_sha256,
                     "curves_sha256": curves_sha256,
+                    "rust_library_sha256": rust_library_sha256,
+                    "rust_curves_sha256": rust_curves_sha256,
+                    "rust_library_rung_mix": (
+                        [[float(r), float(w)] for r, w in rust_library_rung_mix]
+                        if rust_library_rung_mix is not None
+                        else None
+                    ),
+                    "rust_library_fingerprint": rust_library_fp,
+                    "reward_schedule_fingerprint": cur_reward_fp,
                     "kl_anchor_ref_sha256": kl_anchor_ref_sha256,
                     "model_cfg": asdict(model_cfg),
                     "train_cfg": asdict(train_cfg),
@@ -2410,6 +2777,14 @@ def run_training(
                         turn_index=_lib_index,
                     )
 
+            iter_reward_alpha = (
+                float(reward_schedule.alpha_at(total_decisions)) if reward_schedule is not None else 0.0
+            )
+            iter_reward_table = (
+                reward_schedule.table_at(total_decisions)
+                if reward_schedule is not None
+                else LINEAR_PLACEMENT_REWARDS
+            )
             try:
                 if fixed_collector is not None:
                     batch = fixed_collector.collect(
@@ -2426,6 +2801,8 @@ def run_training(
                         diag_sample_frac=float(train_cfg.diag_sample_frac),
                         diag_rng_seed=train_cfg.seed + rank * 1_000_003 + it * 7919,
                         calib=(it % 10 == 0),
+                        reward_schedule=reward_schedule,
+                        total_decisions=total_decisions,
                     )
                 else:
                     batch = collect_complete_episodes(
@@ -2445,6 +2822,8 @@ def run_training(
                         calib=(it % 10 == 0),
                         opponent_mixer=opponent_mixer,
                         library_factory=iter_lib_factory,
+                        reward_schedule=reward_schedule,
+                        total_decisions=total_decisions,
                     )
             finally:
                 if dump_armed:
@@ -2459,6 +2838,36 @@ def run_training(
                 _refresh_dashboard_rank0()
                 break
             assert batch is not None
+
+            # Aggregate Rust LibrarySpec runtime errors/drops across ALL ranks BEFORE ppo_update_step()
+            # so any rank hitting an injection fault aborts in lockstep before updating weights.
+            rust_err_t = torch.tensor(
+                [
+                    float(batch.stats.get("rust_lib_errors", 0.0)),
+                    float(batch.stats.get("rust_lib_dropped_trinkets", 0.0)),
+                    float(batch.stats.get("rust_lib_dropped_secrets", 0.0)),
+                ],
+                dtype=torch.float64,
+                device=device,
+            )
+            if _is_distributed(world_size):
+                dist.all_reduce(rust_err_t, op=dist.ReduceOp.SUM)
+            g_rust_lib_errors = float(rust_err_t[0].item())
+            g_rust_dropped_trinkets = float(rust_err_t[1].item())
+            g_rust_dropped_secrets = float(rust_err_t[2].item())
+            if rust_library_cfg is not None:
+                if g_rust_lib_errors > 0.0:
+                    raise RuntimeError(
+                        f"Aborting iter {it} before PPO update: Rust LibrarySpec reported "
+                        f"rust_lib_errors={int(g_rust_lib_errors)} across ranks"
+                    )
+                if rust_library_cfg["fail_on_dropped"] and (
+                    g_rust_dropped_trinkets > 0.0 or g_rust_dropped_secrets > 0.0
+                ):
+                    raise RuntimeError(
+                        f"Aborting iter {it} before PPO update: Rust LibrarySpec dropped extras "
+                        f"(trinkets={int(g_rust_dropped_trinkets)}, secrets={int(g_rust_dropped_secrets)})"
+                    )
 
             current_lr = _scheduled_lr(it, train_cfg)
             for pg in optimizer.param_groups:
@@ -2480,6 +2889,7 @@ def run_training(
                 ref_model=ref_model,
                 kl_anchor_beta=kl_beta,
                 max_first_mb_kl_anchor=(1e-6 if (it == 1 and same_init_and_ref and kl_beta > 0.0) else None),
+                reward_table=iter_reward_table,
             )
             t_upd = time.perf_counter() - t_upd0
 
@@ -2621,6 +3031,11 @@ def run_training(
                     "world_size": world_size,
                     "precision": train_cfg.precision,
                     "allow_tf32": train_cfg.allow_tf32,
+                    "reward_scheme": reward_schedule.scheme if reward_schedule is not None else "linear",
+                    "reward_alpha": iter_reward_alpha,
+                    "rust_lib_errors": g_rust_lib_errors,
+                    "rust_lib_dropped_trinkets": g_rust_dropped_trinkets,
+                    "rust_lib_dropped_secrets": g_rust_dropped_secrets,
                     "completed_games": g_games,
                     "valid_placement_games": g_valid,
                     "avg_placement": (roll_vec[2].item() / g_valid) if g_valid > 0.0 else 4.5,

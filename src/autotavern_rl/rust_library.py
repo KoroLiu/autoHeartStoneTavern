@@ -10,6 +10,7 @@ Matches `crates/taverngym/src/batch.rs::LibrarySpec`, `LibEntry`, `LibPool`, and
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import struct
@@ -17,7 +18,10 @@ from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import Any
 
+import numpy as np
 import taverngym
+
+from autotavern_rl.env_runner import assert_env_preset_supported, build_env_config
 
 _ONE_F64_BITS: int = struct.unpack("<Q", struct.pack("<d", 1.0))[0]
 
@@ -212,3 +216,229 @@ def build_rust_library_spec(
         "heroes": heroes_list,
         "hero_cum_bits": hero_cum_bits,
     }
+
+
+def derive_rank_run_seed(base_seed: int, rank: int, *, tag: str = "train") -> int:
+    """Derive a deterministic, rank-decorrelated u64 `run_seed` for Rust `LibrarySpec`."""
+    digest = hashlib.blake2b(f"{tag}:{int(base_seed)}:{int(rank)}".encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "little", signed=False)
+
+
+def extrapolate_curve_turns(
+    curve: Mapping[int, float],
+    *,
+    target_max_turn: int = 20,
+    growth_window: int = 3,
+    min_growth: float = 1.05,
+    max_growth: float = 1.35,
+    default_growth: float = 1.20,
+) -> dict[int, float]:
+    """Extend a per-turn strength curve (e.g. turns 1..15) out to `target_max_turn` via clamped geometric growth."""
+    if not curve:
+        raise ValueError("curve must be non-empty")
+    out = {int(t): float(v) for t, v in sorted(curve.items())}
+    max_t = max(out)
+    target_t = int(target_max_turn)
+    if target_t <= max_t:
+        return out
+
+    # Estimate geometric growth per turn over the last `growth_window` intervals (e.g. T12->T15)
+    t_lo = max(min(out), max_t - max(1, int(growth_window)))
+    v_lo = out.get(t_lo, 0.0)
+    v_hi = out.get(max_t, 0.0)
+    span = max_t - t_lo
+    if span > 0 and v_lo > 0.0 and v_hi > 0.0:
+        raw_g = (v_hi / v_lo) ** (1.0 / float(span))
+        growth = float(min(max(raw_g, float(min_growth)), float(max_growth)))
+    else:
+        growth = float(default_growth)
+
+    cur = float(v_hi)
+    for t in range(max_t + 1, target_t + 1):
+        cur *= growth
+        out[t] = float(cur)
+    return out
+
+
+def compile_rust_library_spec(
+    entries_by_turn: Mapping[int, Sequence[Mapping[str, Any]]],
+    curves: Mapping[str, Mapping[int, float]],
+    *,
+    seats: Sequence[int],
+    rung_mix: Sequence[tuple[float, float]],
+    sigma: float = 0.25,
+    pool_size_per_round: int = 256,
+    k_nearest: int = 8,
+    run_seed: int = 0,
+    late: int = 20,
+    extras: bool = True,
+    compile_seed: int = 0,
+    max_rung: float | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Pre-materialize a multi-rung (or single-tier) scaled Rust `LibrarySpec` with extrapolated late rounds.
+
+    Rust `LibrarySpec` samples pre-built `LibEntry` records per `(round, seat)` with zero runtime Python
+    round-trips and no dynamic stat scaling. This compiler pre-samples `pool_size_per_round` scaled entries
+    for every round `1..late` using log-normal `target * exp(N(0, sigma))` + `k_nearest` matching, encoding
+    exact `rung_mix` probabilities into `weights_by_round` (`cum_bits`).
+    """
+    from autotavern_rl.opponent_library import LibraryTurnIndex, interpolate_tier_curve, scale_entry
+
+    if not rung_mix:
+        raise ValueError("rung_mix must be non-empty")
+    if int(pool_size_per_round) < 1:
+        raise ValueError(f"pool_size_per_round must be >= 1, got {pool_size_per_round}")
+    if int(late) < 1:
+        raise ValueError(f"late must be >= 1, got {late}")
+    if float(sigma) < 0.0 or not math.isfinite(float(sigma)):
+        raise ValueError(f"sigma must be finite and >= 0, got {sigma!r}")
+
+    norm_mix: list[tuple[float, float]] = []
+    w_sum = 0.0
+    for r_raw, p_raw in rung_mix:
+        rf, pf = float(r_raw), float(p_raw)
+        if max_rung is not None and rf > float(max_rung) + 1e-9:
+            raise ValueError(f"rung {rf} exceeds max_rung={max_rung}")
+        if pf <= 0.0 or not math.isfinite(pf):
+            raise ValueError(f"rung weight must be positive and finite, got {p_raw!r}")
+        norm_mix.append((rf, pf))
+        w_sum += pf
+    norm_mix = [(r, p / w_sum) for r, p in norm_mix]
+
+    index = LibraryTurnIndex(entries_by_turn)  # type: ignore[arg-type]
+    sorted_keys = index.sorted_keys
+
+    # Precompute interpolated + extrapolated curves for every rung in `norm_mix`
+    rung_curves: list[tuple[float, float, dict[int, float]]] = []
+    for rf, pf in norm_mix:
+        base_c = interpolate_tier_curve(curves, rf)
+        ext_c = extrapolate_curve_turns(base_c, target_max_turn=int(late))
+        rung_curves.append((rf, pf, ext_c))
+
+    # Allocate exact entry counts per rung per round (every active rung gets >= 1 entry);
+    # per-entry weight = prob_i / count_i so total draw probability of rung_i equals prob_i exactly.
+    n_rungs = len(rung_curves)
+    pool_m = max(int(pool_size_per_round), n_rungs)
+    raw_counts = [max(1, int(round(pf * pool_m))) for _, pf, _ in rung_curves]
+    while sum(raw_counts) > pool_m:
+        # Trim from the largest bucket > 1
+        idx_max = max((i for i, c in enumerate(raw_counts) if c > 1), key=lambda i: raw_counts[i])
+        raw_counts[idx_max] -= 1
+    while sum(raw_counts) < pool_m:
+        idx_best = max(range(n_rungs), key=lambda i: rung_curves[i][1] * pool_m - raw_counts[i])
+        raw_counts[idx_best] += 1
+
+    entries_by_round: dict[int, list[dict[str, Any]]] = {}
+    weights_by_round: dict[int, list[float]] = {}
+    scale_n = 0
+    scale_in_band = 0
+    rng = np.random.default_rng(int(compile_seed) & ((1 << 64) - 1))
+
+    for r_turn in range(1, int(late) + 1):
+        below = [t for t in sorted_keys if t <= r_turn]
+        src_turn = max(below) if below else min(sorted_keys)
+        round_entries: list[dict[str, Any]] = []
+        round_weights: list[float] = []
+        for (rf, pf, ext_c), cnt in zip(rung_curves, raw_counts):
+            target_v = float(ext_c[r_turn])
+            entry_w = float(pf) / float(cnt)
+            for _ in range(cnt):
+                goal = target_v * (math.exp(float(rng.normal(0.0, float(sigma)))) if float(sigma) > 0.0 else 1.0)
+                lg = math.log(max(goal, 1e-6))
+                nonempty, chosen_idx = index.pick_k_nearest_indices(src_turn, lg, int(k_nearest))
+                picked = nonempty[int(chosen_idx[int(rng.integers(0, len(chosen_idx)))])]
+                scaled, scale = scale_entry(picked, goal, 0.0, rng)
+                lib_entry = extract_lib_entry_from_player(
+                    scaled,
+                    include_extras=bool(extras),
+                    zero_pool_copies=True,
+                )
+                round_entries.append(lib_entry)
+                round_weights.append(entry_w)
+                scale_n += 1
+                if 0.5 <= float(scale) <= 2.0:
+                    scale_in_band += 1
+        entries_by_round[r_turn] = round_entries
+        weights_by_round[r_turn] = round_weights
+
+    spec = build_rust_library_spec(
+        seats=seats,
+        entries_by_round=entries_by_round,
+        run_seed=int(run_seed),
+        late=int(late),
+        extras=bool(extras),
+        weights_by_round=weights_by_round,
+    )
+    stats = {
+        "n_rounds": int(late),
+        "pool_size_per_round": int(pool_m),
+        "total_entries": len(spec["entries"]),
+        "scale_n": int(scale_n),
+        "scale_in_half_to_two": int(scale_in_band),
+        "frac_scale_in_0p5_to_2p0": float(scale_in_band / scale_n) if scale_n > 0 else 0.0,
+        "rung_mix": [(round(r, 6), round(p, 6)) for r, p in norm_mix],
+        "extras": bool(extras),
+    }
+    return spec, stats
+
+
+def parse_lib_info(raw: Any) -> tuple[int, int, int]:
+    """Normalize `BatchEnv.lib_info()` (dict or 3-tuple) into `(fallbacks, dropped_trinkets, dropped_secrets)`."""
+    if isinstance(raw, Mapping):
+        return (
+            int(raw.get("fallbacks", 0)),
+            int(raw.get("dropped_trinkets", 0)),
+            int(raw.get("dropped_secrets", 0)),
+        )
+    fb, dt, ds = raw
+    return int(fb), int(dt), int(ds)
+
+
+def verify_rust_library_spec(
+    spec: Mapping[str, Any],
+    *,
+    preset: str | None = "37.2",
+    controlled: Sequence[int] | None = None,
+    check_steps: int = 8,
+    fail_on_dropped: bool = True,
+) -> dict[str, int]:
+    """Instantiate a tiny `BatchEnv` with `spec`, step `check_steps`, and enforce zero lib errors/drops."""
+    eff_preset = assert_env_preset_supported(preset)
+    lib_seats = {int(s) for s in spec.get("seats") or ()}
+    if controlled is None:
+        free_seats = [s for s in range(8) if s not in lib_seats]
+        if not free_seats:
+            raise ValueError("LibrarySpec occupies all 8 seats; cannot select a controlled seat for verification")
+        ctrl = (free_seats[0],)
+    else:
+        ctrl = tuple(int(s) for s in controlled)
+    env = taverngym.BatchEnv(
+        n_games=2,
+        seed=12_345,
+        controlled=ctrl,
+        config=build_env_config(preset=eff_preset),
+        threads=1,
+        library=dict(spec),
+    )
+    for _ in range(max(1, int(check_steps))):
+        obs = env.observe()
+        mask = obs["action_mask"]
+        acts = np.where(mask[:, 0], 0, mask.argmax(axis=1)).astype(np.int64)
+        env.step(acts)
+
+    lib_errors = int(env.lib_errors())
+    fallbacks, dropped_trinkets, dropped_secrets = parse_lib_info(env.lib_info())
+    report = {
+        "lib_errors": lib_errors,
+        "lib_fallbacks": fallbacks,
+        "dropped_trinkets": dropped_trinkets,
+        "dropped_secrets": dropped_secrets,
+    }
+    if lib_errors > 0:
+        raise RuntimeError(f"Rust LibrarySpec verification failed: lib_errors={lib_errors}")
+    if fail_on_dropped and (report["dropped_trinkets"] > 0 or report["dropped_secrets"] > 0):
+        raise RuntimeError(
+            f"Rust LibrarySpec verification failed with dropped extras: "
+            f"trinkets={report['dropped_trinkets']}, secrets={report['dropped_secrets']}"
+        )
+    return report

@@ -30,8 +30,9 @@ import torch
 
 from autotavern_rl import artifact_sync
 from autotavern_rl.arena import HELD_OUT, load_policy, play_tables, rate
+from autotavern_rl.env_runner import assert_env_preset_supported, taverngym_capabilities
 from autotavern_rl.eval_bench import EvalInterrupted, evaluate_tavernbench
-from autotavern_rl.eval_r1 import TIERS, _write_jsonl_atomic, evaluate_r1, merge_r1
+from autotavern_rl.eval_r1 import DEFAULT_TIERS, LIBRARY_BACKENDS, TIERS, _write_jsonl_atomic, evaluate_r1, merge_r1
 from autotavern_rl.provenance import build_manifest, write_manifest
 from autotavern_rl.stats import SEEDSET_ACCEPT, SEEDSET_FINAL, SEEDSET_SELECT, SEEDSET_SMOKE
 
@@ -194,6 +195,10 @@ class _Suite:
         self.stop = stop
         self.device = torch.device(args.device)
         self.seedset = SEEDSETS[args.seedset]
+        self.env_preset = assert_env_preset_supported(getattr(args, "env_preset", None))
+        self.r1_backend = str(getattr(args, "r1_backend", "auto"))
+        self.r1_rust_pool_size = int(getattr(args, "r1_rust_pool_size", 256))
+        self.r1_rust_late = int(getattr(args, "r1_rust_late", 20))
         self._snapshot_inputs()
 
     def _snapshot_inputs(self) -> None:
@@ -246,7 +251,7 @@ class _Suite:
     # ---------------------------------------------------------------- config / bookkeeping
     def _config(self, ckpt_sha: str) -> dict[str, Any]:
         a = self.args
-        return {
+        cfg: dict[str, Any] = {
             "ckpt_sha256": ckpt_sha,
             "seedset": a.seedset,
             "r1_tiers": list(a.r1_tiers),
@@ -263,6 +268,13 @@ class _Suite:
             "curves_sha256": self.curves_sha,
             "bench_sha256": self.bench_sha,
         }
+        if self.env_preset is not None or self.r1_backend != "auto":
+            cfg["env_preset"] = self.env_preset
+            cfg["r1_backend"] = self.r1_backend
+            cfg["r1_rust_pool_size"] = self.r1_rust_pool_size
+            cfg["r1_rust_late"] = self.r1_rust_late
+            cfg["sim_source_hash"] = taverngym_capabilities().get("source_hash")
+        return cfg
 
     def _upload(self, d: Path, name: str, files: list[Path]) -> None:
         if not self.args.push_run or not artifact_sync.is_configured():
@@ -284,6 +296,31 @@ class _Suite:
                 if self.stop.is_set():
                     raise EvalInterrupted("stop requested")
                 self._check_inputs_unchanged()
+                preset_tag = f"/preset:{self.env_preset}" if self.env_preset else ""
+                if tier == "T0":
+                    cond_str = f"bots{preset_tag}"
+                else:
+                    eff_be = (
+                        "rust"
+                        if (
+                            self.r1_backend == "rust"
+                            or (
+                                self.r1_backend == "auto"
+                                and self.env_preset == "37.2"
+                                and taverngym_capabilities()["has_library_spec"]
+                            )
+                        )
+                        else "python"
+                    )
+                    be_tag = (
+                        f"/be:rust:p{self.r1_rust_pool_size}:l{self.r1_rust_late}"
+                        if eff_be == "rust"
+                        else ""
+                    )
+                    cond_str = (
+                        f"lib:{(self.library_sha or '-')[:12]}/curves:{(self.curves_sha or '-')[:12]}"
+                        f"{preset_tag}{be_tag}"
+                    )
                 res = evaluate_r1(
                     model,
                     adapter,
@@ -299,9 +336,11 @@ class _Suite:
                     curve_source=self.curve_meta.get("curve_source"),
                     k_offset=k0,
                     should_stop=self.stop.is_set,
-                    condition=f"lib:{(self.library_sha or '-')[:12]}/curves:{(self.curves_sha or '-')[:12]}"
-                    if tier != "T0"
-                    else "bots",
+                    condition=cond_str,
+                    env_preset=self.env_preset,
+                    library_backend=self.r1_backend,
+                    rust_pool_size=self.r1_rust_pool_size,
+                    rust_late=self.r1_rust_late,
                 )
                 try:
                     self._check_inputs_unchanged()
@@ -352,12 +391,20 @@ class _Suite:
                 should_stop=self.stop.is_set,
             )
         self._check_inputs_unchanged()
+        compat_note = "cross_patch_37_0_2_tasks" if self.env_preset == "37.2" else None
+        if compat_note is not None:
+            res["r2_compat_note"] = compat_note
+            if isinstance(res.get("manifest"), dict):
+                res["manifest"].setdefault("extra", {})["r2_compat_note"] = compat_note
         _write_json(d / f"{key}.json", res)
-        return {
+        head_r2: dict[str, Any] = {
             "decision_accuracy": res["decision_accuracy"],
             "groups": {g: v["acc"] for g, v in res["groups"].items()},
             "fallback_count": res["fallback_count"],
         }
+        if compat_note is not None:
+            head_r2["r2_compat_note"] = compat_note
+        return head_r2
 
     def _r3(self, model, name: str, info: dict, d: Path) -> dict:
         a = self.args
@@ -388,6 +435,7 @@ class _Suite:
                     out_tables=pt,
                     k_offset=k0,
                     should_stop=self.stop.is_set,
+                    env_preset=self.env_preset,
                 )
             tables += _read_jsonl(pt)
         tables.sort(key=lambda t: t["k"])
@@ -402,9 +450,15 @@ class _Suite:
                     "candidate_minus_ref": diff,
                     "candidate_above_ref": diff > 0,
                 }
+        cross_rules_note = (
+            "contains_legacy_held_out_names_under_37_2"
+            if (self.env_preset == "37.2" and bool(set(policies) & set(HELD_OUT)))
+            else None
+        )
         out = {
             "candidate": name,
             "decoding": decoding,
+            "env_preset": self.env_preset,
             "seedset": self.seedset,
             "n_tables": len(tables),
             "truncated": sum(1 for t in tables if t["truncated"]),
@@ -419,7 +473,13 @@ class _Suite:
                 model=model,
                 seedset=self.seedset,
                 n_gpus=1 if self.device.type == "cuda" else 0,
-                extra={"label": name, "decoding": decoding, "n_tables": len(tables)},
+                extra={
+                    "label": name,
+                    "decoding": decoding,
+                    "env_preset": self.env_preset,
+                    "r3_cross_rules_note": cross_rules_note,
+                    "n_tables": len(tables),
+                },
             ),
         }
         _write_jsonl_atomic(d / "r3_tables.jsonl", tables)
@@ -454,7 +514,14 @@ class _Suite:
                 model=model,
                 seedset=self.seedset,
                 n_gpus=1 if self.device.type == "cuda" else 0,
-                extra={"label": name, "seedset_name": self.args.seedset, "ckpt_name": ckpt.name, "ckpt_sha256": ckpt_sha},
+                extra={
+                    "label": name,
+                    "seedset_name": self.args.seedset,
+                    "env_preset": self.env_preset,
+                    "library_backend": self.r1_backend,
+                    "ckpt_name": ckpt.name,
+                    "ckpt_sha256": ckpt_sha,
+                },
             )
             _write_json(d / "manifest.json", man)
             self._upload(d, name, [d / "manifest.json"])
@@ -549,9 +616,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--name", required=True, help="Eval label (watch mode: prefix; `<name>_stepNNNNNNNN`)")
     ap.add_argument("--out", required=True, help="Output root, e.g. <run>/evals")
     ap.add_argument("--seedset", choices=sorted(SEEDSETS), default="accept")
-    ap.add_argument("--r1-tiers", type=_csv, default=list(TIERS))
+    ap.add_argument("--env-preset", default=None, help="Optional TavernGym RulesConfig preset (e.g. '37.2')")
+    ap.add_argument("--r1-tiers", type=_csv, default=list(DEFAULT_TIERS))
     ap.add_argument("--r1-games", type=int, default=512)
     ap.add_argument("--r1-chunk", type=int, default=64, help="Games per resumable R1 chunk")
+    ap.add_argument(
+        "--r1-backend",
+        choices=LIBRARY_BACKENDS,
+        default="auto",
+        help="R1 library injection backend ('auto': rust for preset=37.2, else python)",
+    )
+    ap.add_argument("--r1-rust-pool-size", type=int, default=256, help="Entries per round in Rust R1 LibrarySpec")
+    ap.add_argument("--r1-rust-late", type=int, default=20, help="Extrapolated late turn in Rust R1 LibrarySpec")
     ap.add_argument("--r2", type=_csv, default=["network", "lookahead"])
     ap.add_argument("--r2-max-per-scenario", type=int, default=None, help="Smoke only; default = all 288 tasks")
     ap.add_argument("--lookahead-sims", type=int, default=256)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from autotavern_rl.action_filter import A_MOVE_START, F_TURN, ActionFilter
 from autotavern_rl.diagnose import TurnStatsAccumulator, move_undo_count, turn_snapshot
 from autotavern_rl.env_runner import EnvRunner
 from autotavern_rl.obs_adapter import ObsAdapter
+from autotavern_rl.placement_reward import PlacementRewardSchedule
+from autotavern_rl.rust_library import parse_lib_info
 
 
 @dataclass
@@ -267,6 +270,8 @@ def collect_complete_episodes(
     calib: bool = False,
     opponent_mixer: Any | None = None,
     library_factory: Callable[[int, int], Any] | None = None,
+    reward_schedule: PlacementRewardSchedule | None = None,
+    total_decisions: int = 0,
 ) -> RolloutBatch | None:
     """Collect wave-complete, strictly on-policy episodes until `target_decisions` is reached.
 
@@ -789,6 +794,8 @@ def collect_complete_episodes(
                         # attach it to its last action
                         if int(slot_i) not in step_meta and float(rewards[slot_i]) != 0.0:
                             sb["reward"][-1] += float(rewards[slot_i])
+                        if reward_schedule is not None and 1 <= pl_val <= 8:
+                            sb["reward"][-1] += reward_schedule.delta_for_placement(pl_val, total_decisions)
                         _finalize_slot(sb, pl_val)
 
                     # Guard 2: detect consecutive rejected actions on active, still-unfinished slots
@@ -992,6 +999,7 @@ class FixedStepRolloutCollector:
 
         assert self._env is not None
         self._reset_counter += 1
+        old_index = int(self._env.episode_index(int(game_i))) if hasattr(self._env, "episode_index") else 0
         reseed = int(self.runner.base_seed) + 7_000_003 + self._reset_counter * 104_729 + int(game_i)
         kwargs: dict[str, Any] = {
             "n_games": 1,
@@ -1003,7 +1011,15 @@ class FixedStepRolloutCollector:
         if self._library is not None:
             kwargs["library"] = self._library
         fresh = taverngym.BatchEnv(**kwargs)
-        self._env.load(int(game_i), fresh.save(0))
+        raw_saved = fresh.save(0)
+        if self._library is not None:
+            st = json.loads(raw_saved)
+            # Advance Episode.index past prior episodes so Rust LibrarySpec::game_seed(gi, index)
+            # never replays index-0 opponent draws after a fuse reset.
+            st["index"] = (old_index + 1 + self._reset_counter * 1009) & 0xFFFFFFFFFFFFFFFF
+            st["lib_turn"] = []
+            raw_saved = json.dumps(st)
+        self._env.load(int(game_i), raw_saved)
 
         g_slot = np.asarray([int(game_i)], dtype=np.int64)
         if self._action_filter is not None:
@@ -1029,6 +1045,8 @@ class FixedStepRolloutCollector:
         diag_sample_frac: float = 0.0,
         diag_rng_seed: int = 0,
         calib: bool = False,
+        reward_schedule: PlacementRewardSchedule | None = None,
+        total_decisions: int = 0,
     ) -> RolloutBatch | None:
         if rollout_steps <= 0:
             raise ValueError(f"rollout_steps must be positive, got {rollout_steps}")
@@ -1339,6 +1357,8 @@ class FixedStepRolloutCollector:
                         sb = slot_buf[si]
                         if si not in accepted_slots and len(sb["action"]) > 0 and float(rewards[si]) != 0.0:
                             sb["reward"][-1] += float(rewards[si])
+                        if reward_schedule is not None and len(sb["action"]) > 0 and 1 <= pl_val <= 8:
+                            sb["reward"][-1] += reward_schedule.delta_for_placement(pl_val, total_decisions)
                         _emit_segment(sb, placement=pl_val)
                         slot_buf[si] = _empty_sb()
                         consec_rejected[si] = 0
@@ -1426,6 +1446,9 @@ class FixedStepRolloutCollector:
         }
 
         lib_errors = int(env.lib_errors()) if (self._library is not None and hasattr(env, "lib_errors")) else 0
+        lib_fallbacks = lib_dropped_trinkets = lib_dropped_secrets = 0
+        if self._library is not None and hasattr(env, "lib_info"):
+            lib_fallbacks, lib_dropped_trinkets, lib_dropped_secrets = parse_lib_info(env.lib_info())
         timing = {
             "env_step": float(t_env),
             "obs_encode": float(t_encode),
@@ -1462,6 +1485,13 @@ class FixedStepRolloutCollector:
                 boot_counts["successor"], boot_counts["zero"], boot_counts["last_value"]
             ),
             "rust_lib_errors": float(lib_errors),
+            "rust_lib_fallbacks": float(lib_fallbacks),
+            "rust_lib_dropped_trinkets": float(lib_dropped_trinkets),
+            "rust_lib_dropped_secrets": float(lib_dropped_secrets),
+            "reward_alpha": (
+                float(reward_schedule.alpha_at(total_decisions)) if reward_schedule is not None else 0.0
+            ),
+            "reward_scheme": reward_schedule.scheme if reward_schedule is not None else "linear",
             "snapshot_infer_s": 0.0,
             "library_inject_s": 0.0,
             "library_inject_calls": 0.0,

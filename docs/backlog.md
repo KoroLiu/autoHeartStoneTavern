@@ -58,3 +58,7 @@
 ## Stage 3 M1a 卡牌规则文本向量与启动硬门禁（Codex 审阅 2026-12-07，`docs/audits/2026-12-07_codex_stage3_m1a_text_emb.md`）
 
 - **[P2] 并发构建同名 `.npy` 可能交错覆盖 `.manifest.json`**：`src/autotavern_rl/card_text_emb.py::build_and_save_card_text_emb`。当前已改为从替换前临时文件计算 `file_sha256` 并原子替换两文件；若未来有多进程同时构建同一输出路径的需求，可加文件锁或改用不可变版本化文件名发布。
+
+## Stage 3 M2 对手库、冻结考场与冲冠奖励（Codex 审阅 2026-12-08，`docs/audits/2026-12-08_codex_stage3_m2.md`）
+
+- **[P2] `sample` 解码的跨分块逐局不变性**：`src/autotavern_rl/eval_r1.py:439`。Rust `LibrarySpec` 对手抽样现已通过 `Episode.index` 做到跨分块逐位一致（`greedy` 解码已单测验证 100% 一致），但 `sample` 解码仍沿用 Stage 2A（见上文 Stage 2A M4 条目）按当前块 `seeds[0]` 播种 Torch RNG 的机制；若未来需要 `sample` 也支持任意切块逐局同轨迹，可改为按 `(seed, turn, step)` 独立 Gumbel 采样流。

@@ -16,7 +16,7 @@ import torch
 
 from autotavern_rl.action_filter import F_TURN, ActionFilter
 from autotavern_rl.card_text_emb import load_or_build_card_tables
-from autotavern_rl.env_runner import build_env_config
+from autotavern_rl.env_runner import assert_env_preset_supported, build_env_config
 from autotavern_rl.eval_bench import _resolve_model_cfg_for_ckpt
 from autotavern_rl.eval_r1 import (
     GREEDY_MAX_ACTIONS_PER_TURN,
@@ -96,12 +96,14 @@ def play_tables(
     max_consecutive_rejected: int = 10,
     k_offset: int = 0,
     should_stop: Callable[[], bool] | None = None,
+    env_preset: str | None = None,
 ) -> list[dict]:
     """Tables k = k_offset .. k_offset + n_tables - 1. All 8 seats controlled, each by its own version's model; batched inference per version.
 
     Fuses (a table is truncated, never hangs): all-zero mask on a ready unfinished seat,
     `max_consecutive_rejected` rejected actions on one seat, `max_wave_steps`.
     """
+    eff_preset = assert_env_preset_supported(env_preset)
     if decoding not in ("sample", "greedy"):
         raise ValueError(f"decoding must be 'sample' or 'greedy', got {decoding!r}")
     names = sorted(policies)
@@ -112,7 +114,7 @@ def play_tables(
     kk = list(range(int(k_offset), int(k_offset) + int(n_tables)))
     seeds = [seed_for(seedset, k) for k in kk]
     lineups = [_lineup(names, k, seed) for k, seed in zip(kk, seeds)]
-    env = _seeded_env(seeds, tuple(range(N_SEATS)), threads, build_env_config())
+    env = _seeded_env(seeds, tuple(range(N_SEATS)), threads, build_env_config(preset=eff_preset))
     n_slots = env.n_slots
     slot_name = np.array([lineups[s // N_SEATS][s % N_SEATS] for s in range(n_slots)], dtype=object)
     by_name = {n: np.flatnonzero(slot_name == n) for n in names}

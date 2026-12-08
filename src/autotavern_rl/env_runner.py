@@ -77,6 +77,23 @@ def taverngym_supports_37_2() -> bool:
     return bool(taverngym_capabilities()["supports_preset_37_2"])
 
 
+def assert_env_preset_supported(preset: str | None) -> str | None:
+    """Validate an optional `env_preset` string and verify engine capability at startup."""
+    if preset is None:
+        return None
+    p = str(preset).strip()
+    if not p:
+        return None
+    if p == DEFAULT_PATCH_37_2_PRESET and not taverngym_supports_37_2():
+        caps = taverngym_capabilities()
+        raise RuntimeError(
+            f"Requested env_preset={p!r}, but the loaded taverngym build "
+            f"(n_cards={caps['n_cards']}, source_hash={caps['source_hash']}) does not support preset '37.2'. "
+            "Switch to the 37.2 conda environment (`autoHeartStoneTavern372`)."
+        )
+    return p
+
+
 class EnvRunner:
     """Manages fresh synchronous TavernGym `BatchEnv` waves with deterministic per-wave seeding."""
 
