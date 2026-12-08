@@ -153,14 +153,18 @@ def test_fixed_step_fuse_resets_stuck_game_cleanly(tiny_model, tiny_adapter):
     assert json.loads(collector._env.save(1))["game"]["seed"] == g1_before
 
 
-def test_fixed_step_rejects_multiseat_and_enforces_max_episode_steps(tiny_model, tiny_adapter):
+def test_fixed_step_validates_seats_and_enforces_max_episode_steps(tiny_model, tiny_adapter):
     runner_multi = EnvRunner(n_games=2, seed=1, threads=1, controlled=(0, 1))
-    with pytest.raises(ValueError, match="single controlled seat"):
-        FixedStepRolloutCollector(runner_multi, controlled=(0, 1))
+    with pytest.raises(ValueError, match="distinct controlled seats"):
+        FixedStepRolloutCollector(runner_multi, controlled=())
+    with pytest.raises(ValueError, match="distinct controlled seats"):
+        FixedStepRolloutCollector(runner_multi, controlled=(0, 0))
+    with pytest.raises(ValueError, match="distinct controlled seats"):
+        FixedStepRolloutCollector(runner_multi, controlled=(8,))
 
-    bad_multi_cfg = TrainConfig(rollout_mode="fixed_step", mode="selfplay")
-    with pytest.raises(ValueError, match="single controlled seat"):
-        bad_multi_cfg.check_reserved()
+    # Multi-seat mixed / selfplay fixed_step configs are now supported (S3-M3a warmup)
+    TrainConfig(rollout_mode="fixed_step", mode="selfplay").check_reserved()
+    TrainConfig(rollout_mode="fixed_step", mode="mixed").check_reserved()
 
     # Cross-iteration max_episode_steps fuse must trigger on persistent game without finishing
     runner = EnvRunner(n_games=2, seed=88, threads=1, controlled=(0,))

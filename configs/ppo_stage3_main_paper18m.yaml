@@ -1,8 +1,11 @@
-# Stage 3 / S3-M3 Main Training Config (Patch 37.2, 18M paper model, 4 x RTX 4090 48GB)
-# Locked S3-M1b throughput profile: TF32, 256 games/rank x 256 steps, micro_batch=2048 (~262k dec/iter, ~40M dec/hr).
-# 600 iters ~= 157M decisions (~3.9h); scale total_iterations=1200 for ~314M decisions (~7.8h).
-# Pass `--library` (`s3_train_37_2.jsonl.gz`), `--curves` (`curves_37_2_bot_relative.json`),
-# and `--text-emb-cache` (`card_text_emb_37_2.npy`) via CLI.
+# Stage 3 / S3-M3b Main Training Config (Patch 37.2, 18M paper model, 4 x RTX 4090 48GB)
+# IMPORTANT: MUST start from a warmed-up 37.2 checkpoint via `--init-from <s3_m3a_warmup_ckpt>`!
+# Do NOT launch from random weights directly into 1v7 T1.5/T2.5/T3.25 (S3-M2 trial proved random init
+# finishes 8th 99.9% of games -> zero reward variance). Run `ppo_stage3_m3a_warmup_paper18m.yaml` first.
+# Locked S3-M1b throughput profile: TF32, 256 games/rank x 256 steps, micro_batch=2048 (~262k dec/iter, ~42M dec/hr).
+# 600 iters ~= 157M decisions (~3.7h); scale total_iterations=1200 for ~314M decisions (~7.5h).
+# Pass `--init-from <s3_m3a_ckpt>`, `--library` (`s3_train_37_2.jsonl.gz`),
+# `--curves` (`curves_37_2_bot_relative.json`), and `--text-emb-cache` (`card_text_emb_37_2.npy`) via CLI.
 seed: 42
 mode: "bots"
 n_games_per_rank: 256
@@ -79,7 +82,7 @@ max_runs_gb: 15.0
 min_partition_free_gb: 20.0
 
 task_brief:
-  tag: "主线训练 · Stage 3 (37.2)"
-  what: "37.2 补丁 18M 大模型 4 卡高吞吐主线训练（约 1.57 亿决策），打开真实卡牌规则文本向量、Rust 原生多层对手库，前 4,000 万步线性热身后平滑退火到冲冠奖励。"
-  why: "一次性配齐新版引擎、卡牌识字、大并发满载 4090 吞吐与冲冠动力学，让模型自主涌现 5 到 6 本后期大阵容。"
-  watch: "重点看「冻结 R1-37.2 T3 / T4 / T5 名次与吃鸡率」「后期平均酒馆等级」「v_vs_aux_reward_mae 与 rust_lib_errors == 0」。"
+  tag: "主线长训 · S3-M3b (37.2)"
+  what: "从 S3-M3a 热身权重起跑的 37.2 补丁 18M 大模型 4 卡高吞吐主线长训（约 1.57 亿决策），开启真实卡牌规则文本向量、Rust 原生多层对手库，并平滑退火到冲冠奖励。"
+  why: "在具备基本功的热身权重上接入高阶 37.2 对手库与冲冠残局动力学，拉升后期升五六本做大阵容与吃鸡上限。"
+  watch: "重点看「冻结 R1-37.2 T3 / T4 / T5 多点折线名次与吃鸡率」「后期平均酒馆等级」「v_vs_aux_reward_mae 与 rust_lib_errors == 0」。"

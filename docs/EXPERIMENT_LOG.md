@@ -312,6 +312,15 @@ All Stage 3 foundation milestones (`S3-M0`, `S3-M1a`, `S3-M1b`) were verified on
   - **Optional Fast Preset**: `s3_bf16_fs256_mb2048` (`3.85×`, `51.54M dec/hr`, `13.95 GiB/GPU`) remains verified and available if even higher scale is needed after a short stability check.
   - **Eliminated**: `512 games/rank` (`mb=4096`) slightly regresses throughput (`14,317.9 -> 13,877.7 dec/s`) while nearly doubling VRAM (`27.34 GiB`).
 
+### 9.3 S3-M2 Production 37.2 Rust Library Build & 2.1M-Decision A/B Infrastructure Trial (`main@8db10d3`, 2026-12-08)
+- **Production 37.2 Rust Library & Frozen Exam (`node01`, `scripts/build_stage3_library.py`)**:
+  - Training pool: `1,600` bot seeds, `144,662` entries; Frozen exam pool: `400` bot seeds, `36,011` entries; split overlap = `0` seeds; all `T1..T5` verified with `rust_lib_errors = 0`, `fallbacks = 0`, `dropped_trinkets = 0`, `dropped_secrets = 0`.
+- **4×RTX 4090 Paired Trial (`s3_m2_ab_linear` vs `s3_m2_ab_firstplace`, 8 iters = `2,097,152` decisions/arm, `TF32 · 256×256 · micro_batch=2048`, `50% T2 + 50% T3` Rust library, from random init)**:
+  - **Infrastructure PASS**: Steady-state throughput **`11,503 ～ 12,376 dec/s`** (`41.4M ～ 44.6M dec/hr` — **zero slowdown** vs S3-M1b bare-bots `11,156 dec/s`); `rust_lib_errors = 0`, `dropped_trinkets = 0`, `dropped_secrets = 0` across all 16 training iterations and `6,144` frozen exam games (`R1-37.2 T0..T5` × 256 games × `sample/greedy`) + `288` `R2` tasks (`fallback_count = 0`); `first_mb_ratio_max_err = 5.96e-7 ～ 9.54e-7`; `reward_alpha` annealed `0.000 → 1.000` on schedule; `v_vs_aux_reward_mae` converged `0.355 → 0.016 ～ 0.037`.
+  - **Critical Curriculum Finding (Cold-Start Reward Starvation)**: Dropping a randomly initialized 18M policy directly into `1v7` against `T2/T3` Rust opponents yields `avg_placement = 7.998 ～ 7.999` (`99.9%` 8th place, `top1 = 0%`, `top4 = 0%`) across all 8 iterations (`explained_variance = -0.12 ～ -3.22`, `placement_acc = 99.9%` by predicting 8th place constantly; frozen exam `T1..T5 = 8.000`, `T0 = 7.980` vs `7.996`, `R2 decision = 17.55%` vs `17.66%`).
+  - **Action Taken**: Split Stage 3 training into **S3-M3a** (multi-seat `fixed_step` `mode="mixed"` 4v4 warmup for `~52.4M` decisions, `configs/ppo_stage3_m3a_warmup_paper18m.yaml`, giving immediate 1–8 placement spread from iteration 1 as proven in `paper18m_stage1`) → **S3-M2 First-Place A/B Verification** initialized from the warmed-up `S3-M3a` checkpoint → **S3-M3b** main Rust-library training (`configs/ppo_stage3_main_paper18m.yaml --init-from <s3_m3a_ckpt>`).
+
+
 
 
 

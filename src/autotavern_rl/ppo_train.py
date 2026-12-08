@@ -191,12 +191,6 @@ class TrainConfig:
                 "use wave_complete for Stage 2 opponent_mix or rust_library in Stage 3."
             )
         ctrl = _resolve_controlled_seats(self.mode, self.learner_seats)
-        if self.rollout_mode == "fixed_step":
-            if len(ctrl) != 1:
-                raise ValueError(
-                    f"rollout_mode='fixed_step' requires a single controlled seat per game "
-                    f"(got mode={self.mode!r}, learner_seats={self.learner_seats!r} -> {ctrl})."
-                )
         if self.rust_library is not None:
             if self.rollout_mode != "fixed_step":
                 raise ValueError("rust_library requires rollout_mode='fixed_step'")
