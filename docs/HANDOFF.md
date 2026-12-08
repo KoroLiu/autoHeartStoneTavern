@@ -1,7 +1,7 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
 > 每完成一个里程碑更新本文件。最后更新：2026-12-08（**24 轮 S3-M2 冲冠 A/B 双臂验收已收官并拍板锁定 `first_place_mild`**！从 `s3_m3a_warmup_paper18m step200` 同起点起跑，合并 `T2+T3+T4 greedy`（768 同种子对局）温和冲冠臂吃鸡率 **`+6.64%`（`p < 0.0001`）**、平均名次 **`-0.247`（显著）**、前四率反升 **`+2.73%`**；其中 `T3 greedy` 吃鸡率 **`25.8% → 36.3%`（`+10.5%`, `p = 0.001`）**、`T4 greedy` 吃鸡率 **`0.8% → 4.7%`（`p = 0.013`）**；`sample` 口径 `T2` 吃鸡率 **`+7.0%`（`p = 0.050`）** 且合并前四率降幅 `-1.04% <= 2%`。详细账本见 `docs/EXPERIMENT_LOG.md` §9.5 与 `results/s3_m2_ab24/s3_m2_ab24_summary.json`。下一步直接启动：**9 小时档 S3-M3b 正式第 1 阶段主线长训（1,300 轮 / 3.41 亿决策，超原论文单阶段 3.1 亿）→ Plan B 4 卡多点外考**）。
-> **新对话冷启动必读顺序**：① 本文件 `docs/HANDOFF.md` → ② `AGENTS.md` → ③ `docs/PROJECT_GUIDE_ZH.md`（全白话全景与反思） → ④ `docs/STAGE3_BLUEPRINT_37_2.md`（37.2 五大底座蓝图）。
+> **新对话冷启动必读顺序**：① 本文件 `docs/HANDOFF.md` → ② `AGENTS.md` → ③ `docs/MODEL_AND_TRAINING_GUIDE.md`（人话全景、全模型列表、演进链与防坑 Playbook） → ④ `docs/PIPELINE_MAP.md`（全链路模块总图与故障排错地图）。
 
 ---
 
@@ -24,8 +24,9 @@
 
 | 文件 | 内容 |
 |---|---|
-| **`docs/PROJECT_GUIDE_ZH.md`** | **全白话项目全景总览、术语词典、与原论文/社区对比及 37.0.2 四条深刻复盘（Koro 随时查阅）** |
-| **`docs/STAGE3_BLUEPRINT_37_2.md`** | **Stage 3（37.2）五大底座升级调研蓝图与 S3-M0～M3 路线图（新对话行动纲领）** |
+| **`docs/MODEL_AND_TRAINING_GUIDE.md`** | **人话全景训练手册、全历史模型档案表（Model Registry）、大小步骤决策链、原论文/社区本地化对照、参数指标词典与防坑 Playbook（Koro 随时查阅）** |
+| **`docs/PIPELINE_MAP.md`** | **全局全链路工作流程图、26 个核心模块与 15 个脚本分工总表、「出问题去哪查」排错表与一键命令速查** |
+| `docs/STAGE3_BLUEPRINT_37_2.md` | Stage 3（37.2）五大底座升级调研蓝图（原始设计文档） |
 | `AGENTS.md` | 项目约定、不变量（§3）、跨模型审阅规则（§4，核心大改默认单轮、小改免审）、合规边界（§5） |
 | `docs/EXPERIMENT_LOG.md` | 37.0.2 全流程已核实的训练与评估账本（§1～§8.5） |
 | `docs/RESEARCH_AND_ROADMAP.md` | 原论文与社区早期调研笔记 |
