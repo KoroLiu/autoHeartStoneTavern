@@ -373,6 +373,33 @@ All Stage 3 foundation milestones (`S3-M0`, `S3-M1a`, `S3-M1b`) were verified on
   2. **Source of short-horizon gain (honest caveat)**: Over 24 short iters (only 18 full iters at `alpha = 1.0`), Turn 12 Tavern Tier remained low (`T3 greedy`: `firstplace 2.27` vs `linear 2.37`; `T4 greedy`: `2.22` vs `2.43`). The immediate gain came from sharper late-game board building and tighter gold use (`T3 greedy` T12 stats `904 vs 848`, T14 `1,681 vs 1,537`; `T4 greedy` T12 stats `1,073 vs 870`, survival `23 vs 14`). Breaking into Tier 5–6 late-game scaling requires the full **9h S3-M3b (`1,300` iters / `340.8M` decisions)** scale.
   3. **Verdict**: **Lock `first_place_mild`** and upgrade `configs/ppo_stage3_main_paper18m.yaml` to the **9h Phase 1 production preset** (`1,300` iters = `340.8M` decisions, `lr_decay_start_iter=900`, `placement_reward` ramp `10M → 25M`, `keep_slim=28`), launching **S3-M3b (`s3_m3b_main_paper18m`)** on top of `PR #49` (`92ee3a9`) initialized from `s3_m3a_warmup_paper18m slim_step_00000200.pt`.
 
+### 9.6 S3-M3b 9h Phase 1 Main Run (`s3_m3b_main_paper18m`, `main@213b483`, 2026-12-09) & Tier-1 Root-Cause Audit
+- **Setup & Health (`results/s3_m3b/s3_m3b_summary.json`)**:
+  - `4 × RTX 4090`, `preset="37.2"`, real `card_text_emb_37_2.npy` (`4,287/4,287`), `TF32 · 256×256 · micro_batch=2048`, `1v7` Rust `LibrarySpec` (`25% T1.5 + 50% T2.5 + 25% T3.25`), `first_place_mild` (`10M → 25M` ramp), initialized from `s3_m3a_warmup_paper18m slim_step_00000200.pt`.
+  - **Completed 1,300 iters = `340,787,200` decisions** in **`33,515.3s` (`9.31h`)** — first full Paper-scale single-stage run (> 310M decisions):
+    - `iter_s`: median **`21.00s`**, mean `25.78s`, p95 `48.31s`, max `51.70s`; steady median throughput **`12,483.3 dec/s`**.
+    - **Health**: `max_first_mb_ratio_err = 2.48e-5 < 1e-4`, `0` NaN iters, `0` KL aborts, `0` Rust library errors, `0` dropped trinkets/secrets.
+    - **PR #49 Straggler Diagnosis**: All **`115/115` (100.0%)** slow iterations (`> 45s`) were caused by single-rank `t_batch_pack > 15s` (`rank 1: 115`, `rank 2: 1`, `rank 0/3: 0`), wasting ~55 min total; `batch_pack_obs` / `batch_pack_1d` sub-timers added in Phase 2 to isolate large-array allocation vs 1D concat.
+- **Training Trajectory**: `avg_placement` `6.693 (it1) → 2.783 (it100) → 2.406 (it400) → 2.035 (it800) → 1.872 (it1300)` (`Top1 2.7% → 70.5%`, `Top4 12.0% → 90.0%`, `EV 0.797 (it100) → 0.701 (it1300)`, `entropy 1.170 → 0.625 (it800) → 0.730 (it1300)`), while `Upgr%` dropped `0.62% → 0.25% (it600) → 0.47%` and `T10/T12 tier` fell `2.26/2.77 (it1) → 1.13/1.55 (it600) → 1.40/1.94 (it1300)` even as `T12 stats` climbed to `1,200`.
+- **Frozen 37.2 Plan B Eval Progression (`SEEDSET_ACCEPT`, `n = 256`/cell, `0` truncated, `0` Rust errors)**:
+
+| Step | Decisions | `T0` (s / g) | `T1` (s / g) | `T2` (s / g) | `T3` (s / g) | `T4` (s / g) | `T5` (s / g) | `T3` Top1/Top4 (s\|g) | `T4` Top1/Top4 (s\|g) | `R2` Dec (`PM`/`VR`) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `start (M3a s200)` | `0` | `1.54 / 1.45` | `1.44 / 1.36` | `2.59 / 2.41` | `5.01 / 4.62` | `7.55 / 7.60` | `7.98 / 7.98` | `24.6/38.3` \| `27.3/49.6` | `3.5/5.1` \| `1.6/4.7` | `33.3%` (`28.8`/`34.2`) |
+| `200` | `52.4M` | `1.31 / —` | `—` | `1.93 / —` | `4.23 / —` | `7.26 / —` | `—` | `35.2/51.6` \| `—` | `5.9/9.8` \| `—` | `—` |
+| `400` | `104.9M` | `1.34 / —` | `—` | `1.79 / —` | `4.00 / —` | `7.10 / —` | `—` | `37.1/57.0` \| `—` | `6.2/11.3` \| `—` | `—` |
+| `600` | `157.3M` | `1.26 / —` | `—` | `1.61 / —` | `3.43 / —` | `6.81 / —` | `—` | `46.5/66.4` \| `—` | `10.9/16.0` \| `—` | `—` |
+| `800` | `209.7M` | `1.21 / —` | `—` | `1.70 / —` | `3.39 / —` | `6.90 / —` | `—` | `44.1/67.2` \| `—` | `8.6/16.0` \| `—` | `—` |
+| `1000` | `262.1M` | `1.21 / —` | `—` | `1.59 / —` | `3.23 / —` | `6.55 / —` | `—` | `48.0/69.1` \| `—` | `14.1/19.5` \| `—` | `—` |
+| `1200` | `314.6M` | `1.16 / —` | `—` | `1.37 / —` | `3.24 / —` | `6.73 / —` | `—` | `48.0/69.5` \| `—` | `10.9/17.2` \| `—` | `—` |
+| **`1300`** | **`340.8M`** | **`1.18 / 1.16`** | **`1.08 / 1.08`** | **`1.37 / 1.43`** | **`3.21 / 2.91`** | **`6.63 / 6.53`** | **`7.84 / 7.86`** | **`53.9/68.4` \| `57.8/73.0`** | **`12.9/18.4` \| `13.7/19.5`** | `25.1%` (`22.5`/`25.0`) |
+
+- **Root-Cause Findings & Cross-Model Synthesis (`docs/audits/2026-12-09_cross_model_s3_m3b_tier1.md`)**:
+  1. **Zero Simulator Bug — Emergent Patch 37.2 Timewarp Tier-1 Strategy**: Turn 6 Minor Timewarp & Turn 9 Major Timewarp supply tier-independent scaling engines strong enough to hit `~1,961` Turn 14 stats on `T3 greedy` (`57.8%` Top-1, `T0 = 1.16`, `T1 = 1.08`, `T2 = 1.37`) without leveling past Tier 1–2. Because training `rung_mix` capped at `T3.25`, Tier-1 camping hit `~71%` Top-1 and collapsed `p(Upgrade)` to `0.02%` median (`23/3,507 = 0.66%` chosen).
+  2. **Why Native Uniform T4/T5 Fails Early & Piecewise Steepened Curves Win**: On `T4 greedy`, `146/177 (82.5%)` of 8th-place finishes died **before Turn 9** (alive count drops `255 (T7) → 224 (T8) → 110 (T9)`). Raising Turns 1–7 uniformly to T4/T5 punishes early leveling even harder. Cross-model double-blind review with Codex (`gpt-6.2-astra`) locked **50% piecewise steepened curves** (`T1.75→T4.0` and `T2.25→T4.5` ramping smoothly Turns 8–13) + `25%` anchor (`T2.0/T3.25`) + `25%` native high (`T3.5/T4.0/T4.5`), paired with an **empty-shop `Freeze` guard** in `ActionFilter` (fixing verified 9× no-op Freeze loops on empty shops).
+  3. **Next**: Run **100-iter Phase 2 Gate (`configs/ppo_stage3_phase2_gate100.yaml`)** from `s3_m3b_main_paper18m slim_step_00001300.pt`, verify Tavern Tier & `Upgr%` lift and `T4 < 6.53`, then launch **9h Phase 2 Main (`configs/ppo_stage3_phase2_main_paper18m.yaml`, 1,250 iters / 327.7M decisions)**.
+
+
 
 
 

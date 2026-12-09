@@ -11,6 +11,8 @@ evaluation so PPO trains on the exact action distribution used at inference time
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 import torch
 
@@ -23,6 +25,38 @@ A_FREEZE: int = 2
 A_CANCEL: int = 7
 A_MOVE_START: int = 196
 N_BOARD: int = 7
+
+
+@lru_cache(maxsize=1)
+def _shop_present_layout() -> tuple[int, tuple[int, ...]] | None:
+    """Return `(obs_floats, shop_present_indices)` derived dynamically from `taverngym.layout()`.
+
+    Each shop slot's first float is its presence indicator (`1.0` when occupied, `0.0` when empty),
+    matching `ObsAdapter` (`_f_hand_end + k * ITEM_F`). Returns `None` if `taverngym.layout()` is
+    unavailable or missing required keys.
+    """
+    try:
+        import taverngym
+
+        cfg = dict(taverngym.layout())
+        obs_floats = int(cfg["OBS_FLOATS"])
+        f_shop_start = (
+            int(cfg["GLOBAL_F"])
+            + int(cfg["N_QUESTS"]) * int(cfg["QUEST_F"])
+            + int(cfg["PENDING_KINDS"])
+            + int(cfg["N_BOARD"]) * int(cfg["MINION_F"])
+            + int(cfg["N_HAND"]) * int(cfg["ITEM_F"])
+        )
+        n_shop = int(cfg["N_SHOP"])
+        item_f = int(cfg["ITEM_F"])
+        if n_shop <= 0 or item_f <= 0:
+            return None
+        indices = tuple(f_shop_start + k * item_f for k in range(n_shop))
+        if indices[-1] >= obs_floats:
+            return None
+        return obs_floats, indices
+    except Exception:
+        return None
 
 
 def _filter_mask_with_stats(
@@ -67,8 +101,14 @@ def _filter_mask_with_stats(
 
     if no_refreeze:
         frozen_rows = feats[:, F_FROZEN] > 0.5
-        freeze_mask = frozen_rows & out[:, A_FREEZE]
-        out[frozen_rows, A_FREEZE] = False
+        shop_layout = _shop_present_layout()
+        if shop_layout is not None and feats.shape[1] == shop_layout[0]:
+            empty_shop = ~(feats[:, shop_layout[1]] > 0.5).any(axis=1)
+            block_freeze = frozen_rows | empty_shop
+        else:
+            block_freeze = frozen_rows
+        freeze_mask = block_freeze & out[:, A_FREEZE]
+        out[block_freeze, A_FREEZE] = False
 
     if move_cap > 0:
         moves_arr = np.broadcast_to(np.asarray(moves_this_turn, dtype=np.int64), (bsz,))

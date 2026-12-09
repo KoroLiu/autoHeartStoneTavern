@@ -891,6 +891,8 @@ def collect_complete_episodes(
         "rollout_other": float(max(0.0, t_total - t_env - t_encode - t_infer - t_snapshot_infer - t_lib_inject)),
         "diag_summary": float(t_diag_summary),
         "batch_pack": 0.0,
+        "batch_pack_obs": 0.0,
+        "batch_pack_1d": 0.0,
     }
 
     stats: dict[str, Any] = {
@@ -934,10 +936,15 @@ def collect_complete_episodes(
         stats["value_calib_raw"] = calib_raw.reshape(-1).tolist()
 
     t_pack0 = time.perf_counter()
+    obs_features = np.concatenate(all_features, axis=0)
+    obs_cards = np.concatenate(all_cards, axis=0)
+    obs_masks = np.concatenate(all_masks, axis=0)
+    t_pack_obs = time.perf_counter() - t_pack0
+    t_pack1 = time.perf_counter()
     batch = RolloutBatch(
-        features=np.concatenate(all_features, axis=0),
-        cards=np.concatenate(all_cards, axis=0),
-        action_mask=np.concatenate(all_masks, axis=0),
+        features=obs_features,
+        cards=obs_cards,
+        action_mask=obs_masks,
         actions=np.concatenate(all_actions, axis=0),
         old_log_probs=np.concatenate(all_log_probs, axis=0),
         values=np.concatenate(all_values, axis=0),
@@ -947,6 +954,9 @@ def collect_complete_episodes(
         has_placement=np.concatenate(all_has_placement, axis=0),
         stats=stats,
     )
+    t_pack_1d = time.perf_counter() - t_pack1
+    timing["batch_pack_obs"] = float(t_pack_obs)
+    timing["batch_pack_1d"] = float(t_pack_1d)
     timing["batch_pack"] = float(time.perf_counter() - t_pack0)
     return batch
 
@@ -1543,6 +1553,8 @@ class FixedStepRolloutCollector:
             "rollout_other": float(max(0.0, t_total - t_env - t_encode - t_infer)),
             "diag_summary": float(t_diag_summary),
             "batch_pack": 0.0,
+            "batch_pack_obs": 0.0,
+            "batch_pack_1d": 0.0,
         }
         stats: dict[str, Any] = {
             "rollout_mode": "fixed_step",
@@ -1597,10 +1609,15 @@ class FixedStepRolloutCollector:
             stats["value_calib_raw"] = calib_raw.reshape(-1).tolist()
 
         t_pack0 = time.perf_counter()
+        obs_features = np.concatenate(all_features, axis=0)
+        obs_cards = np.concatenate(all_cards, axis=0)
+        obs_masks = np.concatenate(all_masks, axis=0)
+        t_pack_obs = time.perf_counter() - t_pack0
+        t_pack1 = time.perf_counter()
         batch = RolloutBatch(
-            features=np.concatenate(all_features, axis=0),
-            cards=np.concatenate(all_cards, axis=0),
-            action_mask=np.concatenate(all_masks, axis=0),
+            features=obs_features,
+            cards=obs_cards,
+            action_mask=obs_masks,
             actions=np.concatenate(all_actions, axis=0),
             old_log_probs=np.concatenate(all_log_probs, axis=0),
             values=np.concatenate(all_values, axis=0),
@@ -1610,5 +1627,8 @@ class FixedStepRolloutCollector:
             has_placement=np.concatenate(all_has_placement, axis=0),
             stats=stats,
         )
+        t_pack_1d = time.perf_counter() - t_pack1
+        timing["batch_pack_obs"] = float(t_pack_obs)
+        timing["batch_pack_1d"] = float(t_pack_1d)
         timing["batch_pack"] = float(time.perf_counter() - t_pack0)
         return batch

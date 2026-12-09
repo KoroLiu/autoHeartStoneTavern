@@ -24,6 +24,11 @@ import taverngym
 from autotavern_rl.env_runner import assert_env_preset_supported, build_env_config
 
 _ONE_F64_BITS: int = struct.unpack("<Q", struct.pack("<d", 1.0))[0]
+MAX_STAGE3_TRAIN_RUNG: float = 5.0
+_CONST_MIX_KEYS: frozenset[str] = frozenset({"kind", "rung", "weight"})
+_PIECEWISE_MIX_KEYS: frozenset[str] = frozenset(
+    {"kind", "early_rung", "late_rung", "ramp_start_turn", "ramp_end_turn", "weight"}
+)
 
 # Mapping from PlayerStats fields in `crates/taverngym/src/state.rs` to `batch.rs::set_buffs` keys.
 _BUFF_STAT_FIELDS: tuple[tuple[str, str, str], ...] = (
@@ -260,12 +265,262 @@ def extrapolate_curve_turns(
     return out
 
 
+def _require_rung_float(field: str, val: Any, max_r: float) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise ValueError(f"{field} must be a finite number, got {val!r}")
+    fval = float(val)
+    if not (1.0 <= fval <= max_r):
+        raise ValueError(f"{field} must lie in [1.0, {max_r}], got {fval}")
+    return round(fval, 6)
+
+
+def _require_turn_int(field: str, val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"{field} must be an integer >= 1, got {val!r}")
+    return int(val)
+
+
+def normalize_rust_rung_mix(
+    raw: Any,
+    *,
+    max_rung: float = MAX_STAGE3_TRAIN_RUNG,
+) -> list[dict[str, Any]]:
+    """Validate and normalize a Stage 3 Rust `rung_mix` containing constant and/or piecewise-ramped curves.
+
+    Supported item forms:
+      - Constant: `{"rung": 2.5, "weight": 0.5}` (or legacy `(2.5, 0.5)` tuple/list)
+      - Piecewise: `{"early_rung": 2.0, "late_rung": 4.25, "ramp_start_turn": 8, "ramp_end_turn": 13, "weight": 0.5}`
+
+    Returns a canonically sorted list of dicts with normalized `"weight"` summing to 1.0.
+    """
+    if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+        raise ValueError("rust_library.rung_mix must be a non-empty list of curve entries")
+    max_r = float(max_rung)
+    if not math.isfinite(max_r) or max_r < 1.0 or max_r > MAX_STAGE3_TRAIN_RUNG + 1e-9:
+        raise ValueError(f"max_rung must be finite in [1.0, {MAX_STAGE3_TRAIN_RUNG}], got {max_rung!r}")
+
+    parsed: list[tuple[tuple[Any, ...], dict[str, Any], float]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for idx, item in enumerate(raw):
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            r_val = _require_rung_float(f"rust_library.rung_mix[{idx}][0]", item[0], max_r)
+            w_raw = item[1]
+            if isinstance(w_raw, bool) or not isinstance(w_raw, (int, float)) or not math.isfinite(float(w_raw)):
+                raise ValueError(f"rust_library.rung_mix[{idx}][1] weight must be a finite number, got {w_raw!r}")
+            w_val = float(w_raw)
+            if w_val <= 0.0:
+                raise ValueError(f"rust_library.rung_mix[{idx}] weight must be > 0, got {w_val}")
+            key: tuple[Any, ...] = (0, r_val)
+            if key in seen:
+                raise ValueError(f"rust_library.rung_mix contains duplicate constant rung {r_val}")
+            seen.add(key)
+            parsed.append((key, {"kind": "const", "rung": r_val}, w_val))
+            continue
+
+        if not isinstance(item, Mapping):
+            raise TypeError(f"rust_library.rung_mix[{idx}] must be a mapping or (rung, weight) pair, got {type(item).__name__}")
+        keys = set(item.keys())
+        has_const = "rung" in keys
+        has_pw = bool(keys & {"early_rung", "late_rung", "ramp_start_turn", "ramp_end_turn"})
+        if has_const and has_pw:
+            raise ValueError(f"rust_library.rung_mix[{idx}] cannot mix 'rung' with piecewise curve keys")
+
+        kind_raw = item.get("kind")
+        if has_const or kind_raw == "const":
+            if kind_raw is not None and kind_raw != "const":
+                raise ValueError(f"rust_library.rung_mix[{idx}].kind must be 'const', got {kind_raw!r}")
+            extra = sorted(keys - _CONST_MIX_KEYS)
+            if extra:
+                raise ValueError(f"rust_library.rung_mix[{idx}] has unknown keys: {extra}")
+            if "rung" not in item or "weight" not in item:
+                raise ValueError(f"rust_library.rung_mix[{idx}] must define both 'rung' and 'weight'")
+            r_val = _require_rung_float(f"rust_library.rung_mix[{idx}].rung", item["rung"], max_r)
+            w_raw = item["weight"]
+            if isinstance(w_raw, bool) or not isinstance(w_raw, (int, float)) or not math.isfinite(float(w_raw)):
+                raise ValueError(f"rust_library.rung_mix[{idx}].weight must be a finite number, got {w_raw!r}")
+            w_val = float(w_raw)
+            if w_val <= 0.0:
+                raise ValueError(f"rust_library.rung_mix[{idx}].weight must be > 0, got {w_val}")
+            key = (0, r_val)
+            if key in seen:
+                raise ValueError(f"rust_library.rung_mix contains duplicate constant rung {r_val}")
+            seen.add(key)
+            parsed.append((key, {"kind": "const", "rung": r_val}, w_val))
+        elif has_pw or kind_raw == "piecewise":
+            if kind_raw is not None and kind_raw != "piecewise":
+                raise ValueError(f"rust_library.rung_mix[{idx}].kind must be 'piecewise', got {kind_raw!r}")
+            extra = sorted(keys - _PIECEWISE_MIX_KEYS)
+            if extra:
+                raise ValueError(f"rust_library.rung_mix[{idx}] has unknown keys: {extra}")
+            req = ("early_rung", "late_rung", "ramp_start_turn", "ramp_end_turn", "weight")
+            missing = [k for k in req if k not in item]
+            if missing:
+                raise ValueError(f"rust_library.rung_mix[{idx}] missing required piecewise keys: {missing}")
+            er = _require_rung_float(f"rust_library.rung_mix[{idx}].early_rung", item["early_rung"], max_r)
+            lr = _require_rung_float(f"rust_library.rung_mix[{idx}].late_rung", item["late_rung"], max_r)
+            if er == lr:
+                raise ValueError(
+                    f"rust_library.rung_mix[{idx}] requires early_rung != late_rung "
+                    f"(got {er}; use 'rung' for a constant curve)"
+                )
+            rs = _require_turn_int(f"rust_library.rung_mix[{idx}].ramp_start_turn", item["ramp_start_turn"])
+            re = _require_turn_int(f"rust_library.rung_mix[{idx}].ramp_end_turn", item["ramp_end_turn"])
+            if rs >= re:
+                raise ValueError(
+                    f"rust_library.rung_mix[{idx}] requires ramp_start_turn < ramp_end_turn, got {rs} >= {re}"
+                )
+            w_raw = item["weight"]
+            if isinstance(w_raw, bool) or not isinstance(w_raw, (int, float)) or not math.isfinite(float(w_raw)):
+                raise ValueError(f"rust_library.rung_mix[{idx}].weight must be a finite number, got {w_raw!r}")
+            w_val = float(w_raw)
+            if w_val <= 0.0:
+                raise ValueError(f"rust_library.rung_mix[{idx}].weight must be > 0, got {w_val}")
+            key = (1, er, lr, rs, re)
+            if key in seen:
+                raise ValueError(
+                    f"rust_library.rung_mix contains duplicate piecewise entry {er}->{lr}@T{rs}-{re}"
+                )
+            seen.add(key)
+            parsed.append(
+                (
+                    key,
+                    {
+                        "kind": "piecewise",
+                        "early_rung": er,
+                        "late_rung": lr,
+                        "ramp_start_turn": rs,
+                        "ramp_end_turn": re,
+                    },
+                    w_val,
+                )
+            )
+        else:
+            raise ValueError(
+                f"rust_library.rung_mix[{idx}] must define either 'rung' or "
+                "('early_rung', 'late_rung', 'ramp_start_turn', 'ramp_end_turn')"
+            )
+
+    parsed.sort(key=lambda row: row[0])
+    max_w = max(w for _, _, w in parsed)
+    scaled = [(spec, w / max_w) for _, spec, w in parsed]
+    total_w = sum(w for _, w in scaled)
+    return [{**spec, "weight": float(w / total_w)} for spec, w in scaled]
+
+
+def format_rust_rung_mix(mix: Sequence[Mapping[str, Any]] | None) -> str | None:
+    """Canonical string representation of a normalized Rust `rung_mix` (identical to `format_rung_mix` for pure const)."""
+    from autotavern_rl.opponent_library import format_rung_key
+
+    if not mix:
+        return None
+    parts: list[str] = []
+    for item in mix:
+        kind = item.get("kind", "const")
+        w = float(item["weight"])
+        if kind == "piecewise":
+            er = format_rung_key(float(item["early_rung"]))
+            lr = format_rung_key(float(item["late_rung"]))
+            rs = int(item["ramp_start_turn"])
+            re = int(item["ramp_end_turn"])
+            parts.append(f"{er}->{lr}@T{rs}-{re}:{w:.6f}")
+        else:
+            parts.append(f"{format_rung_key(float(item['rung']))}:{w:.6f}")
+    return ",".join(parts)
+
+
+def rust_rung_mix_equal(
+    a: Sequence[Mapping[str, Any]] | None,
+    b: Sequence[Mapping[str, Any]] | None,
+) -> bool:
+    """Equality check between two normalized Rust rung mixes (exact curve params, tight tol on normalized weights)."""
+    if a is None or b is None:
+        return a is None and b is None
+    if len(a) != len(b):
+        return False
+
+    def _shape(item: Mapping[str, Any]) -> tuple[Any, ...]:
+        if item.get("kind") == "piecewise":
+            return (
+                "piecewise",
+                float(item["early_rung"]),
+                float(item["late_rung"]),
+                int(item["ramp_start_turn"]),
+                int(item["ramp_end_turn"]),
+            )
+        return ("const", float(item["rung"]))
+
+    for xa, xb in zip(a, b):
+        if _shape(xa) != _shape(xb):
+            return False
+        if not math.isclose(float(xa["weight"]), float(xb["weight"]), rel_tol=1e-9, abs_tol=1e-12):
+            return False
+    return True
+
+
+def build_piecewise_rung_curve(
+    curves: Mapping[str, Mapping[int, float]],
+    *,
+    early_rung: float,
+    late_rung: float,
+    ramp_start_turn: int,
+    ramp_end_turn: int,
+    target_max_turn: int = 20,
+) -> dict[int, float]:
+    """Build a per-turn strength curve that stays at `early_rung` through `ramp_start_turn`,
+    ramps linearly in rung space to `late_rung` by `ramp_end_turn`, and follows `late_rung`'s
+    extrapolated growth for later turns (avoiding ramp-window overshoot during late extrapolation).
+    """
+    from autotavern_rl.opponent_library import interpolate_tier_curve
+
+    rs = _require_turn_int("ramp_start_turn", ramp_start_turn)
+    re = _require_turn_int("ramp_end_turn", ramp_end_turn)
+    if rs >= re:
+        raise ValueError(f"ramp_start_turn must be < ramp_end_turn, got {rs} >= {re}")
+    target_t = int(target_max_turn)
+    if target_t < 1:
+        raise ValueError(f"target_max_turn must be >= 1, got {target_max_turn}")
+    if re > target_t:
+        raise ValueError(
+            f"piecewise ramp_end_turn={re} exceeds target_max_turn/late={target_t}; "
+            "late_rung would never be reached within compiled rounds"
+        )
+
+    # Compute exact endpoint extrapolated curves (matching constant-rung extrapolation order even on uneven slopes)
+    early_ext = extrapolate_curve_turns(
+        interpolate_tier_curve(curves, float(early_rung)), target_max_turn=target_t
+    )
+    late_ext = extrapolate_curve_turns(
+        interpolate_tier_curve(curves, float(late_rung)), target_max_turn=target_t
+    )
+    ext_tiers: dict[str, dict[int, float]] = {
+        tier: extrapolate_curve_turns(t_curve, target_max_turn=target_t)
+        for tier, t_curve in curves.items()
+    }
+
+    turns = sorted(early_ext.keys())
+    out: dict[int, float] = {}
+    span = float(re - rs)
+    lo_r = min(float(early_rung), float(late_rung))
+    hi_r = max(float(early_rung), float(late_rung))
+    for t in turns:
+        if t <= rs:
+            out[int(t)] = float(early_ext[t])
+        elif t >= re:
+            out[int(t)] = float(late_ext[t])
+        else:
+            frac = float(t - rs) / span
+            r_t = float(early_rung) + frac * (float(late_rung) - float(early_rung))
+            r_t = min(max(r_t, lo_r), hi_r)
+            out[int(t)] = float(interpolate_tier_curve(ext_tiers, r_t)[t])
+    return out
+
+
 def compile_rust_library_spec(
     entries_by_turn: Mapping[int, Sequence[Mapping[str, Any]]],
     curves: Mapping[str, Mapping[int, float]],
     *,
     seats: Sequence[int],
-    rung_mix: Sequence[tuple[float, float]],
+    rung_mix: Sequence[tuple[float, float] | Mapping[str, Any]],
     sigma: float = 0.25,
     pool_size_per_round: int = 256,
     k_nearest: int = 8,
@@ -275,7 +530,7 @@ def compile_rust_library_spec(
     compile_seed: int = 0,
     max_rung: float | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Pre-materialize a multi-rung (or single-tier) scaled Rust `LibrarySpec` with extrapolated late rounds.
+    """Pre-materialize a multi-rung (constant or piecewise-ramped) scaled Rust `LibrarySpec` with extrapolated late rounds.
 
     Rust `LibrarySpec` samples pre-built `LibEntry` records per `(round, seat)` with zero runtime Python
     round-trips and no dynamic stat scaling. This compiler pre-samples `pool_size_per_round` scaled entries
@@ -293,30 +548,32 @@ def compile_rust_library_spec(
     if float(sigma) < 0.0 or not math.isfinite(float(sigma)):
         raise ValueError(f"sigma must be finite and >= 0, got {sigma!r}")
 
-    norm_mix: list[tuple[float, float]] = []
-    w_sum = 0.0
-    for r_raw, p_raw in rung_mix:
-        rf, pf = float(r_raw), float(p_raw)
-        if max_rung is not None and rf > float(max_rung) + 1e-9:
-            raise ValueError(f"rung {rf} exceeds max_rung={max_rung}")
-        if pf <= 0.0 or not math.isfinite(pf):
-            raise ValueError(f"rung weight must be positive and finite, got {p_raw!r}")
-        norm_mix.append((rf, pf))
-        w_sum += pf
-    norm_mix = [(r, p / w_sum) for r, p in norm_mix]
+    eff_max_rung = float(max_rung) if max_rung is not None else MAX_STAGE3_TRAIN_RUNG
+    norm_mix = normalize_rust_rung_mix(rung_mix, max_rung=eff_max_rung)
 
     index = LibraryTurnIndex(entries_by_turn)  # type: ignore[arg-type]
     sorted_keys = index.sorted_keys
 
-    # Precompute interpolated + extrapolated curves for every rung in `norm_mix`
-    rung_curves: list[tuple[float, float, dict[int, float]]] = []
-    for rf, pf in norm_mix:
-        base_c = interpolate_tier_curve(curves, rf)
-        ext_c = extrapolate_curve_turns(base_c, target_max_turn=int(late))
-        rung_curves.append((rf, pf, ext_c))
+    # Precompute interpolated + extrapolated curves for every entry in `norm_mix`
+    rung_curves: list[tuple[dict[str, Any], float, dict[int, float]]] = []
+    for item in norm_mix:
+        pf = float(item["weight"])
+        if item["kind"] == "piecewise":
+            ext_c = build_piecewise_rung_curve(
+                curves,
+                early_rung=float(item["early_rung"]),
+                late_rung=float(item["late_rung"]),
+                ramp_start_turn=int(item["ramp_start_turn"]),
+                ramp_end_turn=int(item["ramp_end_turn"]),
+                target_max_turn=int(late),
+            )
+        else:
+            base_c = interpolate_tier_curve(curves, float(item["rung"]))
+            ext_c = extrapolate_curve_turns(base_c, target_max_turn=int(late))
+        rung_curves.append((item, pf, ext_c))
 
-    # Allocate exact entry counts per rung per round (every active rung gets >= 1 entry);
-    # per-entry weight = prob_i / count_i so total draw probability of rung_i equals prob_i exactly.
+    # Allocate exact entry counts per rung per round (every active entry gets >= 1 entry);
+    # per-entry weight = prob_i / count_i so total draw probability of entry_i equals prob_i exactly.
     n_rungs = len(rung_curves)
     pool_m = max(int(pool_size_per_round), n_rungs)
     raw_counts = [max(1, int(round(pf * pool_m))) for _, pf, _ in rung_curves]
@@ -339,7 +596,7 @@ def compile_rust_library_spec(
         src_turn = max(below) if below else min(sorted_keys)
         round_entries: list[dict[str, Any]] = []
         round_weights: list[float] = []
-        for (rf, pf, ext_c), cnt in zip(rung_curves, raw_counts):
+        for (_item, pf, ext_c), cnt in zip(rung_curves, raw_counts):
             target_v = float(ext_c[r_turn])
             entry_w = float(pf) / float(cnt)
             for _ in range(cnt):
@@ -369,6 +626,7 @@ def compile_rust_library_spec(
         extras=bool(extras),
         weights_by_round=weights_by_round,
     )
+    all_const = all(item["kind"] == "const" for item in norm_mix)
     stats = {
         "n_rounds": int(late),
         "pool_size_per_round": int(pool_m),
@@ -376,7 +634,12 @@ def compile_rust_library_spec(
         "scale_n": int(scale_n),
         "scale_in_half_to_two": int(scale_in_band),
         "frac_scale_in_0p5_to_2p0": float(scale_in_band / scale_n) if scale_n > 0 else 0.0,
-        "rung_mix": [(round(r, 6), round(p, 6)) for r, p in norm_mix],
+        "rung_mix": (
+            [(round(float(item["rung"]), 6), round(float(item["weight"]), 6)) for item in norm_mix]
+            if all_const
+            else [{**item, "weight": round(float(item["weight"]), 6)} for item in norm_mix]
+        ),
+        "rung_mix_formatted": format_rust_rung_mix(norm_mix),
         "extras": bool(extras),
     }
     return spec, stats

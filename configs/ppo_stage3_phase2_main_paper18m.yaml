@@ -1,0 +1,92 @@
+# Stage 3 / Phase 2 Main Training Config (Patch 37.2, 18M paper model, 4 x RTX 4090 48GB, ~9h budget)
+# Starts from `s3_m3b_main_paper18m` step 1300 (`--init-from .../slim_step_00001300.pt`) after
+# `ppo_stage3_phase2_gate100.yaml` passes acceptance (or resume directly from gate100 step 100 via `--init-from`).
+# 1,250 iters = 327.7M decisions (~8.6-9.0h at ~25s/iter), emitting 25 slim milestones every 50 iters.
+# Pass `--init-from <ckpt>`, `--library` (`s3_train_37_2.jsonl.gz`),
+# `--curves` (`curves_37_2_bot_relative.json`), and `--text-emb-cache` (`card_text_emb_37_2.npy`) via CLI.
+seed: 242
+mode: "bots"
+n_games_per_rank: 256
+threads_per_rank: 16
+target_decisions_per_iter: 262144
+max_aligned_decisions_per_iter: 262144
+total_iterations: 1250
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 10
+
+env_preset: "37.2"
+rollout_mode: "fixed_step"
+rollout_steps: 256
+strict_text_emb: true
+min_text_emb_coverage: 0.90
+
+gamma: 1.0
+gae_lambda: 0.995
+clip_eps: 0.2
+target_kl: 0.05
+kl_abort_mult: 3.0
+entropy_coef: 0.002
+entropy_mode: "joint"
+value_coef: 0.5
+aux_coef: 0.1
+lr: 1.0e-4
+lr_warmup_iters: 10
+lr_warmup_start: 3.0e-5
+lr_decay_start_iter: 850
+lr_min: 3.0e-5
+grad_norm_clip: 0.5
+minibatch_size: 32768
+micro_batch_size: 2048
+epochs: 1
+
+precision: "fp32"
+allow_tf32: true
+compile: false
+
+rust_library:
+  library_path: null
+  curves_path: null
+  seats: [1, 2, 3, 4, 5, 6, 7]
+  rung_mix:
+    # 25% legacy anchor to prevent forgetting mid-tier fundamentals
+    - {rung: 2.0, weight: 0.10}
+    - {rung: 3.25, weight: 0.15}
+    # 50% piecewise steepened curves: survive early turns to invest in leveling, face T4-T4.5 late scaling
+    - {early_rung: 1.75, late_rung: 4.0, ramp_start_turn: 8, ramp_end_turn: 13, weight: 0.25}
+    - {early_rung: 2.25, late_rung: 4.5, ramp_start_turn: 8, ramp_end_turn: 13, weight: 0.25}
+    # 25% native high-rung tempo and late-game ceiling pressure
+    - {rung: 3.5, weight: 0.10}
+    - {rung: 4.0, weight: 0.10}
+    - {rung: 4.5, weight: 0.05}
+  max_rung: 5.0
+  sigma: 0.25
+  pool_size_per_round: 256
+  k_nearest: 8
+  late: 20
+  extras: true
+  fail_on_dropped: true
+
+placement_reward:
+  scheme: "first_place_mild"
+  start_decisions: 0
+  end_decisions: 0
+  standardize: true
+
+checkpoint_every_iters: 50
+slim_every_iters: 50
+keep_slim: 28
+keep_full_checkpoints: 2
+eval_every_iters: 0
+diag_sample_frac: 0.05
+timing_breakdown: true
+
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+
+task_brief:
+  tag: "主线长训 · S3-Phase2 (37.2 · 9小时冲高本)"
+  what: "接续 S3-M3b 第 1300 轮权重的 37.2 补丁第二阶段正式 9 小时长训（1,250 轮约 3.28 亿决策），采用 50% 分段陡峭对手曲线（前期 T1.75 到 T2.25、第 8 到 13 回合平滑升压至 T4.0 到 T4.5）+ 25% 原生高压（T3.5/T4.0/T4.5）+ 25% 锚定保底（T2.0/T3.25），配合空商店 Freeze 封堵与冲冠奖励。"
+  why: "突破 S3-M3b 停留在 1 到 2 本的「一本战神」局部最优，逼出 4 到 6 本后期大阵容的稳定升本与运营节奏，向冻结 R1-37.2 T4（目标压进 4.5 以内）与 T5 强敌发起冲锋，为后续自建高本强库与 PFSP 滚雪球打基础。"
+  watch: "重点看「冻结 R1-37.2 T3 / T4 / T5 多点名次与吃鸡率」「第 10 到 12 回合平均酒馆等级是否突破 3.5 到 5.0 本」「t_batch_pack_obs / t_batch_pack_1d 拖尾归因与 rust_lib_errors == 0」。"
