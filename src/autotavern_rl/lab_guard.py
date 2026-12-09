@@ -795,22 +795,94 @@ def summarize_side_worker_cmd(argv: Sequence[str], *, summary: str = "") -> dict
     explicit_summary = _LOCAL_PATH_RE.sub("[path]", re.sub(r"\s+", " ", str(summary or "")).strip())[:240]
     if "autotavern_rl.eval_suite" in tokens:
         target_run = _safe_run_label(_argv_flag_value(tokens, "--push-run"))
-        bits = ["R1/R2/R3 评估"]
+        env_preset = (_argv_flag_value(tokens, "--env-preset") or "").strip()
+        tiers_raw = (_argv_flag_value(tokens, "--r1-tiers") or "").strip()
+        tiers = [t.strip().upper() for t in tiers_raw.split(",") if t.strip()]
+        dec_raw = (_argv_flag_value(tokens, "--decoding") or "").strip()
+        decodings = [d.strip().lower() for d in dec_raw.split(",") if d.strip()]
+        r2_val = _argv_flag_value(tokens, "--r2")
+        r2_modes = (
+            [m.strip().lower() for m in r2_val.split(",") if m.strip()]
+            if r2_val is not None
+            else None
+        )
+        has_r3 = bool(_argv_flag_value(tokens, "--r3-pool"))
+        allow_add = "--allow-add-subtasks" in tokens
+
+        # Extract step number from --ckpt basename or --name without exposing any path
+        ckpt_raw = _argv_flag_value(tokens, "--ckpt") or ""
+        name_raw = _argv_flag_value(tokens, "--name") or ""
+        step_m = re.search(r"step[_-]?0*(\d+)", Path(ckpt_raw).name, re.IGNORECASE) or re.search(
+            r"step[_-]?0*(\d+)", name_raw, re.IGNORECASE
+        )
+        step_lbl = f"step {step_m.group(1)}" if step_m else ""
+
         stride_n = _parse_ascii_uint(_argv_flag_value(tokens, "--step-stride"))
-        if stride_n is not None and stride_n > 0:
-            bits.append(f"stride {stride_n}")
         stotal_n = _parse_ascii_uint(_argv_flag_value(tokens, "--shard-total"))
         sidx_n = _parse_ascii_uint(_argv_flag_value(tokens, "--shard-index"))
         shard_desc = ""
+        shard_bit = ""
         if stotal_n is not None and stotal_n > 1 and sidx_n is not None:
-            bits.append(f"shard {sidx_n + 1}/{stotal_n}")
+            shard_bit = f"shard {sidx_n + 1}/{stotal_n}"
             shard_desc = f"（第 {sidx_n + 1}/{stotal_n} 路并行分片）"
+
+        is_37_2 = env_preset == "37.2" or "T5" in tiers
+        is_full_37_2 = is_37_2 and ("greedy" in decodings) and (len(tiers) >= 5 or "T5" in tiers)
+        is_quick_curve = (
+            ("--watch" in tokens or stride_n is not None)
+            and decodings == ["sample"]
+            and len(tiers) >= 2
+            and "T5" not in tiers
+        )
+        is_r2_backfill = allow_add and bool(r2_modes)
+
+        if is_r2_backfill:
+            mode_tag = "R2 补考"
+        elif is_full_37_2:
+            mode_tag = f"37.2 终局全量{(' · ' + step_lbl) if step_lbl else ''}"
+        elif is_quick_curve:
+            mode_tag = "37.2 过程快考" if is_37_2 else "过程快考"
+        else:
+            mode_tag = "37.2 外考" if is_37_2 else "R1/R2/R3 评估"
+
+        bits = [mode_tag]
+        if tiers:
+            tier_txt = "T0～T5" if tiers == ["T0", "T1", "T2", "T3", "T4", "T5"] else "/".join(tiers)
+            dec_txt = "+".join(decodings) if decodings else "s+g"
+            bits.append(f"{tier_txt}({dec_txt})")
+        if r2_modes:
+            bits.append("R2")
+        if has_r3:
+            bits.append("R3")
+        if stride_n is not None and stride_n > 0:
+            bits.append(f"stride {stride_n}")
+        if shard_bit:
+            bits.append(shard_bit)
         elif "--every-slim" in tokens:
             bits.append("watch slim")
-        stride_desc = f"每隔 {stride_n} 轮考一次，" if (stride_n is not None and stride_n > 0) else ""
-        auto_sum = (
-            f"给 {target_run or '主线模型'} 做离线三把尺子外考{shard_desc}：{stride_desc}考完自动回传 R1/R2/R3 成绩单。"
-        )
+
+        stride_desc = f"每隔 {stride_n} 轮抽考一次，" if (stride_n is not None and stride_n > 0) else ""
+        r2_desc = " + R2 288题" if r2_modes else ("（不含 R2）" if r2_modes == [] else "")
+        if is_r2_backfill:
+            auto_sum = (
+                f"Plan B R2 补考{shard_desc}：{stride_desc}给 {target_run or '主线模型'} 补跑 288 题 TavernBench（network），"
+                "跳过已完 R1、自动补齐 R2 成长曲线。"
+            )
+        elif is_full_37_2:
+            auto_sum = (
+                f"Plan B 终局全量外考{('（' + step_lbl + '）') if step_lbl else ''}：给 {target_run or '主线模型'} "
+                f"跑 37.2 全 6 档（T0～T5 × sample/greedy）{r2_desc}，产出正式成绩单。"
+            )
+        elif is_quick_curve:
+            tier_txt = "/".join(tiers)
+            auto_sum = (
+                f"Plan B 过程快考{shard_desc}：{stride_desc}给 {target_run or '主线模型'} 跑 "
+                f"{'37.2 ' if is_37_2 else ''}R1（{tier_txt} sample）{r2_desc}，用于绘制连续成长曲线。"
+            )
+        else:
+            auto_sum = (
+                f"给 {target_run or '主线模型'} 做离线三把尺子外考{shard_desc}：{stride_desc}考完自动回传 R1/R2/R3 成绩单。"
+            )
         return {
             "kind": "eval",
             "target_run": target_run,

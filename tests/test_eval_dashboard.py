@@ -701,3 +701,188 @@ def test_bilingual_glossary_drawer_hints_and_idempotent_injection(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _make_s3_quick_summary(step: int, *, t0: float, t2: float, t3: float, t4: float, with_r2: bool = False) -> dict:
+    completed = ["r1_T0_sample", "r1_T2_sample", "r1_T3_sample", "r1_T4_sample"]
+    results: dict = {
+        "r1_T0_sample": {"avg_placement": {"mean": t0}, "top1": 0.80, "top4": 0.99, "n": 256, "env_preset": "37.2"},
+        "r1_T2_sample": {"avg_placement": {"mean": t2}, "top1": 0.65, "top4": 0.92, "n": 256, "env_preset": "37.2"},
+        "r1_T3_sample": {"avg_placement": {"mean": t3}, "top1": 0.42, "top4": 0.58, "n": 256, "env_preset": "37.2"},
+        "r1_T4_sample": {"avg_placement": {"mean": t4}, "top1": 0.10, "top4": 0.15, "n": 256, "env_preset": "37.2"},
+    }
+    if with_r2:
+        completed.append("r2_network")
+        results["r2_network"] = {
+            "decision_accuracy": 0.24 + step * 1e-5,
+            "groups": {"policy_map": {"acc": 0.2125, "correct": 17, "n": 80}, "value_rank": {"acc": 0.25}},
+        }
+    return {
+        "name": f"s3_m3b_main_paper18m_step{step:08d}",
+        "status": "complete",
+        "config": {
+            "env_preset": "37.2",
+            "r1_backend": "rust",
+            "r1_tiers": ["T0", "T2", "T3", "T4"],
+            "decoding": ["sample"],
+            "r2": ["network"] if with_r2 else [],
+            "r3_pool": {},
+        },
+        "completed": completed,
+        "pending": [],
+        "results": results,
+    }
+
+
+def _make_s3_full_summary(step: int = 1300) -> dict:
+    return {
+        "name": f"s3_m3b_main_paper18m_step{step:08d}",
+        "status": "complete",
+        "config": {
+            "env_preset": "37.2",
+            "r1_backend": "rust",
+            "r1_tiers": ["T0", "T1", "T2", "T3", "T4", "T5"],
+            "decoding": ["sample", "greedy"],
+            "r2": ["network"],
+            "r3_pool": {},
+        },
+        "completed": [
+            "r1_T0_sample",
+            "r1_T0_greedy",
+            "r1_T1_sample",
+            "r1_T1_greedy",
+            "r1_T2_sample",
+            "r1_T2_greedy",
+            "r1_T3_sample",
+            "r1_T3_greedy",
+            "r1_T4_sample",
+            "r1_T4_greedy",
+            "r1_T5_sample",
+            "r1_T5_greedy",
+            "r2_network",
+        ],
+        "pending": [],
+        "results": {
+            "r1_T0_sample": {"avg_placement": {"mean": 1.18}, "top1": 0.85, "top4": 1.0, "n": 256, "env_preset": "37.2"},
+            "r1_T0_greedy": {"avg_placement": {"mean": 1.16}, "top1": 0.86, "top4": 1.0, "n": 256, "env_preset": "37.2"},
+            "r1_T1_sample": {"avg_placement": {"mean": 1.08}, "top1": 0.94, "top4": 1.0, "n": 256, "env_preset": "37.2"},
+            "r1_T1_greedy": {"avg_placement": {"mean": 1.08}, "top1": 0.93, "top4": 1.0, "n": 256, "env_preset": "37.2"},
+            "r1_T2_sample": {"avg_placement": {"mean": 1.37}, "top1": 0.80, "top4": 0.98, "n": 256, "env_preset": "37.2"},
+            "r1_T2_greedy": {"avg_placement": {"mean": 1.43}, "top1": 0.81, "top4": 0.97, "n": 256, "env_preset": "37.2"},
+            "r1_T3_sample": {"avg_placement": {"mean": 3.21}, "top1": 0.54, "top4": 0.68, "n": 256, "env_preset": "37.2"},
+            "r1_T3_greedy": {"avg_placement": {"mean": 2.91}, "top1": 0.58, "top4": 0.73, "n": 256, "env_preset": "37.2"},
+            "r1_T4_sample": {"avg_placement": {"mean": 6.63}, "top1": 0.13, "top4": 0.18, "n": 256, "env_preset": "37.2"},
+            "r1_T4_greedy": {"avg_placement": {"mean": 6.53}, "top1": 0.14, "top4": 0.20, "n": 256, "env_preset": "37.2"},
+            "r1_T5_sample": {"avg_placement": {"mean": 7.84}, "top1": 0.01, "top4": 0.02, "n": 256, "env_preset": "37.2"},
+            "r1_T5_greedy": {"avg_placement": {"mean": 7.86}, "top1": 0.01, "top4": 0.02, "n": 256, "env_preset": "37.2"},
+            "r2_network": {
+                "decision_accuracy": 0.251,
+                "groups": {"policy_map": {"acc": 0.225, "correct": 18, "n": 80}, "value_rank": {"acc": 0.25}},
+            },
+        },
+    }
+
+
+def test_stage3_planb_mixed_quick_and_final_eval_dashboard_parity(tmp_path: Path):
+    """Verify Stage 3 (37.2) Plan B UX across both dashboard.py and dashboard_receiver.py:
+    - Hides inapplicable `R3 vs L-575` KPI, chart, AND table column on 37.2 until real 37.2 R3 arrives
+    - Line charts only plot continuous (>=2 pts) series (no stray T3_greedy/T5_sample dots or 1-dot R2 chart)
+    - Dedicated `#eval-final-summary-card` displays full T0..T5 sample vs greedy + win rates + R2
+    - Table shows explicit `过程快考` / `终局全量` scope badges and soft `未含` / `仅s` hints instead of `-`
+    - After R2 backfill (>=2 pts), R2 curve automatically unlocks; legacy HTML receives updated CSS on hot-reload
+    """
+    receiver = _load_receiver_module()
+    run_name = "s3_m3b_main_paper18m"
+
+    vps_dir = tmp_path / "vps"
+    evals_dir = vps_dir / "files" / run_name / "evals"
+    evals_dir.mkdir(parents=True)
+    for step, t0, t2, t3, t4 in (
+        (200, 1.31, 1.93, 4.23, 7.26),
+        (400, 1.34, 1.79, 4.00, 7.10),
+        (800, 1.21, 1.70, 3.39, 6.90),
+        (1200, 1.16, 1.37, 3.24, 6.73),
+    ):
+        (evals_dir / f"{run_name}_step{step:08d}__summary.json").write_text(
+            json.dumps(_make_s3_quick_summary(step, t0=t0, t2=t2, t3=t3, t4=t4, with_r2=False)),
+            encoding="utf-8",
+        )
+    (evals_dir / f"{run_name}_step00001300__summary.json").write_text(
+        json.dumps(_make_s3_full_summary(1300)),
+        encoding="utf-8",
+    )
+
+    recs_dash = dashboard.load_eval_summaries(evals_dir)
+    recs_recv = receiver._load_run_evals(vps_dir, run_name)
+    assert [r["step"] for r in recs_dash] == [200, 400, 800, 1200, 1300]
+    assert [r["step"] for r in recs_recv] == [200, 400, 800, 1200, 1300]
+
+    html_dash = dashboard._render_eval_progress_section(run_name, recs_dash, include_pfsp_chart=False)
+    html_recv = receiver._render_eval_progress_section(run_name, recs_recv, include_pfsp_chart=False)
+
+    for label, sec in (("dashboard.py", html_dash), ("dashboard_receiver.py", html_recv)):
+        # 1. Zero legacy 37.0.2 R3 vs L-575 anywhere in KPI, charts, or table
+        assert "R3 vs L-575" not in sec, label
+        assert "L-600" not in sec, label
+        assert 'data-chart="r3-openskill"' not in sec, label
+
+        # 2. R1 line chart only contains continuous 5-point series (no stray T3_greedy or T5_sample single dots)
+        r1_start = sec.index('data-chart="r1-ladder"')
+        r1_end = sec.index("</svg>", r1_start)
+        r1_block = sec[r1_start:r1_end]
+        for sname in ("T0_sample", "T2_sample", "T3_sample", "T4_sample"):
+            assert sname in r1_block, (label, sname)
+        assert "T3_greedy" not in r1_block, label
+        assert "T5_sample" not in r1_block, label
+
+        # 3. Single-point R2 (only step 1300) does NOT draw a sparse 1-dot R2 SVG chart
+        assert 'data-chart="r2-tavernbench"' not in sec, label
+
+        # 4. Dedicated Final Full-Eval Card renders all 6 tiers + greedy/sample + win rates + R2 breakdown
+        assert 'id="eval-final-summary-card"' in sec, label
+        assert "终局全量成绩卡" in sec, label
+        assert "2.91" in sec and "吃鸡 58.0%" in sec and "前四 73.0%" in sec, label
+        assert "18/80 (22.5%)" in sec, label
+
+        # 5. Table has explicit scope badges and soft muted omitted hints (no harsh `- / -`)
+        assert "评测口径" in sec, label
+        assert sec.count(">过程快考<") == 4, label
+        assert ">终局全量<" in sec, label
+        assert 'class="eval-omit"' in sec and "未含" in sec, label
+        assert "仅s" in sec, label
+        assert "- / -" not in sec, label
+        assert "<td>-</td>" not in sec, label
+
+        chk = _AnchorNestingChecker()
+        chk.feed(sec)
+        assert not chk.nested_found, label
+
+    # 6. Pre-rendered legacy <run>.html with old `.eval-section {` CSS gets new CSS injected on hot-reload
+    legacy_s3_html = (
+        "<!doctype html><html><head><style>.eval-section { padding:14px; }</style></head>"
+        '<body><section id="eval-progress-section">old</section></body></html>'
+    )
+    upgraded = receiver._inject_eval_into_legacy_html(legacy_s3_html, vps_dir, run_name)
+    assert 'id="eval-progress-style"' in upgraded
+    assert ".eval-final-card {" in upgraded
+    assert 'id="eval-final-summary-card"' in upgraded
+
+    # 7. After backfilling R2 on intermediate steps (>=2 R2 points), R2 line chart unlocks automatically
+    (evals_dir / f"{run_name}_step00000200__summary.json").write_text(
+        json.dumps(_make_s3_quick_summary(200, t0=1.31, t2=1.93, t3=4.23, t4=7.26, with_r2=True)),
+        encoding="utf-8",
+    )
+    recs_after = receiver._load_run_evals(vps_dir, run_name)
+    sec_after = receiver._render_eval_progress_section(run_name, recs_after, include_pfsp_chart=False)
+    assert 'data-chart="r2-tavernbench"' in sec_after
+
+    # 8. When real 37.2 R3 (candidate conservative without L-575) exists, 37.2 R3 column/chart appear automatically
+    full_with_r3 = _make_s3_full_summary(1300)
+    full_with_r3["completed"].append("r3")
+    full_with_r3["results"]["r3"] = {"candidate": {"conservative": 28.4}, "held_out": {}, "n_tables": 256}
+    (evals_dir / f"{run_name}_step00001300__summary.json").write_text(json.dumps(full_with_r3), encoding="utf-8")
+    recs_r3 = receiver._load_run_evals(vps_dir, run_name)
+    sec_r3 = receiver._render_eval_progress_section(run_name, recs_r3, include_pfsp_chart=False)
+    assert "R3 (μ−3σ)" in sec_r3
+    assert "R3 vs L-575" not in sec_r3
+    assert "28.4" in sec_r3
