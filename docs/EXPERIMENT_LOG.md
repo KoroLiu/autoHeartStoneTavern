@@ -418,6 +418,21 @@ All Stage 3 foundation milestones (`S3-M0`, `S3-M1a`, `S3-M1b`) were verified on
     1. **Gate 1 (`configs/ppo_stage3_phase2b_gate1.yaml`)**: Start from **`S3-M3a step 200`** (`entropy=1.38`, `T8=1.97`, `T14=2.94`, not yet locked into Tier-1), train 100 iters against **`50%` human-calibrated Curve A (`T1–6 1.0× → T8 1.75× → T10 5.25× → T15 11.5×`) + `25%` Curve B (`T1–6 1.5× → T15 10.5×`) + `25%` unscaled `1.0×` Arm B snapshot library**; verify Tier 4–6 shop-minion deployment & paired win over `M3a s200` and `Arm B` via `scripts/eval_gate_breakout.py`.
     2. **Gate 2 (`configs/ppo_stage3_phase2b_gate2_pressure.yaml`)**: Continue 100 iters from Gate 1 s100 adding `15%` native `T4.0` + `10%` native `T5.0` pressure, requiring frozen `T4 sample` beat `Arm A` by `>= 0.25` and `T5 greedy` Turn 9 survival lift `20/256 → 40+/256` before launching 9h main.
 
+### 9.8 Stage 3 Phase 2B Gate 1 & Gate 2 Verified Results (`main@fbe7bd9`, 2026-12-09) → 9h Main Recipe Locked
+- **Engineering Verification (Double-Buffered Obs Packing)**:
+  - `s3_phase2b_gate1` (`35.0 min`, `med 20.65s`, `max 25.42s`, `0` slow iters `>30s`) & `s3_phase2b_gate2` (`34.4 min`, `med 20.34s`, `max 23.92s`, `0` slow iters `>30s`): `t_batch_pack_obs` dropped from `28.21s` peak down to **`0.099s–0.103s` median** (`270×` reduction, `0` Rust errors, `0` drops, `ratio_err <= 1.24e-5`).
+- **Gate 1 (`s3_phase2b_gate1`, 100 iters from `M3a s200`, `50%` Curve A + `25%` Curve B + `25%` Arm B `1.0×` snapshot) — PASS (Historic High-Tier Breakout)**:
+  - Training `Upgr%` climbed monotonically **`0.60% → 0.85%–0.90%`** (first run ever to reverse Tier-1 collapse), `EV = 0.779`, `norm_entropy = 0.309`.
+  - Paired breakout eval (`eval_gate_breakout.py`, `n=256`, `sample`, `seed_base=5500000`):
+    - **`steep_curve_A` (`T6=67, T10=1088, T12=2597, T15=7388`)**: `Gate1` beat `M3a` significantly (`5.68 → 5.40`, `-0.281 [-0.512, -0.047]*`), `T4<=12` jumped **`17 → 55` (`3.2×`, vs `Arm B = 0`)**, verified non-Timewarp Tier 4–6 shop minions `n_tier4_shop_active` jumped **`11 → 39` (`3.5×`, vs `Arm B = 0`)** with **`22/39 (56.4%)` Top-4**, and T14 Tavern Tier broke **4.18** (`Arm B` capped at `3.5%` Top-1 on `steep_curve_A`).
+    - **`snapshot_dev` (`1.0×` Arm B)**: `Gate1` gained **`-0.848 [-1.207, -0.492]*`** (`5.20 → 4.35`, Top-1 `18.0% → 24.6%`), and games fielding Tier 4–6 shop minions by T12 achieved **`24/30 (80.0%)` Top-4** against Arm B!
+  - Frozen R1-37.2 + R2: every cell improved over `M3a s200` (`T0 1.38/1.41`, `T2 2.26/2.08`, `T3 4.37/4.20`, `T4 7.35/7.36`, `R2 32.24% / PM 31.25%`) while lifting T12/T14 tier across all tiers (`T3 sample T12=3.03 / T14=3.83`).
+- **Gate 2 (`s3_phase2b_gate2`, 100 iters from `Gate1 s100`, adding `15%` native `T4` + `10%` native `T5`) — FAIL (Native T4/T5 Early Pressure Rejected)**:
+  - Adding native `T4/T5` spiked `T6 p90` from `123 → 263` while diluting `T15 p50` `6,638 → 4,793`.
+  - Result: `T5 greedy` Turn 9 survival stayed stuck at `20/256` (`T5 = 7.95 / 7.88`), `T4 sample` **regressed** `7.35 → 7.48` (`Top-1 6.2% → 3.5%`), **`R2 Policy-Map` crashed `-10%` (`31.25% → 21.25%`, total `32.24% → 28.89%`)**, training `Upgr%` slid back `0.86% → 0.65%`, and T12/T14 Tavern Tier dropped `-0.35` to `-0.79` across every exam cell (`T3 greedy T14 stats 2,127 → 1,713`).
+- **Decision (Locked 9h Formal Main Run)**:
+  - Reject Gate 2; launch **`s3_phase2b_main_paper18m`** (`configs/ppo_stage3_phase2b_main_paper18m.yaml`, **`1,400` iters / `367.0M` decisions / ~8.0h**) initialized from **`Gate1 s100`** using the pure verified **Gate 1 breakout mix (`50%` Curve A + `25%` Curve B + `25%` Arm B `1.0×` snapshot, `0%` native T4/T5)**, cosine LR decay `1.0e-4 → 3.0e-5` from iter 800, slim checkpoints every 200 iters, and automatic VPS diagnose push in `eval_gate_breakout.py`.
+
 
 
 

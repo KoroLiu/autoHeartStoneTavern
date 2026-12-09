@@ -503,15 +503,16 @@ def test_phase2b_snapshot_collector_train_resume_and_gate_breakout_eval(
 
 # ---------------------------------------------------------------- 4. Phase 2B YAML configs validation
 def test_stage3_phase2b_yaml_configs_valid_and_clean():
-    for name, expected_knots_w, expected_snap_w, expected_const_w in (
-        ("ppo_stage3_phase2b_gate1.yaml", 0.75, 0.25, 0.0),
-        ("ppo_stage3_phase2b_gate2_pressure.yaml", 0.50, 0.25, 0.25),
+    for name, expected_iters, expected_knots_w, expected_snap_w, expected_const_w in (
+        ("ppo_stage3_phase2b_gate1.yaml", 100, 0.75, 0.25, 0.0),
+        ("ppo_stage3_phase2b_gate2_pressure.yaml", 100, 0.50, 0.25, 0.25),
+        ("ppo_stage3_phase2b_main_paper18m.yaml", 1400, 0.75, 0.25, 0.0),
     ):
         cfg = TrainConfig.from_yaml(REPO_ROOT / "configs" / name)
         cfg.check_reserved()
         assert cfg.env_preset == "37.2"
         assert cfg.rollout_mode == "fixed_step"
-        assert cfg.total_iterations == 100
+        assert cfg.total_iterations == expected_iters
         assert cfg.allow_tf32 is True
         assert cfg.entropy_coef == pytest.approx(0.002)
         assert cfg.placement_reward["scheme"] == "first_place_mild"
@@ -531,6 +532,12 @@ def test_stage3_phase2b_yaml_configs_valid_and_clean():
             assert len(val) >= 6
             assert "~" not in val
             assert ":\\" not in val and "/home/" not in val
+
+    main_cfg = TrainConfig.from_yaml(REPO_ROOT / "configs" / "ppo_stage3_phase2b_main_paper18m.yaml")
+    assert main_cfg.lr_decay_start_iter == 800
+    assert main_cfg.lr_min == pytest.approx(3.0e-5)
+    assert main_cfg.slim_every_iters == 200
+    assert main_cfg.keep_slim == 10
 
 
 def test_eval_gate_breakout_auto_vps_push_resolution(tmp_path: Path):

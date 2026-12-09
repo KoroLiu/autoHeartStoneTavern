@@ -1,0 +1,88 @@
+# Stage 3 / Phase 2B Formal Main Training Config (Patch 37.2, 18M paper model, 4 x RTX 4090 48GB, ~8.0h train + ~0.5h eval)
+# Starts from `s3_phase2b_gate1` step 100 (`--init-from .../s3_phase2b_gate1/checkpoints/slim_step_00000100.pt`)
+# after Gate 1 proved genuine Tier 4-6 shop-minion breakout (T4<=12 17->55, shop_hi 11->39, T14 tier 4.18, R2 PM 31.25%)
+# and Gate 2 proved mixing native T4/T5 early pressure degrades T4 sample, R2 PM (-10%), and Tavern Tier (-0.4 to -0.8).
+# 1400 iters = 367.0M decisions (~8.0h at verified 20.4s/iter double-buffered throughput, matching Arm B total compute).
+seed: 542
+mode: "bots"
+n_games_per_rank: 256
+threads_per_rank: 16
+target_decisions_per_iter: 262144
+max_aligned_decisions_per_iter: 262144
+total_iterations: 1400
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 10
+
+env_preset: "37.2"
+rollout_mode: "fixed_step"
+rollout_steps: 256
+strict_text_emb: true
+min_text_emb_coverage: 0.90
+
+gamma: 1.0
+gae_lambda: 0.995
+clip_eps: 0.2
+target_kl: 0.05
+kl_abort_mult: 3.0
+entropy_coef: 0.002
+entropy_mode: "joint"
+value_coef: 0.5
+aux_coef: 0.1
+lr: 1.0e-4
+lr_warmup_iters: 10
+lr_warmup_start: 3.0e-5
+lr_decay_start_iter: 800
+lr_min: 3.0e-5
+grad_norm_clip: 0.5
+minibatch_size: 32768
+micro_batch_size: 2048
+epochs: 1
+
+precision: "fp32"
+allow_tf32: true
+compile: false
+
+rust_library:
+  library_path: null
+  curves_path: null
+  snapshot_library_path: null
+  seats: [1, 2, 3, 4, 5, 6, 7]
+  rung_mix:
+    # 50% human-calibrated steep curve A: survivable T1-6 (1.0x), T10 ~1,088, T12 ~2,597, T15 ~7,388
+    - {knots: {1: 1.0, 6: 1.0, 8: 1.75, 10: 5.25, 15: 11.5}, weight: 0.50}
+    # 25% steeper mid-tempo curve B: mild T1-6 (1.5x), T10 ~922, T15 ~7,172
+    - {knots: {1: 1.5, 6: 1.5, 8: 2.25, 10: 4.75, 15: 10.5}, weight: 0.25}
+    # 25% authentic unscaled 1.0x Arm B Tier-1 Timewarp snapshots (zero native T4/T5 early poison)
+    - {source: "snapshot", weight: 0.25}
+  max_rung: 5.0
+  sigma: 0.25
+  pool_size_per_round: 256
+  k_nearest: 8
+  late: 20
+  extras: true
+  fail_on_dropped: true
+
+placement_reward:
+  scheme: "first_place_mild"
+  start_decisions: 0
+  end_decisions: 0
+  standardize: true
+
+checkpoint_every_iters: 50
+slim_every_iters: 200
+keep_slim: 10
+keep_full_checkpoints: 2
+eval_every_iters: 0
+diag_sample_frac: 0.05
+timing_breakdown: true
+
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+
+task_brief:
+  tag: "高本主训 · Phase2B 9小时档 (1400轮 · 3.67亿决策)"
+  what: "从 Gate 1 第 100 轮起跑的 37.2 补丁 18M 大模型 4 卡高本正式大训练（1,400 轮 / 3.67 亿决策 / 实跑约 8.0 小时），沿用已通过双门控验证的 50% 真人陡峭曲线 A + 25% 陡峭曲线 B + 25% Arm B 原味快照配方（彻底剔除原生 T4/T5 前期畸形高压），第 800 轮起学习率余弦退火收口。"
+  why: "在 Gate 1 证明能主动升 4 本并上 4 到 6 本商店随从的基础上，用与一代战神同等规模的 3.67 亿决策把高本阵容的吃鸡率与后期身材练透，炼出真正具备 4 到 6 本成型统治力的 37.2 二代战神。"
+  watch: "重点看「训练吃鸡率从 5% 持续拉升且 Upgr% 保持在 0.8% 以上」「steep_curve_A 与 Arm B 快照考场最终双双反超一代战神 Arm B」「每 200 轮的冻结 R1+R2 成长曲线与 T12/T14 酒馆本级」。"
