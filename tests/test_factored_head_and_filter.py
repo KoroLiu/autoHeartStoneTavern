@@ -113,6 +113,12 @@ def test_action_filter_rules_turn_reset_and_non_empty_fallback():
     obs_floats = taverngym.OBS_FLOATS
     feats = np.zeros((3, obs_floats), dtype=np.float32)
     feats[:, F_TURN] = 1.0 / 20.0
+    # Populate shop slot 0 as present so slots represent a non-empty shop for Freeze tests
+    from autotavern_rl.action_filter import _shop_present_layout
+
+    shop_layout = _shop_present_layout()
+    if shop_layout is not None:
+        feats[:, shop_layout[1][0]] = 1.0
     feats[0, F_FROZEN] = 1.0  # slot 0 already frozen
     feats[1, F_FROZEN] = 0.0  # slot 1 not frozen
     feats[2, F_FROZEN] = 1.0  # slot 2 frozen, and Freeze is the ONLY legal action (fallback test)

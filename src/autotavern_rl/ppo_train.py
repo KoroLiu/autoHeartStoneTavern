@@ -83,8 +83,12 @@ from autotavern_rl.placement_reward import (
 from autotavern_rl.provenance import build_manifest, write_manifest
 from autotavern_rl.resource_monitor import ResourceMonitor, aggregate_rank_gpu_ids, resolve_rank_gpu_id
 from autotavern_rl.rust_library import (
+    MAX_STAGE3_TRAIN_RUNG,
     compile_rust_library_spec,
     derive_rank_run_seed,
+    format_rust_rung_mix,
+    normalize_rust_rung_mix,
+    rust_rung_mix_equal,
     verify_rust_library_spec,
 )
 from autotavern_rl.watchdog import (
@@ -370,6 +374,8 @@ ROLLOUT_TIMING_KEYS: tuple[str, ...] = (
     "rollout_other",
     "diag_summary",
     "batch_pack",
+    "batch_pack_obs",
+    "batch_pack_1d",
 )
 OUTER_TIMING_KEYS: tuple[str, ...] = ("t_rollout_wall", "t_pre_upd_sync", "t_update_wall", "t_upd_other")
 
@@ -1604,12 +1610,12 @@ def _validate_rust_library(
         "rust_library.max_rung",
         rust_library.get("max_rung", DEFAULT_STAGE3_MAX_TRAIN_RUNG),
         min_val=1.0,
-        max_val=DEFAULT_STAGE3_MAX_TRAIN_RUNG,
+        max_val=MAX_STAGE3_TRAIN_RUNG,
     )
     rung_mix_raw = rust_library.get("rung_mix")
     if rung_mix_raw is None:
         rung_mix_raw = [{"rung": 2.0, "weight": 1.0}]
-    rung_mix = normalize_rung_mix(rung_mix_raw, max_rung=max_rung)
+    rung_mix = normalize_rust_rung_mix(rung_mix_raw, max_rung=max_rung)
 
     sigma = _require_finite_float("rust_library.sigma", rust_library.get("sigma", 0.25), min_val=0.0)
     pool_size = _require_int_not_bool(
@@ -1617,6 +1623,12 @@ def _validate_rust_library(
     )
     k_nearest = _require_int_not_bool("rust_library.k_nearest", rust_library.get("k_nearest", 8), min_val=1)
     late = _require_int_not_bool("rust_library.late", rust_library.get("late", 20), min_val=1)
+    for item in rung_mix:
+        if item.get("kind") == "piecewise" and int(item["ramp_end_turn"]) > late:
+            raise ValueError(
+                f"rust_library.rung_mix piecewise ramp_end_turn={int(item['ramp_end_turn'])} "
+                f"exceeds rust_library.late={late}"
+            )
     extras = bool(rust_library.get("extras", True))
     fail_on_dropped = bool(rust_library.get("fail_on_dropped", True))
     raw_blocked = rust_library.get("blocked_sha256")
@@ -2083,7 +2095,7 @@ def run_training(
     resumed_ckpt_had_library = False
     resumed_rust_library_sha256: str | None = None
     resumed_rust_curves_sha256: str | None = None
-    resumed_rust_library_rung_mix: list[tuple[float, float]] | None = None
+    resumed_rust_library_rung_mix: list[dict[str, Any]] | None = None
     resumed_rust_library_fp: dict[str, Any] | None = None
     resumed_reward_fp: dict[str, Any] | None = None
     resumed_ckpt_had_rust_library = False
@@ -2148,11 +2160,13 @@ def run_training(
                 resumed_rust_curves_sha256 = str(ckpt["rust_curves_sha256"]).lower()
             ckpt_rlib = ckpt_tcfg.get("rust_library") if isinstance(ckpt_tcfg.get("rust_library"), dict) else None
             if isinstance(ckpt.get("rust_library_rung_mix"), (list, tuple)) and ckpt["rust_library_rung_mix"]:
-                resumed_rust_library_rung_mix = normalize_rung_mix(
-                    [{"rung": item[0], "weight": item[1]} for item in ckpt["rust_library_rung_mix"]]
+                resumed_rust_library_rung_mix = normalize_rust_rung_mix(
+                    ckpt["rust_library_rung_mix"], max_rung=MAX_STAGE3_TRAIN_RUNG
                 )
             elif ckpt_rlib is not None and ckpt_rlib.get("rung_mix") is not None:
-                resumed_rust_library_rung_mix = normalize_rung_mix(ckpt_rlib["rung_mix"])
+                resumed_rust_library_rung_mix = normalize_rust_rung_mix(
+                    ckpt_rlib["rung_mix"], max_rung=MAX_STAGE3_TRAIN_RUNG
+                )
             if isinstance(ckpt.get("rust_library_fingerprint"), dict):
                 resumed_rust_library_fp = dict(ckpt["rust_library_fingerprint"])
             if isinstance(ckpt.get("reward_schedule_fingerprint"), dict):
@@ -2280,7 +2294,7 @@ def run_training(
         )
     rust_library_sha256: str | None = resumed_rust_library_sha256
     rust_curves_sha256: str | None = resumed_rust_curves_sha256
-    rust_library_rung_mix: list[tuple[float, float]] | None = None
+    rust_library_rung_mix: list[dict[str, Any]] | None = None
     rust_library_fp: dict[str, Any] | None = None
     if rust_library_cfg is not None:
         if not taverngym_capabilities()["has_library_spec"]:
@@ -2305,7 +2319,7 @@ def run_training(
         rust_library_sha256 = _sha256_file(eff_rlib_path).lower()
         rust_curves_sha256 = _sha256_file(eff_rcurves_path).lower()
         rust_library_rung_mix = rust_library_cfg["rung_mix"]
-        rust_mix_str = format_rung_mix(rust_library_rung_mix)
+        rust_mix_str = format_rust_rung_mix(rust_library_rung_mix)
         rust_library_fp = {
             "library_sha256": rust_library_sha256,
             "curves_sha256": rust_curves_sha256,
@@ -2334,10 +2348,10 @@ def run_training(
                     f"Resumed rust_curves sha256 mismatch: checkpoint recorded {resumed_rust_curves_sha256[:12]}, "
                     f"got {rust_curves_sha256[:12]} ({eff_rcurves_path.name})"
                 )
-            if not rung_mix_equal(rust_library_rung_mix, resumed_rust_library_rung_mix):
+            if not rust_rung_mix_equal(rust_library_rung_mix, resumed_rust_library_rung_mix):
                 raise ValueError(
                     f"Resumed rust_library rung_mix mismatch: checkpoint recorded "
-                    f"{format_rung_mix(resumed_rust_library_rung_mix)!r}, got {rust_mix_str!r}"
+                    f"{format_rust_rung_mix(resumed_rust_library_rung_mix)!r}, got {rust_mix_str!r}"
                 )
             if resumed_rust_library_fp is not None and resumed_rust_library_fp != rust_library_fp:
                 diff_keys = sorted(
@@ -2738,7 +2752,7 @@ def run_training(
                     "rust_library_sha256": rust_library_sha256,
                     "rust_curves_sha256": rust_curves_sha256,
                     "rust_library_rung_mix": (
-                        [[float(r), float(w)] for r, w in rust_library_rung_mix]
+                        [dict(item) for item in rust_library_rung_mix]
                         if rust_library_rung_mix is not None
                         else None
                     ),

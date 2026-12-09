@@ -1,0 +1,96 @@
+# Stage 3 / Phase 2 Gate Config (Patch 37.2, 18M paper model, 4 x RTX 4090 48GB, ~40 min gate)
+# Starts from `s3_m3b_main_paper18m` step 1300 (`--init-from .../slim_step_00001300.pt`).
+# Purpose: Validate that piecewise steepened opponent curves (50% T1.75->T4.0 / T2.25->T4.5 over T8..T13)
+# + 25% native high pressure (T3.5/T4.0/T4.5) + 25% anchor (T2.0/T3.25) break the S3-M3b Tier-1 camping
+# local optimum WITHOUT causing early-turn collapse, before committing to the 9-hour 1,250-iter Phase 2 run.
+# Pass `--init-from <s3_m3b_step1300_slim>`, `--library` (`s3_train_37_2.jsonl.gz`),
+# `--curves` (`curves_37_2_bot_relative.json`), and `--text-emb-cache` (`card_text_emb_37_2.npy`) via CLI.
+seed: 142
+mode: "bots"
+n_games_per_rank: 256
+threads_per_rank: 16
+target_decisions_per_iter: 262144
+max_aligned_decisions_per_iter: 262144
+total_iterations: 100
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 5
+
+env_preset: "37.2"
+rollout_mode: "fixed_step"
+rollout_steps: 256
+strict_text_emb: true
+min_text_emb_coverage: 0.90
+
+gamma: 1.0
+gae_lambda: 0.995
+clip_eps: 0.2
+target_kl: 0.05
+kl_abort_mult: 3.0
+entropy_coef: 0.002
+entropy_mode: "joint"
+value_coef: 0.5
+aux_coef: 0.1
+lr: 1.0e-4
+lr_warmup_iters: 10
+lr_warmup_start: 3.0e-5
+lr_decay_start_iter: null
+lr_min: null
+grad_norm_clip: 0.5
+minibatch_size: 32768
+micro_batch_size: 2048
+epochs: 1
+
+precision: "fp32"
+allow_tf32: true
+compile: false
+
+rust_library:
+  library_path: null
+  curves_path: null
+  seats: [1, 2, 3, 4, 5, 6, 7]
+  rung_mix:
+    # 25% legacy anchor to prevent forgetting mid-tier fundamentals
+    - {rung: 2.0, weight: 0.10}
+    - {rung: 3.25, weight: 0.15}
+    # 50% piecewise steepened curves: survive early turns to invest in leveling, face T4-T4.5 late scaling
+    - {early_rung: 1.75, late_rung: 4.0, ramp_start_turn: 8, ramp_end_turn: 13, weight: 0.25}
+    - {early_rung: 2.25, late_rung: 4.5, ramp_start_turn: 8, ramp_end_turn: 13, weight: 0.25}
+    # 25% native high-rung tempo and late-game ceiling pressure
+    - {rung: 3.5, weight: 0.10}
+    - {rung: 4.0, weight: 0.10}
+    - {rung: 4.5, weight: 0.05}
+  max_rung: 5.0
+  sigma: 0.25
+  pool_size_per_round: 256
+  k_nearest: 8
+  late: 20
+  extras: true
+  fail_on_dropped: true
+
+# Already adapted to `first_place_mild` during S3-M3b; stay at full alpha=1.0 from step 0.
+placement_reward:
+  scheme: "first_place_mild"
+  start_decisions: 0
+  end_decisions: 0
+  standardize: true
+
+checkpoint_every_iters: 25
+slim_every_iters: 25
+keep_slim: 6
+keep_full_checkpoints: 2
+# External frozen evaluation runs after training via Plan B `scripts/eval_suite.py` on `slim_step_00000100.pt`
+# (e.g., `--r1-tiers T0,T2,T3,T4 --decoding sample,greedy --r1-chunk 128 --seedset accept`).
+eval_every_iters: 0
+diag_sample_frac: 0.05
+timing_breakdown: true
+
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+
+task_brief:
+  tag: "门控验证 · S3-Phase2 100轮 (分段陡峭对手库)"
+  what: "从 S3-M3b 第 1300 轮权重起跑的 100 轮门控测试（约 2,621 万决策 / 约 40 分钟），将对手库升级为 50% 分段陡峭曲线（前期 T1.75 到 T2.25 保证能活过升本空窗期，第 8 到 13 回合拉高到 T4.0 到 T4.5 逼出高本发育）+ 25% 原生高压（T3.5/T4.0/T4.5）+ 25% 锚定保底（T2.0/T3.25），并封堵空商店空转 Freeze。"
+  why: "S3-M3b 已吃透 T3.25 以下但靠时空扭曲停留在 1 到 2 本，且原生 T4 前 8 回合秒杀率达 82.5%。先用 100 轮小步验证新分段曲线能否自然把升本比例和 T4 名次拉起来，通过后再开 9 小时 Phase 2 主训。"
+  watch: "重点看「第 10 到 12 回合平均酒馆等级是否从 1.8 本抬升到 2.8 本以上」「Upgr% 升本动作占比是否回升」「第 100 轮冻结 R1-37.2 T4 平均名次是否优于 6.53 且 T3 不退化」。"
