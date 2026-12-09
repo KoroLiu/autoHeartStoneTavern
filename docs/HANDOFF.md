@@ -1,6 +1,6 @@
 # 交接文档（任何 Agent 接手开发前先读）
 
-> 每完成一个里程碑更新本文件。最后更新：2026-12-09（**9 小时档 S3-M3b 正式第 1 阶段长训（1,300 轮 / 3.41 亿决策 / 9.31h）已收官验收，并完成「一本战神」彻底归因与跨模型双盲复盘**！冻结 37.2 考场冲出 **`T0 = 1.18/1.16`（吃鸡 `85.9%`）、`T1 = 1.08/1.08`（吃鸡 `94.1%`）、`T2 = 1.37/1.43`（吃鸡 `81.2%`）、`T3 = 3.21/2.91`（吃鸡 `57.8%`）、`T4 = 6.63/6.53`（吃鸡 `13.7%`）**，全盘 `0` 报错；实机复盘证实「一本战神」**零模拟器 Bug**，系 37.2 第 6/9 回合时空扭曲核爆在 `T3.25` 上限训练库里就能打出 `71%` 吃鸡率导致升本概率被压死，且 `T4 greedy` 有 `82.5%` 老八死在第 9 回合前，同时排查出空商店无限 `Freeze` 空转与 `115/115` 慢轮均源于单卡 `t_batch_pack`。现已实现 **Stage 3 Phase 2 核心升级（空商店 `Freeze` 封堵 + Rust 分段陡峭对手曲线 `50% T1.75→T4.0 / T2.25→T4.5 @T8-13` + `batch_pack` 子计时）**。详细账本见 `docs/EXPERIMENT_LOG.md` §9.6、`results/s3_m3b/s3_m3b_summary.json` 与 `docs/audits/2026-12-09_cross_model_s3_m3b_tier1.md`。下一步直接启动：**S3-Phase2 100 轮门控（约 40 分钟）→ 通过后启动 9 小时 1,250 轮 Phase 2 正式主训**）。
+> 每完成一个里程碑更新本文件。最后更新：2026-12-09（**Phase 2 双臂 100 轮门控（`from1000` vs `from1300`）已收官并拦下无效 9 小时训练！** `Arm A (from1000)` 刷出全场最佳 `T4 greedy = 6.39` 与 `R2 Policy-Map = 37.5%`，`Arm B (from1300)` 刷出 `T3 greedy = 2.79` 新高且 `0` 慢轮，但两臂第 12 回合酒馆等级均反降（`1.75→1.37`、`1.61→1.42`）——彻底实证 `T4/T5` 后期仅 `1,806/2,708` 打不过 1 本时空扭曲 `3,139`（活过 T12 反杀吃鸡 `73%`），且 `t_batch_pack_obs`（28.2s vs `1d` 0.015s）100% 实锤单卡拖尾真凶。经跨模型双盲复盘（`docs/audits/2026-12-09_cross_model_p2_breakout.md`）现已交付 **Phase 2B 破局底座**：① `rust_library` 新增多节点真人坡度倍率曲线（`multiplier_knots`，T15 最高 `11.5×` 约 `7,855`）+ 未缩放策略快照库混编（`source: snapshot`）；② `FixedStepRolloutCollector` 双缓冲预分配彻底消灭 28s 打包拖尾；③ 离线快照采集脚本 `scripts/collect_policy_library.py` 与高本参战诊断脚本 `scripts/eval_gate_breakout.py`。下一步：**从 `M3a s200` 跑 35 分钟 Gate 1 → 通过后跑 Gate 2（加原生 T4/T5）→ 达标再放行 9 小时主训**）。
 > **新对话冷启动必读顺序**：① 本文件 `docs/HANDOFF.md` → ② `AGENTS.md` → ③ `docs/MODEL_AND_TRAINING_GUIDE.md`（人话全景、全模型列表、演进链与防坑 Playbook） → ④ `docs/PIPELINE_MAP.md`（全链路模块总图与故障排错地图）。
 
 ---
@@ -91,15 +91,14 @@
 
 ---
 
-## 6. 新对话第一步（验收 S3-Phase2 100 轮门控 → 9 小时 1,250 轮冲高本主训）
+## 6. 新对话第一步（运行 Phase 2B Gate 1 破局门控 → Gate 2 抗压融合 → 9 小时主训）
 
 - **已完成（无需返工）**：
-  - ✅ **S3-M0 / S3-M1a / S3-M1b / S3-M2 / S3-M3a / 24 轮冲冠 A/B / Plan B v2 看板统一**（PR #41～#52）：37.2 引擎、真卡牌向量、固定步长锁档、Rust 原生 37.2 对手库与冻结考场、冲冠残局奖励、全景双手册与 Plan B v2 外考看板口径全部落盘。
-  - ✅ **S3-M3b 9 小时第 1 阶段主线长训收官**（`s3_m3b_main_paper18m`，1,300 轮 / 3.41 亿决策 / 9.31h，`results/s3_m3b/s3_m3b_summary.json`、`docs/EXPERIMENT_LOG.md` §9.6）：`T0=1.16`、`T1=1.08`、`T2=1.37`、`T3=2.91`（吃鸡 `57.8%`）、`T4=6.53`（吃鸡 `13.7%`），全盘 `0` NaN / `0` KL 熔断 / `0` Rust 报错。
-  - ✅ **「一本战神」根因复盘与 Phase 2 工程升级**（`docs/audits/2026-12-09_cross_model_s3_m3b_tier1.md`）：零模拟器 Bug，系 37.2 时空扭曲核爆在 `T3.25` 库里就能拿到 `71%` 吃鸡导致 `p(Upgrade)` 塌缩；且 `T4 greedy` 82.5% 老八死在第 9 回合前。已合入空商店 `Freeze` 封堵、Rust 分段陡峭对手曲线（支持 `max_rung <= 5.0`）、`batch_pack_obs / batch_pack_1d` 子计时器，以及 Phase 2 门控/长训双配置。
+  - ✅ **S3-M0～S3-M3b（1,300 轮）+ Plan B v2 看板 + Phase 2 100 轮双臂门控**（PR #41～#53）：详见 `docs/EXPERIMENT_LOG.md` §9.1～§9.7 与 `results/s3_phase2_gate100/s3_phase2_gate100_summary.json`。
+  - ✅ **Phase 2B 破局底座与双缓冲提速**（`docs/audits/2026-12-09_cross_model_p2_breakout.md`）：`rust_library` 新增 `multiplier_knots`（真人后期坡度曲线）与 `source: snapshot`（1.0× 原味策略快照库混编）+ 编译期实得身材体检；`FixedStepRolloutCollector` 双缓冲预分配消除 28 秒 `t_batch_pack_obs` 拖尾；新增 `scripts/collect_policy_library.py` 与 `scripts/eval_gate_breakout.py`。
 - **当前推进 / 下一步**：
-  1. **运行 S3-Phase2 100 轮门控（`s3_phase2_gate100`，`configs/ppo_stage3_phase2_gate100.yaml`，约 40 分钟）**：
-     - 从 `$AUTOTAVERN_ROOT/runs/s3_m3b_main_paper18m/checkpoints/slim_step_00001300.pt` `--init-from` 起跑；
-     - 验收重点：① 第 10～12 回合平均酒馆等级是否明显抬头（突破 `2.5～2.8+` 本）；② `Upgr%` 是否回升；③ 第 100 轮冻结 `T4 greedy < 6.53` 且 `T3` 不退化；④ 检查 `t_batch_pack_obs` vs `t_batch_pack_1d` 确认单卡拖尾根因。
-  2. **门控通过后直接启动 9 小时 Phase 2 正式主训（`s3_phase2_main_paper18m`，`configs/ppo_stage3_phase2_main_paper18m.yaml`，1,250 轮 / 3.28 亿决策）**：
-     - 完赛按 Plan B v2 四卡分片考 `step 250, 500, 750, 1000`（`T0,T2,T3,T4 --decoding sample --r1-chunk 128 --r2 network`）+ `step 1250` 全量（`T0～T5 sample,greedy + R2`），冲刺冻结 `T4 < 4.5` 与真实 4～6 本大阵容，再采样高本轨迹自建强库进入 Phase 3 PFSP 滚雪球。
+  1. **采集 `Arm B` 原味策略快照库（`node01` 单卡约 2 分钟）**：`scripts/collect_policy_library.py` 用 `s3_phase2_gate100_from1300/checkpoints/slim_step_00000100.pt` 采 200 局训练快照 + 64 局独立 dev 验证快照。
+  2. **跑 35 分钟 Gate 1（`s3_phase2b_gate1`，`configs/ppo_stage3_phase2b_gate1.yaml`，`--init-from s3_m3a_warmup_paper18m/checkpoints/slim_step_00000200.pt`）**：
+     - 用 `scripts/eval_gate_breakout.py` 同种子对比 `M3a s200`、`Gate1 s100`、`Arm B s100`，验收是否真正涌现 T12 前 4 本 + 部署 4～6 本商店随从并在陡峭曲线上击败基线。
+  3. **Gate 1 通过后跑 35 分钟 Gate 2（`configs/ppo_stage3_phase2b_gate2_pressure.yaml`，混入 15% T4 + 10% T5）**：
+     - 验收冻结 `T4 sample` 较 `Arm A` 改善 `>= 0.25`、`T5 greedy` T9 存活 `20/256 → 40+/256`，全部达标后正式开 9 小时主训。

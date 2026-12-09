@@ -1558,6 +1558,7 @@ _RUST_LIBRARY_KEYS: frozenset[str] = frozenset(
     {
         "library_path",
         "curves_path",
+        "snapshot_library_path",
         "seats",
         "rung_mix",
         "max_rung",
@@ -1588,10 +1589,15 @@ def _validate_rust_library(
 
     lib_path_raw = rust_library.get("library_path")
     curves_path_raw = rust_library.get("curves_path")
+    snap_path_raw = rust_library.get("snapshot_library_path")
     if lib_path_raw is not None and not isinstance(lib_path_raw, str):
         raise ValueError(f"rust_library.library_path must be a string or None, got {type(lib_path_raw).__name__}")
     if curves_path_raw is not None and not isinstance(curves_path_raw, str):
         raise ValueError(f"rust_library.curves_path must be a string or None, got {type(curves_path_raw).__name__}")
+    if snap_path_raw is not None and not isinstance(snap_path_raw, str):
+        raise ValueError(
+            f"rust_library.snapshot_library_path must be a string or None, got {type(snap_path_raw).__name__}"
+        )
 
     ctrl_set = set(int(c) for c in controlled)
     raw_seats = rust_library.get("seats")
@@ -1629,6 +1635,12 @@ def _validate_rust_library(
                 f"rust_library.rung_mix piecewise ramp_end_turn={int(item['ramp_end_turn'])} "
                 f"exceeds rust_library.late={late}"
             )
+        if item.get("kind") == "multiplier_knots":
+            max_kt = max(int(t) for t, _ in item["knots"])
+            if max_kt > late:
+                raise ValueError(
+                    f"rust_library.rung_mix multiplier_knots max turn={max_kt} exceeds rust_library.late={late}"
+                )
     extras = bool(rust_library.get("extras", True))
     fail_on_dropped = bool(rust_library.get("fail_on_dropped", True))
     raw_blocked = rust_library.get("blocked_sha256")
@@ -1642,6 +1654,7 @@ def _validate_rust_library(
     return {
         "library_path": lib_path_raw,
         "curves_path": curves_path_raw,
+        "snapshot_library_path": snap_path_raw,
         "seats": seats,
         "rung_mix": rung_mix,
         "max_rung": max_rung,
@@ -1937,6 +1950,7 @@ def run_training(
     device_override: str | None = None,
     library_path: Path | None = None,
     curves_path: Path | None = None,
+    snapshot_library_path: Path | None = None,
 ) -> Path:
     """Main single-process or torchrun DDP training loop with PPO watchdog and periodic eval."""
     train_cfg.check_reserved()
@@ -2080,7 +2094,7 @@ def run_training(
         preset=train_cfg.env_preset,
     )
     fixed_collector = (
-        FixedStepRolloutCollector(runner, controlled=controlled_seats)
+        FixedStepRolloutCollector(runner, controlled=controlled_seats, reuse_obs_buffers=True)
         if train_cfg.rollout_mode == "fixed_step"
         else None
     )
@@ -2294,6 +2308,7 @@ def run_training(
         )
     rust_library_sha256: str | None = resumed_rust_library_sha256
     rust_curves_sha256: str | None = resumed_rust_curves_sha256
+    rust_snapshot_sha256: str | None = None
     rust_library_rung_mix: list[dict[str, Any]] | None = None
     rust_library_fp: dict[str, Any] | None = None
     if rust_library_cfg is not None:
@@ -2309,6 +2324,15 @@ def run_training(
             if curves_path is not None
             else (Path(rust_library_cfg["curves_path"]) if rust_library_cfg["curves_path"] else None)
         )
+        eff_snap_path = (
+            Path(snapshot_library_path)
+            if snapshot_library_path is not None
+            else (
+                Path(rust_library_cfg["snapshot_library_path"])
+                if rust_library_cfg.get("snapshot_library_path")
+                else None
+            )
+        )
         if eff_rlib_path is None or eff_rcurves_path is None:
             raise ValueError("rust_library requires both library_path (--library) and curves_path (--curves)")
         if not eff_rlib_path.is_file():
@@ -2319,6 +2343,22 @@ def run_training(
         rust_library_sha256 = _sha256_file(eff_rlib_path).lower()
         rust_curves_sha256 = _sha256_file(eff_rcurves_path).lower()
         rust_library_rung_mix = rust_library_cfg["rung_mix"]
+        needs_snapshot_lib = any(item.get("kind") == "snapshot" for item in rust_library_rung_mix)
+        if needs_snapshot_lib:
+            if eff_snap_path is None:
+                raise ValueError(
+                    "rust_library.rung_mix contains a 'snapshot' entry and requires "
+                    "snapshot_library_path (--snapshot-library)"
+                )
+            if not eff_snap_path.is_file():
+                raise FileNotFoundError(f"Stage 3 snapshot opponent library not found: {eff_snap_path}")
+            rust_snapshot_sha256 = _sha256_file(eff_snap_path).lower()
+        elif eff_snap_path is not None:
+            raise ValueError(
+                "snapshot_library_path (--snapshot-library) was provided, but rust_library.rung_mix "
+                "has no 'snapshot' entry"
+            )
+
         rust_mix_str = format_rust_rung_mix(rust_library_rung_mix)
         rust_library_fp = {
             "library_sha256": rust_library_sha256,
@@ -2333,6 +2373,8 @@ def run_training(
             "extras": bool(rust_library_cfg["extras"]),
             "seed": int(train_cfg.seed),
         }
+        if rust_snapshot_sha256 is not None:
+            rust_library_fp["snapshot_library_sha256"] = rust_snapshot_sha256
         if resumed_from_ckpt:
             if resumed_rust_library_sha256 is None or resumed_rust_curves_sha256 is None:
                 raise ValueError(
@@ -2383,6 +2425,49 @@ def run_training(
             require_t5=(train_cfg.env_preset == "37.2"),
         )
 
+        snap_entries_by_turn: dict[int, list[Any]] | None = None
+        if needs_snapshot_lib:
+            assert eff_snap_path is not None
+            if eff_snap_path.resolve() == eff_rlib_path.resolve():
+                raise ValueError(
+                    "rust_library snapshot_library_path (--snapshot-library) must be distinct from "
+                    "library_path (--library)"
+                )
+            if rust_snapshot_sha256 == rust_library_sha256:
+                raise ValueError(
+                    "rust_library snapshot_library_path (--snapshot-library) has identical SHA-256 to "
+                    "library_path (--library); pass a policy-snapshot library from scripts/collect_policy_library.py"
+                )
+            snap_entries, snap_meta = load_library(eff_snap_path)
+            _validate_training_library_meta(
+                eff_snap_path, snap_meta, rust_library_cfg["blocked_sha256"], entries=snap_entries
+            )
+            if snap_meta.get("source") != "policy_snapshot":
+                raise ValueError(
+                    f"rust_library snapshot library must have source='policy_snapshot' "
+                    f"(from scripts/collect_policy_library.py), got source={snap_meta.get('source')!r} "
+                    f"for {eff_snap_path.name}"
+                )
+            if train_cfg.env_preset == "37.2" and snap_meta.get("env_preset") != "37.2":
+                raise ValueError(
+                    f"rust_library snapshot library with env_preset='37.2' requires a 37.2 library, "
+                    f"got env_preset={snap_meta.get('env_preset')!r}"
+                )
+            if not snap_entries:
+                raise ValueError(f"Stage 3 snapshot opponent library is empty: {eff_snap_path.name}")
+            snap_entries_by_turn = group_by_turn(snap_entries)
+
+        if _is_distributed(world_size):
+            local_digests = (rust_library_sha256, rust_curves_sha256, rust_snapshot_sha256)
+            gathered_digests: list[Any] = [None] * world_size
+            dist.all_gather_object(gathered_digests, local_digests)
+            ref_digests = gathered_digests[0]
+            if any(d != ref_digests for d in gathered_digests):
+                raise ValueError(
+                    "DDP rank mismatch in rust_library file digests (library/curves/snapshot_library); "
+                    "ensure all ranks read identical local library files"
+                )
+
         # Rank-decorrelated run_seed prevents identical opponent draws across DDP GPUs
         rank_run_seed = derive_rank_run_seed(int(train_cfg.seed), int(rank), tag="train_rust_lib")
         shared_compile_seed = derive_rank_run_seed(int(train_cfg.seed), 0, tag="train_rust_compile")
@@ -2399,6 +2484,7 @@ def run_training(
             extras=rust_library_cfg["extras"],
             compile_seed=shared_compile_seed,
             max_rung=rust_library_cfg["max_rung"],
+            snapshot_entries_by_turn=snap_entries_by_turn,
         )
 
         # Verify zero lib_errors / dropped extras on rank 0 and broadcast status to avoid DDP deadlock
@@ -2425,7 +2511,17 @@ def run_training(
             )
 
         runner.library = rust_spec
-        fixed_collector = FixedStepRolloutCollector(runner, controlled=controlled_seats, library=rust_spec)
+        fixed_collector = FixedStepRolloutCollector(
+            runner,
+            controlled=controlled_seats,
+            library=rust_spec,
+            reuse_obs_buffers=True,
+        )
+        realized = rust_cstats.get("realized_board_stats") or {}
+        realized_txt = " ".join(
+            f"T{t}:p50={v['p50']:.0f}/p90={v['p90']:.0f}"
+            for t, v in sorted(realized.items(), key=lambda kv: int(kv[0]))
+        )
         manifest_extra.update(
             {
                 "library_name": eff_rlib_path.name,
@@ -2440,13 +2536,20 @@ def run_training(
                 "rust_lib_sigma": float(rust_library_cfg["sigma"]),
                 "rust_lib_k_nearest": int(rust_library_cfg["k_nearest"]),
                 "rust_lib_extras": bool(rust_library_cfg["extras"]),
+                "rust_lib_frac_scale_clipped": float(rust_cstats.get("frac_scale_clipped", 0.0)),
+                "rust_lib_realized_summary": realized_txt,
             }
         )
+        if rust_snapshot_sha256 is not None and eff_snap_path is not None:
+            manifest_extra["snapshot_library_name"] = eff_snap_path.name
+            manifest_extra["snapshot_library_sha256"] = rust_snapshot_sha256
         if rank == 0:
+            snap_txt = f", snap={eff_snap_path.name}({rust_snapshot_sha256[:10]})" if rust_snapshot_sha256 and eff_snap_path else ""
             print(
-                f"[ppo_train] Compiled Rust LibrarySpec ({eff_rlib_path.name}, sha={rust_library_sha256[:12]}, "
+                f"[ppo_train] Compiled Rust LibrarySpec ({eff_rlib_path.name}, sha={rust_library_sha256[:12]}{snap_txt}, "
                 f"seats={rust_library_cfg['seats']}, mix={rust_mix_str}, late={rust_library_cfg['late']}, "
-                f"entries={rust_cstats['total_entries']}, scale_in_0.5_2={rust_cstats['frac_scale_in_0p5_to_2p0']*100:.1f}%)",
+                f"entries={rust_cstats['total_entries']}, scale_in_0.5_2={rust_cstats['frac_scale_in_0p5_to_2p0']*100:.1f}%, "
+                f"clipped={rust_cstats.get('frac_scale_clipped', 0.0)*100:.2f}% | {realized_txt})",
                 flush=True,
             )
 
@@ -3514,8 +3617,13 @@ def main() -> None:
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--text-emb-cache", default=None)
     ap.add_argument("--init-from", default=None)
-    ap.add_argument("--library", default=None, help="Stage 2C training opponent library (.jsonl.gz, split=train)")
-    ap.add_argument("--curves", default=None, help="Stage 2C calibrated tier curves (.json)")
+    ap.add_argument("--library", default=None, help="Stage 2C/3 training opponent library (.jsonl.gz, split=train)")
+    ap.add_argument("--curves", default=None, help="Stage 2C/3 calibrated tier curves (.json)")
+    ap.add_argument(
+        "--snapshot-library",
+        default=None,
+        help="Optional Stage 3 unscaled policy-snapshot library (.jsonl.gz, split=train) for 'snapshot' rung_mix entries",
+    )
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
@@ -3533,6 +3641,7 @@ def main() -> None:
         device_override=args.device,
         library_path=Path(args.library) if args.library else None,
         curves_path=Path(args.curves) if args.curves else None,
+        snapshot_library_path=Path(args.snapshot_library) if args.snapshot_library else None,
     )
     rank = int(os.environ.get("RANK", "0"))
     if rank == 0 and read_run_status(run_dir).get("status") == "halted_anomaly":

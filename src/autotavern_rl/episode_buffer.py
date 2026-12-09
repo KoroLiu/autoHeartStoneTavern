@@ -977,7 +977,19 @@ class FixedStepRolloutCollector:
         *,
         controlled: tuple[int, ...] | None = None,
         library: dict[str, Any] | None = None,
+        reuse_obs_buffers: bool = False,
     ) -> None:
+        """Initialize persistent fixed-step rollout collector.
+
+        Args:
+            reuse_obs_buffers: When `True`, pack `(features, cards, action_mask)` into a
+                double-buffered pair of reusable NumPy arrays (`np.concatenate(..., out=...)`)
+                to eliminate per-iteration ~750 MB Linux kernel mmap/page-fault stalls during
+                synchronous PPO loops. Lifetime contract when `True`: the batch returned by
+                call `t` remains valid through call `t+1` and its observation buffers are
+                overwritten on call `t+2`. Keep `False` (default) when retaining multiple
+                batches simultaneously.
+        """
         self.runner = runner
         self._controlled = tuple(int(c) for c in (runner.controlled if controlled is None else controlled))
         if (
@@ -991,6 +1003,7 @@ class FixedStepRolloutCollector:
                 f"(got controlled={self._controlled})."
             )
         self._library = dict(library) if library is not None else runner.library
+        self._reuse_obs_buffers: bool = bool(reuse_obs_buffers)
         self._env: Any | None = None
         self._use_observe_into: bool = False
         self._obs_buf: dict[str, np.ndarray] | None = None
@@ -1001,6 +1014,62 @@ class FixedStepRolloutCollector:
         self._ep_indices: np.ndarray | None = None
         self._reset_counter: int = 0
         self._iter_counter: int = 0
+        # Double-buffered observation pack arrays (used only when reuse_obs_buffers=True)
+        self._pack_bufs: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = [None, None]
+        self._pack_slot: int = 0
+
+    def _pack_obs_into_buffer(
+        self,
+        all_features: list[np.ndarray],
+        all_cards: list[np.ndarray],
+        all_masks: list[np.ndarray],
+        *,
+        capacity_hint: int = 0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if not self._reuse_obs_buffers:
+            return (
+                np.concatenate(all_features, axis=0),
+                np.concatenate(all_cards, axis=0),
+                np.concatenate(all_masks, axis=0),
+            )
+        total_n = sum(int(a.shape[0]) for a in all_features)
+        f_tail = all_features[0].shape[1:]
+        c_tail = all_cards[0].shape[1:]
+        m_tail = all_masks[0].shape[1:]
+        f_dt = all_features[0].dtype
+        c_dt = all_cards[0].dtype
+        m_dt = all_masks[0].dtype
+
+        slot = self._pack_slot
+        self._pack_slot ^= 1
+        cur = self._pack_bufs[slot]
+        needs_alloc = (
+            cur is None
+            or cur[0].shape[0] < total_n
+            or cur[0].shape[1:] != f_tail
+            or cur[1].shape[1:] != c_tail
+            or cur[2].shape[1:] != m_tail
+            or cur[0].dtype != f_dt
+            or cur[1].dtype != c_dt
+            or cur[2].dtype != m_dt
+        )
+        if needs_alloc:
+            cap = max(total_n, int(capacity_hint))
+            cur = (
+                np.empty((cap, *f_tail), dtype=f_dt),
+                np.empty((cap, *c_tail), dtype=c_dt),
+                np.empty((cap, *m_tail), dtype=m_dt),
+            )
+            self._pack_bufs[slot] = cur
+
+        bf, bc, bm = cur
+        obs_features = bf[:total_n]
+        obs_cards = bc[:total_n]
+        obs_masks = bm[:total_n]
+        np.concatenate(all_features, axis=0, out=obs_features)
+        np.concatenate(all_cards, axis=0, out=obs_cards)
+        np.concatenate(all_masks, axis=0, out=obs_masks)
+        return obs_features, obs_cards, obs_masks
 
     def _ensure_env(self, raw_model: torch.nn.Module) -> Any:
         if self._env is None:
@@ -1609,9 +1678,12 @@ class FixedStepRolloutCollector:
             stats["value_calib_raw"] = calib_raw.reshape(-1).tolist()
 
         t_pack0 = time.perf_counter()
-        obs_features = np.concatenate(all_features, axis=0)
-        obs_cards = np.concatenate(all_cards, axis=0)
-        obs_masks = np.concatenate(all_masks, axis=0)
+        obs_features, obs_cards, obs_masks = self._pack_obs_into_buffer(
+            all_features,
+            all_cards,
+            all_masks,
+            capacity_hint=int(rollout_steps) * int(n_slots),
+        )
         t_pack_obs = time.perf_counter() - t_pack0
         t_pack1 = time.perf_counter()
         batch = RolloutBatch(
