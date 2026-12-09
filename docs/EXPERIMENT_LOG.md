@@ -399,6 +399,26 @@ All Stage 3 foundation milestones (`S3-M0`, `S3-M1a`, `S3-M1b`) were verified on
   2. **Why Native Uniform T4/T5 Fails Early & Piecewise Steepened Curves Win**: On `T4 greedy`, `146/177 (82.5%)` of 8th-place finishes died **before Turn 9** (alive count drops `255 (T7) → 224 (T8) → 110 (T9)`). Raising Turns 1–7 uniformly to T4/T5 punishes early leveling even harder. Cross-model double-blind review with Codex (`gpt-6.2-astra`) locked **50% piecewise steepened curves** (`T1.75→T4.0` and `T2.25→T4.5` ramping smoothly Turns 8–13) + `25%` anchor (`T2.0/T3.25`) + `25%` native high (`T3.5/T4.0/T4.5`), paired with an **empty-shop `Freeze` guard** in `ActionFilter` (fixing verified 9× no-op Freeze loops on empty shops).
   3. **Next**: Run **100-iter Phase 2 Gate (`configs/ppo_stage3_phase2_gate100.yaml`)** from `s3_m3b_main_paper18m slim_step_00001300.pt`, verify Tavern Tier & `Upgr%` lift and `T4 < 6.53`, then launch **9h Phase 2 Main (`configs/ppo_stage3_phase2_main_paper18m.yaml`, 1,250 iters / 327.7M decisions)**.
 
+### 9.7 Stage 3 Phase 2 Dual-Arm 100-Iter Gate (`s3_phase2_gate100_from1000` vs `from1300`, `main@d2e5aea`, 2026-12-09) & Phase 2B Breakout Pivot
+- **Setup & Health (`results/s3_phase2_gate100/s3_phase2_gate100_summary.json`)**:
+  - Identical `configs/ppo_stage3_phase2_gate100.yaml` (`50%` piecewise `T1.75→T4.0` / `T2.25→T4.5 @T8-13` + `25%` native `T3.5/T4.0/T4.5` + `25%` anchor `T2.0/T3.25`, empty-shop `Freeze` guard, `first_place_mild alpha=1.0`, `lr=1e-4`), `100` iters = `26.2M` decisions/arm (`Arm A`: `38.5 min`, `med 21.16s`; `Arm B`: `34.6 min`, `med 20.39s`, `0` slow iters; both `0` NaN, `0` KL aborts, `0` Rust errors).
+  - **Straggler Root Cause Proven (`100%`)**: In `Arm A`'s 6 slow iters (`35–48s`), `t_batch_pack_obs` peaked at **`28.21s`** while `t_batch_pack_1d` was **`0.015s`** — confirming per-iter ~750 MB Linux kernel allocation/page-fault stalls (fixed in Phase 2B via double-buffered pre-allocation in `FixedStepRolloutCollector`).
+- **4-Way Frozen 37.2 Paired Eval (`SEEDSET_ACCEPT`, `n = 256`/cell)**:
+
+| Model | `T0` (s/g) | `T2` (s/g) | `T3` (s/g) | `T4` (s/g) | `R2` (`PM`/`VR`) | `T3\|T4` T12 Tier | `T3\|T4` T14 Stats |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `M3b s1000` | `1.21 / 1.21` | `1.59 / 1.45` | `3.23 / 3.32` | `6.55 / 6.67` | `30.2%` (`32.5`/`29.6`) | `1.75 \| 1.78` | `1,761 \| 2,346` |
+| `M3b s1300` | `1.18 / 1.16` | `1.37 / 1.43` | `3.21 / 2.91` | `6.63 / 6.53` | `25.1%` (`22.5`/`25.0`) | `1.61 \| 1.66` | `1,961 \| 2,335` |
+| **`Arm A (from1000)`** | `1.20 / 1.21` | `1.57 / 1.52` | **`2.93`** (`p=0.033*`) / `3.20` | `6.55` / **`6.39`** | **`30.8%` (`37.5`/`28.9`)** | **`1.37 \| 1.48`** | `1,853 \| 2,588` |
+| **`Arm B (from1300)`** | `1.23 / 1.22` | `1.41 / 1.38` | `2.95` / **`2.79`** (`59.8%` T1) | `6.92` / `6.59` | `25.4%` (`17.5`/`26.3`) | **`1.42 \| 1.35`** | `2,259 \| 3,139` |
+
+- **Gate Verdict & Breakout Diagnosis (`docs/audits/2026-12-09_cross_model_p2_breakout.md`)**:
+  - **DO NOT launch 9h main on `gate100` config**: Both arms lowered T12 Tavern Tier further (`1.75 → 1.37`, `1.61 → 1.42`) while pushing Tier-1 Timewarp T14 stats to `2,588–3,139` — which **exceeds** bot-relative `T4` (`1,806`) and `T5` (`2,708`), yielding `60%–73%` T4 Top-1 among Turn 12 survivors without leveling! Meanwhile, real 37.2 human Turn 15 medians are `7,171–8,816` (~3× Tier-1 Timewarp's ceiling).
+  - **Phase 2B Breakout Plan (2-Step 100-Iter Gates before 9h Main)**:
+    1. **Gate 1 (`configs/ppo_stage3_phase2b_gate1.yaml`)**: Start from **`S3-M3a step 200`** (`entropy=1.38`, `T8=1.97`, `T14=2.94`, not yet locked into Tier-1), train 100 iters against **`50%` human-calibrated Curve A (`T1–6 1.0× → T8 1.75× → T10 5.25× → T15 11.5×`) + `25%` Curve B (`T1–6 1.5× → T15 10.5×`) + `25%` unscaled `1.0×` Arm B snapshot library**; verify Tier 4–6 shop-minion deployment & paired win over `M3a s200` and `Arm B` via `scripts/eval_gate_breakout.py`.
+    2. **Gate 2 (`configs/ppo_stage3_phase2b_gate2_pressure.yaml`)**: Continue 100 iters from Gate 1 s100 adding `15%` native `T4.0` + `10%` native `T5.0` pressure, requiring frozen `T4 sample` beat `Arm A` by `>= 0.25` and `T5 greedy` Turn 9 survival lift `20/256 → 40+/256` before launching 9h main.
+
+
 
 
 

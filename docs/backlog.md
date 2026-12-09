@@ -62,3 +62,7 @@
 ## Stage 3 M2 对手库、冻结考场与冲冠奖励（Codex 审阅 2026-12-08，`docs/audits/2026-12-08_codex_stage3_m2.md`）
 
 - **[P2] `sample` 解码的跨分块逐局不变性**：`src/autotavern_rl/eval_r1.py:439`。Rust `LibrarySpec` 对手抽样现已通过 `Episode.index` 做到跨分块逐位一致（`greedy` 解码已单测验证 100% 一致），但 `sample` 解码仍沿用 Stage 2A（见上文 Stage 2A M4 条目）按当前块 `seeds[0]` 播种 Torch RNG 的机制；若未来需要 `sample` 也支持任意切块逐局同轨迹，可改为按 `(seed, turn, step)` 独立 Gumbel 采样流。
+
+## Stage 3 Phase 2B 破局包（Codex 审阅 2026-12-09，`docs/audits/2026-12-09_codex_stage3_phase2b.md`）
+
+- **[P2] 策略快照池默认过滤空场与缺失早回合向后兜底**：`src/autotavern_rl/rust_library.py` `compile_rust_library_spec`。与现有 `LibraryTurnIndex` 保持一致（同回合存在非空棋盘时过滤 `board_stats == 0`，且当 `snap_keys[0] > r_turn` 时兜底到最早可用回合）。若后续希望严格复现某策略在特定回合的空场率或禁止向前借用未来回合快照，可增加显式开关并在覆盖审计里逐回合列出兜底与空场占比。

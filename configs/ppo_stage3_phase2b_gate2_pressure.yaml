@@ -1,0 +1,90 @@
+# Stage 3 / Phase 2B Gate 2 Config (Patch 37.2, 18M paper model, 4 x RTX 4090 48GB, ~35 min gate)
+# Starts from `s3_phase2b_gate1` step 100 (`--init-from .../slim_step_00000100.pt`) ONLY after Gate 1
+# demonstrates genuine Tier 4-6 high-tier play beating M3a s200 and Arm B on late-game curves.
+# Purpose: Blend 15% native T4.0 + 10% native T5.0 early pressure back into the high-tier curriculum to verify
+# that the emerging high-tier policy survives frozen R1-37.2 T4/T5 early turns while retaining late dominance.
+seed: 442
+mode: "bots"
+n_games_per_rank: 256
+threads_per_rank: 16
+target_decisions_per_iter: 262144
+max_aligned_decisions_per_iter: 262144
+total_iterations: 100
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 5
+
+env_preset: "37.2"
+rollout_mode: "fixed_step"
+rollout_steps: 256
+strict_text_emb: true
+min_text_emb_coverage: 0.90
+
+gamma: 1.0
+gae_lambda: 0.995
+clip_eps: 0.2
+target_kl: 0.05
+kl_abort_mult: 3.0
+entropy_coef: 0.002
+entropy_mode: "joint"
+value_coef: 0.5
+aux_coef: 0.1
+lr: 1.0e-4
+lr_warmup_iters: 10
+lr_warmup_start: 3.0e-5
+lr_decay_start_iter: null
+lr_min: null
+grad_norm_clip: 0.5
+minibatch_size: 32768
+micro_batch_size: 2048
+epochs: 1
+
+precision: "fp32"
+allow_tf32: true
+compile: false
+
+rust_library:
+  library_path: null
+  curves_path: null
+  snapshot_library_path: null
+  seats: [1, 2, 3, 4, 5, 6, 7]
+  rung_mix:
+    # 50% human-calibrated steep late-game curves (reduced from 75% to make room for native T4/T5 early pressure)
+    - {knots: {1: 1.0, 6: 1.0, 8: 1.75, 10: 5.25, 15: 11.5}, weight: 0.35}
+    - {knots: {1: 1.5, 6: 1.5, 8: 2.25, 10: 4.75, 15: 10.5}, weight: 0.15}
+    # 25% authentic unscaled 1.0x Arm B Tier-1 Timewarp snapshots
+    - {source: "snapshot", weight: 0.25}
+    # 25% native constant T4/T5 pressure to build early-turn survival for frozen R1-37.2 T4/T5
+    - {rung: 4.0, weight: 0.15}
+    - {rung: 5.0, weight: 0.10}
+  max_rung: 5.0
+  sigma: 0.25
+  pool_size_per_round: 256
+  k_nearest: 8
+  late: 20
+  extras: true
+  fail_on_dropped: true
+
+placement_reward:
+  scheme: "first_place_mild"
+  start_decisions: 0
+  end_decisions: 0
+  standardize: true
+
+checkpoint_every_iters: 25
+slim_every_iters: 25
+keep_slim: 6
+keep_full_checkpoints: 2
+eval_every_iters: 0
+diag_sample_frac: 0.05
+timing_breakdown: true
+
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+
+task_brief:
+  tag: "高本融合 · Phase2B Gate2 (100轮 · 加原生T4/T5压力)"
+  what: "在 Gate 1 涌现高本打法后接续的 100 轮融合门控（约 2,621 万决策 / 约 35 分钟），在 50% 真人坡度曲线 + 25% Arm B 快照基础上混入 15% 原生 T4 与 10% 原生 T5，检验高本策略能否同时扛住冻结考场前 8 回合高压并保住后期统治力。"
+  why: "同时跨过「冻结 T4/T5 前期生存」和「真人量级后期大阵容」两道门槛，全部达标后再正式放行 9 小时 Phase 2B 主训。"
+  watch: "重点看「冻结 T4 sample 较 Arm A 改善 >= 0.25」「冻结 T5 greedy 第 9 回合在场数从 20/256 抬到 40+/256」「陡峭晚期曲线持续压制 Arm B 且高本参战达标」。"

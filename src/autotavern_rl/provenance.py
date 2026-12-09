@@ -137,6 +137,8 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "mix_snapshot_precision",
         "library_name",  # file name only (never a path)
         "library_sha256",
+        "snapshot_library_name",  # file name only (never a path)
+        "snapshot_library_sha256",
         "curves_name",  # file name only (never a path)
         "curves_sha256",
         "mix_library_initial_rung",
@@ -160,6 +162,8 @@ EXTRA_ALLOWLIST: frozenset[str] = frozenset(
         "rust_lib_extras",
         "rust_lib_k_nearest",
         "rust_lib_max_rung",
+        "rust_lib_frac_scale_clipped",
+        "rust_lib_realized_summary",
         "reward_scheme",
         "reward_start_decisions",
         "reward_end_decisions",
