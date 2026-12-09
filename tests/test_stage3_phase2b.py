@@ -531,3 +531,17 @@ def test_stage3_phase2b_yaml_configs_valid_and_clean():
             assert len(val) >= 6
             assert "~" not in val
             assert ":\\" not in val and "/home/" not in val
+
+
+def test_eval_gate_breakout_auto_vps_push_resolution(tmp_path: Path):
+    eval_gate = _load_script("eval_gate_push_test", "scripts/eval_gate_breakout.py")
+    p_under_runs = tmp_path / "runs" / "s3_phase2b_gate2" / "gate2_breakout_eval.json"
+    p_nested = tmp_path / "runs" / "s3_phase2b_gate2" / "diagnose" / "gate2_breakout_eval.json"
+    p_other = tmp_path / "scratch" / "gate2_breakout_eval.json"
+
+    assert eval_gate._resolve_push_run("auto", p_under_runs) == "s3_phase2b_gate2"
+    assert eval_gate._resolve_push_run("auto", p_nested) == "s3_phase2b_gate2"
+    assert eval_gate._resolve_push_run("auto", p_other) is None
+    assert eval_gate._resolve_push_run("none", p_under_runs) is None
+    assert eval_gate._resolve_push_run("", p_under_runs) is None
+    assert eval_gate._resolve_push_run("explicit_run", p_other) == "explicit_run"

@@ -36,6 +36,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from autotavern_rl.action_filter import ActionFilter  # noqa: E402
 from autotavern_rl.arena import load_policy  # noqa: E402
+from autotavern_rl.artifact_sync import upload_file  # noqa: E402
 from autotavern_rl.env_runner import build_env_config  # noqa: E402
 from autotavern_rl.eval_r1 import _seeded_env  # noqa: E402
 from autotavern_rl.opponent_library import (  # noqa: E402
@@ -172,6 +173,25 @@ def _validate_eval_seeds(
                 f"Gate eval seed range [{lo}, {hi}) overlaps {len(overlap)} library source_seed(s) "
                 f"(first: {overlap[0]})"
             )
+
+
+def _resolve_push_run(push_run: str | None, out_path: Path) -> str | None:
+    """Resolve target VPS run name for automatic diagnose upload.
+
+    - `'none'` / empty: disable upload
+    - `'auto'`: infer `<run_name>` when `out_path` sits under `.../runs/<run_name>/...`, else None
+    - any other string: use verbatim as run name
+    """
+    raw = (push_run or "").strip()
+    if not raw or raw.lower() == "none":
+        return None
+    if raw.lower() != "auto":
+        return raw
+    parts = out_path.resolve().parts
+    for idx in range(len(parts) - 2, 0, -1):
+        if parts[idx - 1] == "runs" and parts[idx]:
+            return str(parts[idx])
+    return None
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -453,6 +473,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", required=True, help="Output JSON summary path")
+    ap.add_argument(
+        "--push-run",
+        default="auto",
+        help="VPS run name to upload JSON under diagnose/ ('auto' infers from .../runs/<run>/..., 'none' disables)",
+    )
     args = ap.parse_args(argv)
 
     named_ckpts: list[tuple[str, Path]] = []
@@ -608,6 +633,23 @@ def main(argv: list[str] | None = None) -> int:
 
     _write_json_atomic(out_p, report)
     print(f"\n[eval_gate_breakout] Saved report to {out_p.name}", flush=True)
+
+    target_run = _resolve_push_run(args.push_run, out_p)
+    if target_run:
+        try:
+            ok = upload_file(out_p, target_run, "diagnose")
+            if ok:
+                print(
+                    f"[eval_gate_breakout] Uploaded {out_p.name} -> VPS {target_run}/diagnose/{out_p.name}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[eval_gate_breakout] VPS upload skipped/unavailable for {target_run}/diagnose/{out_p.name}",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[eval_gate_breakout] VPS upload warning (non-fatal): {type(exc).__name__}: {exc}", flush=True)
     return 0
 
 
