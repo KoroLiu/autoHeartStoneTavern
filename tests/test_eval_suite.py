@@ -471,3 +471,58 @@ def test_watch_invalid_stride_or_shard_args_rejected(tmp_path, extra_args):
     ]
     with pytest.raises(SystemExit, match="step-stride|shard"):
         eval_suite.main(argv)
+
+
+def test_allow_add_subtasks_backfills_r2_without_rerunning_r1_and_blocks_non_additive_changes(
+    suite_inputs, tmp_path, bench_root
+):
+    out_dir = tmp_path / "backfill_out"
+    base_quick = [
+        "--ckpt", str(suite_inputs["cand"]), "--name", "cand_step00000200", "--out", str(out_dir),
+        "--seedset", "smoke", "--r1-tiers", "T0", "--r1-games", "4", "--r1-chunk", "4",
+        "--r2", "", "--r2-max-per-scenario", "1", "--bench-root", str(bench_root),
+        "--decoding", "sample", "--threads", "1", "--device", "cpu",
+    ]
+    assert eval_suite.main(base_quick) == 0
+    d = out_dir / "cand_step00000200"
+    r1_file = d / "r1_T0_sample.json"
+    r1_mtime_before = r1_file.stat().st_mtime_ns
+    assert not (d / "r2_network.json").exists()
+
+    # 1. Default mode (without --allow-add-subtasks) MUST still reject adding --r2 network
+    with_r2 = [
+        "--ckpt", str(suite_inputs["cand"]), "--name", "cand_step00000200", "--out", str(out_dir),
+        "--seedset", "smoke", "--r1-tiers", "T0", "--r1-games", "4", "--r1-chunk", "4",
+        "--r2", "network", "--r2-max-per-scenario", "1", "--bench-root", str(bench_root),
+        "--decoding", "sample", "--threads", "1", "--device", "cpu",
+    ]
+    with pytest.raises(SystemExit, match="different config"):
+        eval_suite.main(with_r2)
+
+    # 2. With --allow-add-subtasks, adding --r2 network skips already-completed R1 and runs only R2
+    assert eval_suite.main([*with_r2, "--allow-add-subtasks"]) == 0
+    assert r1_file.stat().st_mtime_ns == r1_mtime_before
+    assert (d / "r2_network.json").exists()
+    summ = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+    assert summ["status"] == "complete"
+    assert set(summ["completed"]) == {"r1_T0_sample", "r2_network"}
+    assert summ["config"]["r2"] == ["network"]
+
+    # 3. Non-additive changes (e.g. changing r1_games or dropping r2) MUST still be rejected even with --allow-add-subtasks
+    bad_games = [
+        "--ckpt", str(suite_inputs["cand"]), "--name", "cand_step00000200", "--out", str(out_dir),
+        "--seedset", "smoke", "--r1-tiers", "T0", "--r1-games", "8", "--r1-chunk", "4",
+        "--r2", "network", "--r2-max-per-scenario", "1", "--bench-root", str(bench_root),
+        "--decoding", "sample", "--threads", "1", "--device", "cpu", "--allow-add-subtasks",
+    ]
+    with pytest.raises(SystemExit, match="r1_games"):
+        eval_suite.main(bad_games)
+
+    drop_r2 = [
+        "--ckpt", str(suite_inputs["cand"]), "--name", "cand_step00000200", "--out", str(out_dir),
+        "--seedset", "smoke", "--r1-tiers", "T0", "--r1-games", "4", "--r1-chunk", "4",
+        "--r2", "", "--r2-max-per-scenario", "1", "--bench-root", str(bench_root),
+        "--decoding", "sample", "--threads", "1", "--device", "cpu", "--allow-add-subtasks",
+    ]
+    with pytest.raises(SystemExit, match="r2|bench_sha256"):
+        eval_suite.main(drop_r2)

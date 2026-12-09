@@ -81,10 +81,12 @@
 7. **S3-M2 37.2 对手库与考场关键实证结论（`docs/audits/2026-12-08_cross_model_s3_m2_design.md`）**：
    - `taverngym-37.2` 新卡编码为 `PREVIEW_001..PREVIEW_304`（无 `BG37_*`），202 局本地 37.2 Firestone 实战回放随从直接命中率仅 `69.4%`（整盘无损仅 `40/202`），且 `curves_37.2.json` 各分段曲线非单调并高于引擎机器人 5～15 倍。因此 **严禁**把 Firestone 回放强行转成模拟库或用 `curves_37.2.json` 直接做 T1～T4 标尺；S3-M2 统一用引擎原生 `preset="37.2"` 轨迹建库，并锚定严格单调的 5 档阶梯（`T1..T5 = 1.0, 1.5, 2.25, 3.375, 5.0625`，`T5` 仅作考场天花板，训练档位上限硬锁 `<= 3.5`），Firestone 37.2 统计仅作外部只读诊断参照。
    - Rust `LibrarySpec` 的回合随机种子只依赖 `(game_idx * 1_000_003 + episode_index) mod 2^64`，不依赖 `Game.seed`：`eval_r1` 已在 `_seeded_env` 中用反算 `Episode.index` 锁死分片逐位一致，`FixedStepRolloutCollector._reset_game` 也已推进 `Episode.index` 防止同一环境槽位重采样旧对手。
-8. **Stage 3 外考提速永久规范（Plan B，2026-12-08 Koro 拍板）**：
+8. **Stage 3 外考提速永久规范（Plan B v2，2026-12-09 统一口径）**：
    - **禁止再用单卡 `chunk=64` 串行全量考全部过程点**（8 点单卡耗 3.5 小时太慢）。
-   - **过程曲线点**一律用 **4 卡分片并行**（`--shard-total 4 --shard-index 0..3`）+ **精简档位**（`--r1-tiers T0,T2,T3,T4 --decoding sample --r1-chunk 128`），把多点曲线外考压到 **15～25 分钟**；
-   - **终局/冠军候选存档**再单独考全量 `T0,T1,T2,T3,T4,T5` + `--decoding sample,greedy --r1-chunk 128`（+ `R2`）留作正式成绩单。
+   - **过程曲线点（过程快考）**：一律用 **4 卡分片并行**（`--shard-total 4 --shard-index 0..3`）+ **精简 R1 档位 + 默认开启 R2**（`--r1-tiers T0,T2,T3,T4 --r1-games 256 --r1-chunk 128 --decoding sample --r2 network`）。实测 `r2_network`（288 题）单点仅耗时 **`~16.3 秒`**（4 卡 6 点总墙钟仅增加约 32 秒，总耗时仍稳在 **20 分钟**左右），既保速度又保证看板上的 **R1（T0/T2/T3/T4 sample）与 R2（288 题）两条成长曲线都完整连续无残缺**；
+   - **终局/冠军候选存档（终局全量）**：单独跑全量 `T0,T1,T2,T3,T4,T5` + `--decoding sample,greedy --r1-games 256 --r1-chunk 128 --r2 network`（待 37.2 参照池冻结后追加 `--r3-pool`）留作正式成绩单；其独有的 `T1/T5` 与 `greedy` 对比在看板「终局全量成绩卡」中独立展示，不再以孤点混入过程折线图；
+   - **已有存档增量补考**：需要给早期漏跑 R2 的过程快考目录补跑 R2（或把某个过程点升级为全量）时，在同目录加传 `--allow-add-subtasks`（严格校验 checkpoint/模拟器/seedset/已有库哈希不变，自动跳过已完成的 R1 仅补跑新增子项并同步 VPS）。
+   - **副任务命名与说明**：起 `run_side_worker.sh` 时优先用清晰名前缀（如 `s3_m3b_curve_0..3`、`s3_m3b_final`、`s3_m3b_r2_backfill`），`lab_guard.py` 与 VPS 看板会自动识别并展示「过程快考 / 终局全量 / R2 补考」中文角色徽章与白话说明。
 
 ---
 
@@ -97,7 +99,7 @@
 - **当前推进 / 下一步**：
   1. **运行 9 小时档 S3-M3b 正式第 1 阶段长训（`s3_m3b_main_paper18m`，1,300 轮 / 3.41 亿决策，约 8.8 小时）**：
      - 直接使用 `configs/ppo_stage3_main_paper18m.yaml`（已锁定 `first_place_mild`、`10M → 25M` 退火、`lr_decay_start_iter=900`、`keep_slim=28`，`--init-from $AUTOTAVERN_ROOT/runs/s3_m3a_warmup_paper18m/checkpoints/slim_step_00000200.pt`），每 50 轮留存 1 个 slim 权重（共 26 个里程碑 `step 50..1300`）。
-  2. **跑完后按 Plan B 4 卡分片外考 + 第 2 阶段对手库升级**：
-     - 过程曲线点（`step 200, 400, 600, 800, 1000, 1200`）用 4 卡分片 + `T0,T2,T3,T4 --decoding sample --r1-chunk 128` 极速画成长曲线（约 20～25 分钟）；
+  2. **跑完后按 Plan B v2 四卡分片外考 + 第 2 阶段对手库升级**：
+     - 过程曲线点（`step 200, 400, 600, 800, 1000, 1200`）用 4 卡分片 + `T0,T2,T3,T4 --decoding sample --r1-chunk 128 --r2 network` 极速画完整 R1 + R2 成长曲线（约 20 分钟，R2 单点仅 16 秒）；
      - 终局 `step 1300`（及曲线峰值候选点）单独跑全量 `T0～T5` + `sample,greedy` + `R2`；
      - 重点复核 `T3/T4/T5` 突破幅度与第 10～12 回合酒馆等级是否跃升到 4～6 本，再采样强策略轨迹升级下一阶段 37.2 对手库、冻结 37.2 `R3` 参照池，接力第二晚 9 小时 Phase 2 滚雪球长训。

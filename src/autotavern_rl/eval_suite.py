@@ -126,6 +126,58 @@ def _pool_paths(spec: str | None) -> list[Path]:
     return [Path(x) for x in spec.split(",") if x.strip()]
 
 
+_INVARIANT_CFG_KEYS: frozenset[str] = frozenset(
+    {
+        "ckpt_sha256",
+        "seedset",
+        "r1_games",
+        "r1_chunk",
+        "r2_max_per_scenario",
+        "lookahead_sims",
+        "r3_tables",
+        "r3_chunk",
+        "env_preset",
+        "r1_backend",
+        "r1_rust_pool_size",
+        "r1_rust_late",
+        "sim_source_hash",
+    }
+)
+_ADDITIVE_HASH_KEYS: frozenset[str] = frozenset({"library_sha256", "curves_sha256", "bench_sha256"})
+_ADDITIVE_LIST_KEYS: frozenset[str] = frozenset({"r1_tiers", "decoding", "r2"})
+
+
+def _additive_config_incompatible_keys(old_cfg: dict[str, Any], new_cfg: dict[str, Any]) -> list[str]:
+    """Return config keys that violate pure additive subtask extension (`old_cfg` -> `new_cfg`).
+
+    Empty list means `new_cfg` only adds new subtasks (tiers/decoding/r2/r3) while keeping the
+    checkpoint, simulator, seedset, and all previously completed subtask inputs strictly unchanged.
+    """
+    bad: list[str] = []
+    all_keys = sorted(set(old_cfg) | set(new_cfg))
+    for k in all_keys:
+        ov, nv = old_cfg.get(k), new_cfg.get(k)
+        if ov == nv:
+            continue
+        if k in _INVARIANT_CFG_KEYS:
+            bad.append(k)
+        elif k in _ADDITIVE_HASH_KEYS:
+            # Allowed only when previously unused (None) and now bound for newly added subtasks
+            if ov is not None:
+                bad.append(k)
+        elif k in _ADDITIVE_LIST_KEYS:
+            if not (isinstance(ov, list) and isinstance(nv, list) and set(ov).issubset(set(nv))):
+                bad.append(k)
+        elif k == "r3_pool":
+            if isinstance(ov, dict) and ov:
+                bad.append(k)
+            elif not isinstance(nv, dict):
+                bad.append(k)
+        else:
+            bad.append(k)
+    return bad
+
+
 def _subtasks(args: argparse.Namespace) -> list[str]:
     keys = [f"r1_{t}_{d}" for t in args.r1_tiers for d in args.decoding]
     keys += [f"r2_{m}" for m in args.r2]
@@ -498,11 +550,20 @@ class _Suite:
         summ_path = d / "summary.json"
         summary = _read_json(summ_path) if summ_path.exists() else {"name": name, "completed": [], "results": {}}
         if "config" in summary and summary["config"] != cfg:
-            changed = sorted(k for k in cfg if summary["config"].get(k) != cfg[k])
-            raise SystemExit(
-                f"eval_suite: {d.name} was started with a different config ({', '.join(changed)}); "
-                "use a new --name or delete that directory"
-            )
+            allow_add = bool(getattr(self.args, "allow_add_subtasks", False))
+            if allow_add:
+                incompat = _additive_config_incompatible_keys(summary["config"], cfg)
+                if incompat:
+                    raise SystemExit(
+                        f"eval_suite: {d.name} cannot extend subtasks because non-additive config keys changed "
+                        f"({', '.join(incompat)}); use a new --name or delete that directory"
+                    )
+            else:
+                changed = sorted(k for k in (set(cfg) | set(summary["config"])) if summary["config"].get(k) != cfg.get(k))
+                raise SystemExit(
+                    f"eval_suite: {d.name} was started with a different config ({', '.join(changed)}); "
+                    "use a new --name or delete that directory (or pass --allow-add-subtasks for pure additive backfill)"
+                )
         summary["config"] = cfg
         keys = _subtasks(self.args)
         model, adapter, info = load_policy(ckpt, self.device)
@@ -660,6 +721,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="Watch mode: total number of parallel shards (>= 1)",
+    )
+    ap.add_argument(
+        "--allow-add-subtasks",
+        action="store_true",
+        help=(
+            "Allow purely additive subtask extension on an existing eval dir (e.g. backfilling --r2 network "
+            "or adding greedy/T5 onto an existing quick-curve dir) while keeping all invariant hashes unchanged"
+        ),
     )
     return ap
 

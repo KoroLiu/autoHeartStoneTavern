@@ -539,3 +539,133 @@ def test_push_side_worker_status_and_run_side_worker_integration(tmp_path: Path,
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_planb_side_worker_badges_and_plain_summaries(tmp_path: Path):
+    """Verify Plan B side-worker auto-summaries in lab_guard.py and human-friendly badges in dashboard_receiver.py."""
+    # 1. lab_guard.summarize_side_worker_cmd distinguishes Plan B quick curve, final full, and R2 backfill
+    quick_meta = lab_guard.summarize_side_worker_cmd(
+        [
+            "/home/secretuser/envs/autoHeartStoneTavern372/bin/python",
+            "-m",
+            "autotavern_rl.eval_suite",
+            "--watch",
+            "/home/secretuser/runs/s3_m3b_main_paper18m/checkpoints",
+            "--every-slim",
+            "--step-stride",
+            "200",
+            "--shard-total",
+            "4",
+            "--shard-index",
+            "1",
+            "--env-preset",
+            "37.2",
+            "--r1-tiers",
+            "T0,T2,T3,T4",
+            "--decoding",
+            "sample",
+            "--r2",
+            "network",
+            "--push-run",
+            "s3_m3b_main_paper18m",
+        ]
+    )
+    assert "37.2 过程快考" in quick_meta["detail"]
+    assert "shard 2/4" in quick_meta["detail"]
+    assert "Plan B 过程快考" in quick_meta["summary"]
+    assert "R2 288题" in quick_meta["summary"]
+    assert "secretuser" not in json.dumps(quick_meta)
+
+    final_meta = lab_guard.summarize_side_worker_cmd(
+        [
+            "/home/secretuser/envs/autoHeartStoneTavern372/bin/python",
+            "-m",
+            "autotavern_rl.eval_suite",
+            "--ckpt",
+            "/home/secretuser/runs/s3_m3b_main_paper18m/checkpoints/slim_step_00001300.pt",
+            "--name",
+            "s3_m3b_main_paper18m_step00001300",
+            "--env-preset",
+            "37.2",
+            "--r1-tiers",
+            "T0,T1,T2,T3,T4,T5",
+            "--decoding",
+            "sample,greedy",
+            "--r2",
+            "network",
+            "--push-run",
+            "s3_m3b_main_paper18m",
+        ]
+    )
+    assert "37.2 终局全量" in final_meta["detail"]
+    assert "step 1300" in final_meta["detail"]
+    assert "Plan B 终局全量外考（step 1300）" in final_meta["summary"]
+    assert "secretuser" not in json.dumps(final_meta)
+
+    backfill_meta = lab_guard.summarize_side_worker_cmd(
+        [
+            "python",
+            "-m",
+            "autotavern_rl.eval_suite",
+            "--watch",
+            "/home/secretuser/runs/s3_m3b_main_paper18m/checkpoints",
+            "--every-slim",
+            "--step-stride",
+            "200",
+            "--r1-tiers",
+            "T0,T2,T3,T4",
+            "--decoding",
+            "sample",
+            "--r2",
+            "network",
+            "--allow-add-subtasks",
+            "--push-run",
+            "s3_m3b_main_paper18m",
+        ]
+    )
+    assert "R2 补考" in backfill_meta["detail"]
+    assert "跳过已完 R1" in backfill_meta["summary"]
+
+    # 2. dashboard_receiver upgrades historical generic workers (`s3_m3b_curve_0`, `s3_m3b_final`, `s3_m3b_r2_backfill`)
+    mod = _load_receiver_module()
+    workers = [
+        {
+            "worker_name": "s3_m3b_curve_0",
+            "state": "completed",
+            "n_gpus": 1,
+            "gpus": [4],
+            "kind": "eval",
+            "target_run": "s3_m3b_main_paper18m",
+            "detail": "R1/R2/R3 评估 · stride 200 · shard 1/4",
+            "summary": "给 s3_m3b_main_paper18m 做离线三把尺子外考（第 1/4 路并行分片）：每隔 200 轮考一次，考完自动回传 R1/R2/R3 成绩单。",
+            "updated_at_cn": "2026-12-09 12:30:00 CST",
+        },
+        {
+            "worker_name": "s3_m3b_final",
+            "state": "completed",
+            "n_gpus": 1,
+            "gpus": [7],
+            "kind": "eval",
+            "target_run": "s3_m3b_main_paper18m",
+            "detail": "R1/R2/R3 评估",
+            "summary": "给 s3_m3b_main_paper18m 做离线三把尺子外考：考完自动回传 R1/R2/R3 成绩单。",
+            "updated_at_cn": "2026-12-09 12:45:00 CST",
+        },
+        {
+            "worker_name": "s3_m3b_r2_backfill",
+            "state": "running",
+            "n_gpus": 1,
+            "gpus": [6],
+            "kind": "eval",
+            "target_run": "s3_m3b_main_paper18m",
+            "detail": "R2 补考 · stride 200",
+            "updated_at_cn": "2026-12-09 13:00:00 CST",
+        },
+    ]
+    sec = mod._render_side_workers_section(tmp_path, workers, [], "")
+    assert "过程快考 · 分片 1/4" in sec
+    assert "Plan B 过程快考（第 1/4 路并行分片）" in sec
+    assert "终局全量" in sec
+    assert "Plan B 终局全量外考" in sec
+    assert "R2 补考" in sec
+    assert "补跑 288 题 TavernBench" in sec

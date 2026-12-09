@@ -231,6 +231,39 @@ _EVAL_PROGRESS_CSS = """
   .eval-st-complete { background:#14532d; color:#bbf7d0; }
   .eval-st-running { background:#1e3a5f; color:#7dd3fc; }
   .eval-st-partial { background:#422006; color:#fcd34d; }
+  .eval-table th.col-scope, .eval-table td.col-scope { text-align:center; }
+  .eval-scope { display:inline-block; padding:2px 8px; border-radius:999px; font-size:10.5px; font-weight:700; letter-spacing:0.1px; }
+  .eval-scope-quick { background:#102a43; color:#7dd3fc; border:1px solid #1e4d72; }
+  .eval-scope-full { background:#1c2d1f; color:#86efac; border:1px solid #2d6a4f; }
+  .eval-scope-custom { background:#1f2937; color:#cbd5e1; border:1px solid #374151; }
+  .eval-omit { display:inline-block; padding:1px 6px; border-radius:4px; font-size:10.5px; color:#64748b; background:#111827; border:1px dashed #263244; cursor:help; }
+  .eval-omit-sub { font-size:10.5px; color:#64748b; margin-left:3px; cursor:help; }
+  .eval-pend { display:inline-block; padding:1px 6px; border-radius:4px; font-size:10.5px; color:#7dd3fc; background:#102236; border:1px dashed #1e4d72; }
+  .eval-pend-sub { font-size:10.5px; color:#7dd3fc; margin-left:3px; }
+  .eval-final-card { background:linear-gradient(135deg,#132236 0%,#151d2d 100%); border:1px solid #2b4466; border-radius:11px; padding:12px 14px; margin-bottom:12px; }
+  .eval-final-hd { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
+  .eval-final-title { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .eval-final-title h3 { font-size:13.5px; margin:0; color:#f8fafc; }
+  .eval-final-sub { font-size:11.5px; color:#93c5fd; }
+  .eval-final-tiers { display:grid; grid-template-columns:repeat(auto-fit,minmax(148px,1fr)); gap:8px; }
+  .eval-tier-box { background:#101725; border:1px solid #223047; border-radius:9px; padding:9px 10px; }
+  .eval-tier-box.is-key { border-color:#355680; background:#121e31; }
+  .eval-tier-top { display:flex; justify-content:space-between; align-items:baseline; gap:4px; margin-bottom:4px; }
+  .eval-tier-code { font-size:12px; font-weight:700; color:#f8fafc; }
+  .eval-tier-cn { font-size:10.5px; color:#7dd3fc; }
+  .eval-tier-main { font-size:18px; font-weight:700; color:#f8fafc; line-height:1.15; }
+  .eval-tier-main small { font-size:10.5px; font-weight:500; color:#94a3b8; margin-left:4px; }
+  .eval-tier-alt { font-size:11px; color:#94a3b8; margin-top:3px; }
+  .eval-tier-delta { font-size:10.5px; font-weight:600; margin-left:4px; }
+  .eval-tier-delta.pos { color:#4ade80; }
+  .eval-tier-delta.neg { color:#f87171; }
+  .eval-tier-rates { font-size:10.5px; color:#cbd5e1; margin-top:3px; }
+  .eval-tier-bar { height:4px; border-radius:999px; background:#1e293b; overflow:hidden; margin-top:6px; }
+  .eval-tier-bar i { display:block; height:100%; border-radius:999px; }
+  .eval-final-r2 { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-top:10px; padding:8px 10px; border-radius:8px; background:#0f1726; border:1px solid #21324b; font-size:12px; color:#cbd5e1; }
+  .eval-final-r2-metrics { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
+  .eval-final-r2-metrics b { color:#f8fafc; }
+  .eval-final-r2-note { font-size:11px; color:#7dd3fc; }
   .cn-sec-sub { font-size:12px; color:#7dd3fc; font-weight:500; }
   .cn-lbl { display:inline-block; margin-left:4px; color:#7dd3fc; font-weight:500; text-transform:none; font-size:11px; }
   .th-cn { display:block; font-size:10px; font-weight:500; color:#7dd3fc; text-transform:none; margin-top:2px; letter-spacing:0; }
@@ -871,7 +904,8 @@ def _auto_task_brief_from_name(
             "why": "在砸 4 张显卡跑几百轮正式训练前，先用几分钟确认代码不崩、不出现 NaN、存档与断点续训严丝合缝。",
             "watch": "重点看「是否 0 告警/0 异常跑完」和「训练名次、EV 裁判准度、吞吐速度是否正常启动」。",
         }
-    if "stage2c" in rn or has_lib:
+    is_s3_run = "s3_" in rn or "stage3" in rn or "37_2" in rn
+    if "stage2c" in rn or (has_lib and not is_s3_run):
         return {
             "tag": "主线训练 · Stage 2C",
             "what": "18M 大模型 4 卡主线训练，采用 2/2/1/3 席位（2 己方 + 2 历史强档 + 1 电脑 + 3 席自适应标定对手库），接续 2B 第 800 轮权重继续冲刺。",
@@ -1005,16 +1039,30 @@ def _infer_task_brief(
         out["source"] = "auto"
 
     if page_kind == "eval":
-        out["what"] = (
-            f"这是 {run_name} 的离线三把考官尺子成绩单（R1 实战五档名次 / R2 288 题残局笔试 / R3 天梯互打）。"
-            f"原任务：{out['what']}"
-        )
-        out["why"] = (
-            "训练桌名次会随对手同步变强而看起来走平，只有用永不进训练池的固定考官尺子，才能客观判断模型到底变强了多少。"
-        )
-        out["watch"] = (
-            "重点看「R1 T3 / T4 平均名次（越低越强，低于虚线即超过起跑线 L-600）」和「R2 Policy-Map 选牌率（守住 25% 底线）与 R3 vs L-575 天梯差（>0 算赢）」。"
-        )
+        rn_low = (run_name or "").strip().lower()
+        is_s3_eval = "s3_" in rn_low or "stage3" in rn_low or "37_2" in rn_low
+        if is_s3_eval:
+            out["what"] = (
+                f"这是 {run_name} 的 Stage 3（37.2）冻结外考成绩单：过程点按 Plan B 跑 R1（T0/T2/T3/T4 抽签）+ R2 288 题画曲线，"
+                f"终局跑全 6 档（T0～T5 × sample/greedy）+ R2 留正式成绩单。原任务：{out['what']}"
+            )
+            out["why"] = (
+                "训练桌名次会随对手池和退火阶段变化，只有用 37.2 冻结考场才能客观对比不同轮次的真实成长幅度与终局上限。"
+            )
+            out["watch"] = (
+                "重点看「R1 T3 / T4 连续曲线（越低越强）」与「终局全量成绩卡里 T3/T4/T5 的 greedy 最稳名次与吃鸡率」，辅看 R2 288 题跨版本体检分。"
+            )
+        else:
+            out["what"] = (
+                f"这是 {run_name} 的离线三把考官尺子成绩单（R1 实战五档名次 / R2 288 题残局笔试 / R3 天梯互打）。"
+                f"原任务：{out['what']}"
+            )
+            out["why"] = (
+                "训练桌名次会随对手同步变强而看起来走平，只有用永不进训练池的固定考官尺子，才能客观判断模型到底变强了多少。"
+            )
+            out["watch"] = (
+                "重点看「R1 T3 / T4 平均名次（越低越强，低于虚线即超过起跑线 L-600）」和「R2 Policy-Map 选牌率（守住 25% 底线）与 R3 vs L-575 天梯差（>0 算赢）」。"
+            )
     elif page_kind == "gpu":
         out["what"] = f"这是 {run_name} 独占物理显卡的实时体检页（已自动剔除别人占用的卡）。原任务：{out['what']}"
         out["why"] = "用来一眼确认训练有没有真正吃满显卡算力、有没有显存泄漏或过热降频，避免白烧机时。"
@@ -1024,17 +1072,66 @@ def _infer_task_brief(
     return out
 
 
+def _worker_role_badge(worker: dict[str, Any]) -> tuple[str, str]:
+    """Return `(badge_text, css_cls)` describing a side worker's plain-Chinese role."""
+    wname = str(worker.get("worker_name") or "").lower()
+    detail = str(worker.get("detail") or "")
+    detail_low = detail.lower()
+    kind = str(worker.get("kind") or "task").lower()
+    if "r2_backfill" in wname or "backfill_r2" in wname or re.search(r"(^|_)r2(_|\d|$)", wname) or "r2 补考" in detail_low:
+        shard_m = re.search(r"shard\s*(\d+/\d+)", detail, re.IGNORECASE)
+        lbl = f"R2 补考 · 分片 {shard_m.group(1)}" if shard_m else "R2 补考"
+        return lbl, "sw-role-r2"
+    if "final" in wname or "终局全量" in detail:
+        step_m = re.search(r"step\s*(\d+)", detail, re.IGNORECASE) or re.search(r"step[_-]?(\d+)", wname, re.IGNORECASE)
+        lbl = f"终局全量 · step {step_m.group(1)}" if step_m else "终局全量"
+        return lbl, "sw-role-full"
+    if "curve" in wname or "过程快考" in detail:
+        shard_m = re.search(r"shard\s*(\d+/\d+)", detail, re.IGNORECASE)
+        if not shard_m:
+            idx_m = re.search(r"curve[_-]?(\d+)$", wname)
+            if idx_m:
+                return f"过程快考 · 分片 #{int(idx_m.group(1)) + 1}", "sw-role-quick"
+        lbl = f"过程快考 · 分片 {shard_m.group(1)}" if shard_m else "过程快考"
+        return lbl, "sw-role-quick"
+    if kind == "eval" or wname.startswith("eval_"):
+        shard_m = re.search(r"shard\s*(\d+/\d+)", detail, re.IGNORECASE)
+        lbl = f"离线外考 · 分片 {shard_m.group(1)}" if shard_m else "离线外考"
+        return lbl, "sw-role-quick"
+    if kind == "train":
+        return "后台训练", "sw-role-train"
+    return "", ""
+
+
 def _infer_worker_plain_summary(worker: dict[str, Any]) -> str:
     explicit = _clean_brief_text(worker.get("summary"), 240)
-    if explicit:
-        return explicit
     wname = str(worker.get("worker_name") or "").lower()
     kind = str(worker.get("kind") or "task").lower()
     target = str(worker.get("target_run") or "")
     detail = str(worker.get("detail") or "")
+    is_legacy_generic_eval = bool(explicit and "做离线三把尺子外考" in explicit)
+    if explicit and not (is_legacy_generic_eval and ("curve" in wname or "final" in wname or "r2" in wname)):
+        return explicit
+    shard_m = re.search(r"shard\s*(\d+/\d+)", detail, re.IGNORECASE)
+    stride_m = re.search(r"stride\s*(\d+)", detail, re.IGNORECASE)
+    if "r2_backfill" in wname or "backfill_r2" in wname or re.search(r"(^|_)r2(_|\d|$)", wname):
+        shard_txt = f"（第 {shard_m.group(1)} 路分片）" if shard_m else ""
+        stride_txt = f"每 {stride_m.group(1)} 轮过程点" if stride_m else "中间过程点"
+        return f"Plan B R2 补考{shard_txt}：给 {target or '主线模型'} 的{stride_txt}补跑 288 题 TavernBench（network），补齐 R2 成长曲线。"
+    if "final" in wname:
+        step_m = re.search(r"step\s*(\d+)", detail, re.IGNORECASE) or re.search(r"step[_-]?(\d+)", wname, re.IGNORECASE)
+        step_txt = f"（step {step_m.group(1)}）" if step_m else ""
+        return f"Plan B 终局全量外考{step_txt}：给 {target or '主线模型'} 跑 37.2 全 6 档（T0～T5 × sample/greedy 双口径）+ R2 288 题，产出正式成绩单。"
+    if "curve" in wname:
+        idx_m = re.search(r"curve[_-]?(\d+)$", wname)
+        shard_txt = (
+            f"（第 {shard_m.group(1)} 路并行分片）"
+            if shard_m
+            else (f"（第 {int(idx_m.group(1)) + 1} 路并行分片）" if idx_m else "")
+        )
+        stride_txt = f"每隔 {stride_m.group(1)} 轮" if stride_m else "按固定轮次间隔"
+        return f"Plan B 过程快考{shard_txt}：{stride_txt}抽考 {target or '主线模型'} 的 37.2 成长曲线（T0/T2/T3/T4 抽签 + R2 288 题），用于绘制连续进步曲线。"
     if kind == "eval" or wname.startswith("eval_"):
-        shard_m = re.search(r"shard\s*(\d+/\d+)", detail, re.IGNORECASE)
-        stride_m = re.search(r"stride\s*(\d+)", detail, re.IGNORECASE)
         shard_txt = f"（第 {shard_m.group(1)} 路并行分片）" if shard_m else ""
         stride_txt = f"每隔 {stride_m.group(1)} 轮抽考一次，" if stride_m else ""
         return (
@@ -1634,8 +1731,9 @@ def _svg_line_chart(
     empty_text: str = "Waiting for metrics...",
     hint: str = "",
     help_key: str = "",
+    width: int = 560,
+    height: int = 220,
 ) -> str:
-    width, height = 560, 220
     pad_l, pad_r, pad_t, pad_b = 52, 16, 20, 30
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
@@ -2456,6 +2554,15 @@ def _merge_r1_result(rec: dict[str, Any], key: str, obj: dict[str, Any]) -> None
     field = mapping.get(key)
     if field and rec.get(field) is None:
         rec[field] = mean_v
+    if field:
+        extra = rec.setdefault("r1_extra", {})
+        slot = extra.setdefault(field, {})
+        if slot.get("top1") is None and _is_finite(obj.get("top1")):
+            slot["top1"] = float(obj["top1"])
+        if slot.get("top4") is None and _is_finite(obj.get("top4")):
+            slot["top4"] = float(obj["top4"])
+        if slot.get("n") is None and _is_finite(obj.get("n")):
+            slot["n"] = _safe_int(obj["n"])
     if rec.get("env_preset") is None and isinstance(obj.get("env_preset"), str) and obj.get("env_preset").strip():
         rec["env_preset"] = obj["env_preset"].strip()
 
@@ -2541,7 +2648,14 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
                 "completed_count": 0,
                 "pending_count": None,
                 "total_subtasks": 0,
+                "completed_keys": [],
+                "pending_keys": [],
                 "mtime": 0.0,
+                "cfg_r1_tiers": None,
+                "cfg_decoding": None,
+                "cfg_r2": None,
+                "cfg_has_r3": None,
+                "r1_extra": {},
                 "t0_s": None,
                 "t0_g": None,
                 "t1_s": None,
@@ -2577,12 +2691,24 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
             ep = cfg.get("env_preset")
             if rec.get("env_preset") is None and isinstance(ep, str) and ep.strip():
                 rec["env_preset"] = ep.strip()
-        comp = data.get("completed") if isinstance(data.get("completed"), list) else []
+            if isinstance(cfg.get("r1_tiers"), list):
+                rec["cfg_r1_tiers"] = [str(x).strip() for x in cfg["r1_tiers"] if str(x).strip()]
+            if isinstance(cfg.get("decoding"), list):
+                rec["cfg_decoding"] = [str(x).strip().lower() for x in cfg["decoding"] if str(x).strip()]
+            if isinstance(cfg.get("r2"), list):
+                rec["cfg_r2"] = [str(x).strip().lower() for x in cfg["r2"] if str(x).strip()]
+            if "r3_pool" in cfg:
+                r3p = cfg.get("r3_pool")
+                rec["cfg_has_r3"] = bool(r3p) if isinstance(r3p, (dict, list)) else bool(r3p)
+        comp = [str(x) for x in data.get("completed", [])] if isinstance(data.get("completed"), list) else []
         raw_pend = data.get("pending")
-        pend = raw_pend if isinstance(raw_pend, list) else []
-        rec["completed_count"] = max(rec["completed_count"], len(comp))
+        pend = [str(x) for x in raw_pend] if isinstance(raw_pend, list) else []
+        if comp:
+            rec["completed_keys"] = sorted(set(rec["completed_keys"]) | set(comp))
         if isinstance(raw_pend, list):
+            rec["pending_keys"] = sorted(set(pend))
             rec["pending_count"] = len(pend)
+        rec["completed_count"] = max(rec["completed_count"], len(comp))
         rec["total_subtasks"] = max(rec["total_subtasks"], len(comp) + len(pend))
         res = data.get("results")
         if isinstance(res, dict):
@@ -2691,6 +2817,159 @@ def _load_run_evals(data_dir: Path, run_name: str) -> list[dict[str, Any]]:
     return valid
 
 
+_TIER_META: tuple[tuple[str, str, str, str, str], ...] = (
+    ("T0", "t0_s", "t0_g", "纯规则电脑", "#38bdf8"),
+    ("T1", "t1_s", "t1_g", "偏弱", "#22d3ee"),
+    ("T2", "t2_s", "t2_g", "中等", "#4ade80"),
+    ("T3", "t3_s", "t3_g", "强档主力", "#fbbf24"),
+    ("T4", "t4_s", "t4_g", "地狱抗压", "#f472b6"),
+    ("T5", "t5_s", "t5_g", "考场天花板", "#a78bfa"),
+)
+
+
+def _count_finite_points(xs: Sequence[float], ys: Sequence[float | None]) -> int:
+    return sum(1 for x, y in zip(xs, ys) if _is_finite(x) and _is_finite(y))
+
+
+def _classify_eval_scope(rec: dict[str, Any], *, is_patch_37_2: bool) -> str:
+    """Classify an eval milestone as 'quick' (过程快考), 'full' (终局全量/全量评测), or 'custom' (专项抽测)."""
+    tiers = rec.get("cfg_r1_tiers")
+    dec = rec.get("cfg_decoding")
+    if isinstance(tiers, list) and isinstance(dec, list) and (tiers or dec):
+        dec_set = {str(x).lower() for x in dec}
+        tier_set = {str(x).upper() for x in tiers}
+        if is_patch_37_2:
+            if "greedy" in dec_set and (len(tier_set) >= 5 or ("T5" in tier_set and "T1" in tier_set)):
+                return "full"
+            if dec_set == {"sample"} and len(tier_set) >= 2 and "T5" not in tier_set:
+                return "quick"
+            return "custom"
+        if "greedy" in dec_set and len(tier_set) >= 4:
+            return "full"
+        if dec_set == {"sample"} and len(tier_set) >= 2:
+            return "quick"
+        return "custom"
+
+    has_greedy = any(rec.get(k) is not None for k in ("t0_g", "t1_g", "t2_g", "t3_g", "t4_g", "t5_g"))
+    sample_cnt = sum(1 for k in ("t0_s", "t1_s", "t2_s", "t3_s", "t4_s", "t5_s") if rec.get(k) is not None)
+    has_t5 = rec.get("t5_s") is not None or rec.get("t5_g") is not None
+    if is_patch_37_2:
+        if has_t5 and has_greedy:
+            return "full"
+        if sample_cnt >= 2 and not has_greedy and not has_t5:
+            return "quick"
+        return "custom"
+    if has_greedy and (rec.get("r2_dec") is not None or rec.get("r3_vs_l575") is not None or sample_cnt >= 3):
+        return "full"
+    if sample_cnt >= 2 and not has_greedy:
+        return "quick"
+    return "custom"
+
+
+def _render_final_full_eval_card(
+    rec: dict[str, Any],
+    *,
+    is_patch_37_2: bool,
+    r2_has_curve: bool,
+    multi_milestone: bool,
+) -> str:
+    """Render a dedicated comparison card for final/full milestone metrics (T0..T5, sample vs greedy, R2)."""
+    step_lbl = f"step {rec['step']}" if rec.get("step") is not None else str(rec["name"])
+    extra = rec.get("r1_extra") if isinstance(rec.get("r1_extra"), dict) else {}
+
+    tier_boxes: list[str] = []
+    tiers_present = 0
+    has_any_g = False
+    for code, s_key, g_key, cn_lbl, color in _TIER_META:
+        sv = rec.get(s_key)
+        gv = rec.get(g_key)
+        if not (_is_finite(sv) or _is_finite(gv)):
+            continue
+        tiers_present += 1
+        if _is_finite(gv):
+            has_any_g = True
+        primary_is_g = _is_finite(gv)
+        main_v = float(gv) if primary_is_g else float(sv)
+        main_lbl = "最稳 greedy" if primary_is_g else "抽签 sample"
+        alt_html = ""
+        if primary_is_g and _is_finite(sv):
+            diff = float(gv) - float(sv)
+            if abs(diff) >= 0.005:
+                d_cls = "pos" if diff < 0 else "neg"
+                d_txt = f'<span class="eval-tier-delta {d_cls}">({diff:+.2f})</span>'
+            else:
+                d_txt = ""
+            alt_html = f'<div class="eval-tier-alt">抽签 sample {float(sv):.2f}{d_txt}</div>'
+        elif not primary_is_g:
+            alt_html = '<div class="eval-tier-alt">仅测 sample 抽签</div>'
+
+        ex_slot = extra.get(g_key if primary_is_g else s_key) or extra.get(s_key) or {}
+        rates_bits: list[str] = []
+        if _is_finite(ex_slot.get("top1")):
+            rates_bits.append(f"吃鸡 {float(ex_slot['top1']) * 100.0:.1f}%")
+        if _is_finite(ex_slot.get("top4")):
+            rates_bits.append(f"前四 {float(ex_slot['top4']) * 100.0:.1f}%")
+        rates_html = f'<div class="eval-tier-rates">{" · ".join(rates_bits)}</div>' if rates_bits else ""
+
+        pct = max(4.0, min(100.0, (8.0 - main_v) / 7.0 * 100.0))
+        key_cls = " is-key" if code in ("T3", "T4", "T5") else ""
+        tier_boxes.append(
+            f'<div class="eval-tier-box{key_cls}">'
+            f'<div class="eval-tier-top"><span class="eval-tier-code">{code}</span>'
+            f'<span class="eval-tier-cn">{html.escape(cn_lbl)}</span></div>'
+            f'<div class="eval-tier-main">{main_v:.2f}<small>{main_lbl}</small></div>'
+            f'{alt_html}{rates_html}'
+            f'<div class="eval-tier-bar"><i style="width:{pct:.1f}%;background:{color};"></i></div>'
+            f'</div>'
+        )
+
+    r2_html = ""
+    if _is_finite(rec.get("r2_dec")) or _is_finite(rec.get("r2_pm")) or _is_finite(rec.get("r2_vr")):
+        r2_bits: list[str] = []
+        if _is_finite(rec.get("r2_dec")):
+            r2_bits.append(f'<span>总决策 <b>{float(rec["r2_dec"]) * 100.0:.1f}%</b></span>')
+        if _is_finite(rec.get("r2_pm")):
+            pm_n = rec.get("r2_pm_n") or 80
+            pm_hits = rec.get("r2_pm_hits") if rec.get("r2_pm_hits") is not None else int(round(float(rec["r2_pm"]) * pm_n))
+            r2_bits.append(f'<span>Policy-Map <b>{pm_hits}/{pm_n} ({float(rec["r2_pm"]) * 100.0:.1f}%)</b></span>')
+        if _is_finite(rec.get("r2_vr")):
+            r2_bits.append(f'<span>Value-Rank <b>{float(rec["r2_vr"]) * 100.0:.1f}%</b></span>')
+        r2_note = (
+            "过程点暂未含 R2，补齐中间点 R2 后下方将自动展开 R2 趋势折线图"
+            if (multi_milestone and not r2_has_curve)
+            else ("37.0.2 跨版本辅助诊断题库" if is_patch_37_2 else "288 题冻结残局笔试")
+        )
+        r2_html = (
+            '<div class="eval-final-r2">'
+            f'<div class="eval-final-r2-metrics"><span>📝 R2 TavernBench (288题)：</span>{"".join(r2_bits)}</div>'
+            f'<span class="eval-final-r2-note">{html.escape(r2_note)}</span>'
+            '</div>'
+        )
+
+    if not tier_boxes and not r2_html:
+        return ""
+
+    scope_pills: list[str] = [f'<span class="eval-scope eval-scope-full">终局全量 · {html.escape(step_lbl)}</span>']
+    if is_patch_37_2:
+        scope_pills.append(f'<span class="eval-scope eval-scope-quick">37.2 冻结考场 · {tiers_present} 档</span>')
+    if has_any_g:
+        scope_pills.append('<span class="eval-scope eval-scope-custom">sample / greedy 双口径</span>')
+
+    return (
+        '<div id="eval-final-summary-card" class="eval-final-card">'
+        '<div class="eval-final-hd">'
+        '<div class="eval-final-title">'
+        '<h3>🏆 终局全量成绩卡</h3>'
+        f'{"".join(scope_pills)}'
+        '</div>'
+        '<span class="eval-final-sub">终局独有的全档位（含 T1/T5）与 greedy 稳健出牌独立汇总于此，不再以孤点混入过程折线图</span>'
+        '</div>'
+        f'<div class="eval-final-tiers">{"".join(tier_boxes)}</div>'
+        f'{r2_html}'
+        '</div>'
+    )
+
+
 def _render_eval_progress_section(
     run_name: str,
     eval_records: Sequence[dict[str, Any]],
@@ -2730,6 +3009,7 @@ def _render_eval_progress_section(
         )
 
     kpi_html = ""
+    final_card_html = ""
     table_html = ""
     badge_text = "PFSP Self-Play"
 
@@ -2755,16 +3035,22 @@ def _render_eval_progress_section(
             or any(r.get("t5_s") is not None or r.get("t5_g") is not None for r in eval_records)
             or ("s3_" in run_name.lower() or "stage3" in run_name.lower() or "37_2" in run_name.lower())
         )
-        has_any_r3 = any(
-            _is_finite(r.get("r3_vs_l575")) or _is_finite(r.get("r3_cand_cons")) for r in eval_records
-        )
+        has_any_r3_l575 = any(_is_finite(r.get("r3_vs_l575")) for r in eval_records)
+        has_any_r3_cons = any(_is_finite(r.get("r3_cand_cons")) for r in eval_records)
+        has_any_r3 = has_any_r3_l575 or has_any_r3_cons
+        show_r3_col = (not is_patch_37_2) or has_any_r3
+
+        scopes = [_classify_eval_scope(r, is_patch_37_2=is_patch_37_2) for r in eval_records]
+        has_any_quick = any(sc == "quick" for sc in scopes)
+        full_recs = [r for r, sc in zip(eval_records, scopes) if sc == "full"]
+
         r2_dec_str = f"{headline['r2_dec'] * 100:.1f}%" if _is_finite(headline.get("r2_dec")) else "-"
         if _is_finite(headline.get("r2_pm")):
             pm_n = headline.get("r2_pm_n") or 80
             pm_hits = headline.get("r2_pm_hits") if headline.get("r2_pm_hits") is not None else int(round(headline["r2_pm"] * pm_n))
             r2_pm_sub = f"Policy-Map {pm_hits}/{pm_n} ({headline['r2_pm'] * 100:.1f}%)"
         else:
-            r2_pm_sub = "Policy-Map -"
+            r2_pm_sub = "Policy-Map 未含" if is_patch_37_2 else "Policy-Map -"
         r3_v = headline.get("r3_vs_l575")
         r3_cls = "pos" if (_is_finite(r3_v) and float(r3_v) > 0) else ("neg" if (_is_finite(r3_v) and float(r3_v) < 0) else "")
         r3_str = f"{float(r3_v):+.2f}" if _is_finite(r3_v) else "-"
@@ -2779,8 +3065,16 @@ def _render_eval_progress_section(
             )
         )
 
-        t3_sub = f"greedy {t3_g_str} · 37.2 frozen" if is_patch_37_2 else f"greedy {t3_g_str} · L-600 {_L600_REF_T3:.2f}"
-        t4_sub = f"greedy {t4_g_str} · 37.2 frozen" if is_patch_37_2 else f"greedy {t4_g_str} · L-600 {_L600_REF_T4:.2f}"
+        t3_sub = (
+            (f"greedy {t3_g_str} · 37.2 frozen" if _is_finite(headline.get("t3_g")) else "过程快考仅s · 37.2 frozen")
+            if is_patch_37_2
+            else f"greedy {t3_g_str} · L-600 {_L600_REF_T3:.2f}"
+        )
+        t4_sub = (
+            (f"greedy {t4_g_str} · 37.2 frozen" if _is_finite(headline.get("t4_g")) else "过程快考仅s · 37.2 frozen")
+            if is_patch_37_2
+            else f"greedy {t4_g_str} · L-600 {_L600_REF_T4:.2f}"
+        )
         kpi_cards = [
             f'<div class="eval-kpi"><div class="lbl">Latest Eval<span class="cn-lbl">最新考完存档</span>{_help_dot("r1_overview")}</div>'
             f'<div class="val">{html.escape(headline_step_lbl)}</div>'
@@ -2801,12 +3095,19 @@ def _render_eval_progress_section(
                 f'<div class="val">{t5_s_str}</div>'
                 f'<div class="sub">greedy {t5_g_str} · exam-only</div></div>'
             )
-        elif not is_patch_37_2 or has_any_r3:
-            kpi_cards.append(
-                f'<div class="eval-kpi"><div class="lbl">R3 vs L-575 (μ−3σ)<span class="cn-lbl">天梯领先↑</span>{_help_dot("r3_openskill")}</div>'
-                f'<div class="val {r3_cls}">{r3_str}</div>'
-                f'<div class="sub">cand {r3_cand_str} · L-600 +{_L600_REF_R3:.2f}</div></div>'
-            )
+        elif show_r3_col:
+            if is_patch_37_2 and not has_any_r3_l575:
+                kpi_cards.append(
+                    f'<div class="eval-kpi"><div class="lbl">R3 OpenSkill (μ−3σ)<span class="cn-lbl">37.2天梯保底↑</span>{_help_dot("r3_openskill")}</div>'
+                    f'<div class="val">{r3_cand_str}</div>'
+                    f'<div class="sub">37.2 独立天梯池</div></div>'
+                )
+            else:
+                kpi_cards.append(
+                    f'<div class="eval-kpi"><div class="lbl">R3 vs L-575 (μ−3σ)<span class="cn-lbl">天梯领先↑</span>{_help_dot("r3_openskill")}</div>'
+                    f'<div class="val {r3_cls}">{r3_str}</div>'
+                    f'<div class="sub">cand {r3_cand_str} · L-600 +{_L600_REF_R3:.2f}</div></div>'
+                )
         if latest_init_wr is not None:
             wr_cls = "pos" if latest_init_wr >= 0.5 else "neg"
             kpi_cards.append(
@@ -2817,9 +3118,11 @@ def _render_eval_progress_section(
         kpi_html = f'<div class="eval-kpis">{"".join(kpi_cards)}</div>'
 
         step_recs = [r for r in eval_records if r.get("step") is not None]
+        r2_has_curve = False
+        held_out_singletons = False
         if step_recs:
             sxs = [float(r["step"]) for r in step_recs]
-            r1_series: list[tuple[str, Sequence[float | None], str]] = [
+            r1_candidates: list[tuple[str, Sequence[float | None], str]] = [
                 ("T0_sample", [r.get("t0_s") for r in step_recs], "#38bdf8"),
                 ("T2_sample", [r.get("t2_s") for r in step_recs], "#4ade80"),
                 ("T3_sample", [r.get("t3_s") for r in step_recs], "#fbbf24"),
@@ -2827,7 +3130,20 @@ def _render_eval_progress_section(
                 ("T4_sample", [r.get("t4_s") for r in step_recs], "#f472b6"),
             ]
             if any(r.get("t5_s") is not None for r in step_recs):
-                r1_series.append(("T5_sample", [r.get("t5_s") for r in step_recs], "#a78bfa"))
+                r1_candidates.append(("T5_sample", [r.get("t5_s") for r in step_recs], "#a78bfa"))
+
+            if len(step_recs) >= 2:
+                continuous_r1 = [item for item in r1_candidates if _count_finite_points(sxs, item[1]) >= 2]
+                singleton_r1 = [item for item in r1_candidates if _count_finite_points(sxs, item[1]) == 1]
+                if continuous_r1:
+                    r1_series = continuous_r1
+                    if singleton_r1:
+                        held_out_singletons = True
+                else:
+                    r1_series = [item for item in r1_candidates if _count_finite_points(sxs, item[1]) > 0]
+            else:
+                r1_series = [item for item in r1_candidates if _count_finite_points(sxs, item[1]) > 0] or r1_candidates
+
             if not any(v is not None for _, ys, _ in r1_series for v in ys):
                 extra_r1 = [
                     ("T0_greedy", [r.get("t0_g") for r in step_recs], "#38bdf8"),
@@ -2837,7 +3153,8 @@ def _render_eval_progress_section(
                     ("T4_greedy", [r.get("t4_g") for r in step_recs], "#f472b6"),
                     ("T5_greedy", [r.get("t5_g") for r in step_recs], "#a78bfa"),
                 ]
-                r1_series = [(n, ys, c) for n, ys, c in extra_r1 if any(v is not None for v in ys)] or r1_series
+                r1_series = [(n, ys, c) for n, ys, c in extra_r1 if any(v is not None for v in ys)] or r1_candidates
+
             r1_refs = (
                 []
                 if is_patch_37_2
@@ -2846,11 +3163,35 @@ def _render_eval_progress_section(
                     (_L600_REF_T4, f"L-600 T4 ({_L600_REF_T4:.2f})", "#f472b6"),
                 ]
             )
-            r1_hint = (
-                "怎么看：37.2 独立冻结考场 1打7 平均名次（1.0=吃鸡，8.0=速八），越低越好！T0 最弱→T5 考场天花板；sample=抽签出牌，greedy=最稳出牌。"
-                if is_patch_37_2
-                else "怎么看：1打7 实战平均名次（1.0=吃鸡，8.0=速八），越低越好！T0 最弱→T4 最强；sample=抽签出牌，greedy=最稳出牌；低于虚线即打赢起跑线 L-600。"
+            if is_patch_37_2 and held_out_singletons:
+                r1_hint = (
+                    "怎么看：仅绘含 ≥2 个点的连续过程曲线（1.0=吃鸡，8.0=速八，越低越强）；"
+                    "终局独有的 T1/T5 与 greedy 成绩已单独汇总在上方「终局全量成绩卡」，避免图里混入孤点。"
+                )
+            elif is_patch_37_2:
+                r1_hint = (
+                    "怎么看：37.2 独立冻结考场 1打7 平均名次（1.0=吃鸡，8.0=速八），越低越好！"
+                    "T0 最弱→T5 考场天花板；sample=抽签出牌，greedy=最稳出牌。"
+                )
+            else:
+                r1_hint = (
+                    "怎么看：1打7 实战平均名次（1.0=吃鸡，8.0=速八），越低越好！"
+                    "T0 最弱→T4 最强；sample=抽签出牌，greedy=最稳出牌；低于虚线即打赢起跑线 L-600。"
+                )
+            r2_dec_s = [r["r2_dec"] * 100.0 if _is_finite(r.get("r2_dec")) else None for r in step_recs]
+            r2_pm_s = [r["r2_pm"] * 100.0 if _is_finite(r.get("r2_pm")) else None for r in step_recs]
+            r2_vr_s = [r["r2_vr"] * 100.0 if _is_finite(r.get("r2_vr")) else None for r in step_recs]
+            r2_max_pts = max(
+                _count_finite_points(sxs, r2_dec_s),
+                _count_finite_points(sxs, r2_pm_s),
+                _count_finite_points(sxs, r2_vr_s),
             )
+            r2_has_curve = r2_max_pts >= 2
+            omit_r2_chart = len(step_recs) >= 2 and r2_max_pts == 1
+            if omit_r2_chart:
+                held_out_singletons = True
+
+            r1_is_sole_chart = (not charts_html) and omit_r2_chart and (not show_r3_col)
             charts_html.append(
                 _svg_line_chart(
                     "R1 Ladder Avg Placement (Lower is Better)",
@@ -2861,104 +3202,210 @@ def _render_eval_progress_section(
                     ref_lines=r1_refs,
                     x_prefix="step ",
                     val_fmt=".2f",
+                    card_attr=' data-chart="r1-ladder"',
                     help_key="r1_overview",
                     hint=r1_hint,
+                    width=960 if r1_is_sole_chart else 560,
+                    height=240 if r1_is_sole_chart else 220,
                 )
             )
-            r2_dec_s = [r["r2_dec"] * 100.0 if _is_finite(r.get("r2_dec")) else None for r in step_recs]
-            r2_pm_s = [r["r2_pm"] * 100.0 if _is_finite(r.get("r2_pm")) else None for r in step_recs]
-            r2_vr_s = [r["r2_vr"] * 100.0 if _is_finite(r.get("r2_vr")) else None for r in step_recs]
-            r2_all = [v for seq in (r2_dec_s, r2_pm_s, r2_vr_s) for v in seq if v is not None]
-            r2_ymax = max(50.0, (max(r2_all) + 8.0) if r2_all else 50.0)
-            r2_hint = (
-                "怎么看：288 道残局笔试准确率（跨版本 37.0.2 兼容题库，仅作辅助诊断），越高越好！蓝线=总准确率，绿线=Policy-Map，紫线=局面估值排序题。"
-                if is_patch_37_2
-                else "怎么看：288 道残局笔试准确率，越高越好！蓝线=总准确率，绿线=Policy-Map（80道直接选牌题，须稳在 25% 绿虚线上），紫线=局面估值排序题。"
-            )
-            charts_html.append(
-                _svg_line_chart(
-                    "R2 TavernBench 288-Task Accuracy (%)",
-                    sxs,
-                    [
-                        ("decision_acc %", r2_dec_s, "#38bdf8"),
-                        ("policy_map %", r2_pm_s, "#4ade80"),
-                        ("value_rank %", r2_vr_s, "#a78bfa"),
-                    ],
-                    y_min=0.0,
-                    y_max=min(100.0, r2_ymax),
-                    ref_lines=[(25.0, "below:Policy-Map Gate (25% / 20/80)", "#22c55e")],
-                    x_prefix="step ",
-                    val_fmt=".1f",
-                    unit="%",
-                    empty_text="Waiting for R2 TavernBench evaluations...",
-                    help_key="r2_tavernbench",
-                    hint=r2_hint,
+
+            if not omit_r2_chart:
+                r2_all = [v for seq in (r2_dec_s, r2_pm_s, r2_vr_s) for v in seq if v is not None]
+                r2_ymax = max(50.0, (max(r2_all) + 8.0) if r2_all else 50.0)
+                r2_hint = (
+                    "怎么看：288 道残局笔试准确率（跨版本 37.0.2 兼容题库，仅作辅助诊断），越高越好！蓝线=总准确率，绿线=Policy-Map，紫线=局面估值排序题。"
+                    if is_patch_37_2
+                    else "怎么看：288 道残局笔试准确率，越高越好！蓝线=总准确率，绿线=Policy-Map（80道直接选牌题，须稳在 25% 绿虚线上），紫线=局面估值排序题。"
                 )
-            )
-            if not is_patch_37_2 or has_any_r3:
+                r2_empty = (
+                    "尚无过程 R2 数据（按新 Plan B 过程快考默认带上 --r2 network 后自动绘制曲线）"
+                    if is_patch_37_2
+                    else "Waiting for R2 TavernBench evaluations..."
+                )
                 charts_html.append(
                     _svg_line_chart(
-                        "R3 OpenSkill vs HELD_OUT L-575 (μ−3σ Margin)",
+                        "R2 TavernBench 288-Task Accuracy (%)",
                         sxs,
                         [
-                            ("vs L-575 (Δ μ−3σ)", [r.get("r3_vs_l575") for r in step_recs], "#4ade80"),
-                            ("candidate μ−3σ", [r.get("r3_cand_cons") for r in step_recs], "#38bdf8"),
+                            ("decision_acc %", r2_dec_s, "#38bdf8"),
+                            ("policy_map %", r2_pm_s, "#4ade80"),
+                            ("value_rank %", r2_vr_s, "#a78bfa"),
                         ],
-                        ref_lines=[
-                            (_L600_REF_R3, f"L-600 vs L-575 (+{_L600_REF_R3:.2f})", "#fbbf24"),
-                            (0.0, "below:Parity (0.0)", "#94a3b8"),
-                        ],
+                        y_min=0.0,
+                        y_max=min(100.0, r2_ymax),
+                        ref_lines=[(25.0, "below:Policy-Map Gate (25% / 20/80)", "#22c55e")],
+                        x_prefix="step ",
+                        val_fmt=".1f",
+                        unit="%",
+                        card_attr=' data-chart="r2-tavernbench"',
+                        empty_text=r2_empty,
+                        help_key="r2_tavernbench",
+                        hint=r2_hint,
+                    )
+                )
+
+            if show_r3_col:
+                r3_series = (
+                    [("candidate μ−3σ", [r.get("r3_cand_cons") for r in step_recs], "#38bdf8")]
+                    if (is_patch_37_2 and not has_any_r3_l575)
+                    else [
+                        ("vs L-575 (Δ μ−3σ)", [r.get("r3_vs_l575") for r in step_recs], "#4ade80"),
+                        ("candidate μ−3σ", [r.get("r3_cand_cons") for r in step_recs], "#38bdf8"),
+                    ]
+                )
+                r3_refs = (
+                    []
+                    if (is_patch_37_2 and not has_any_r3_l575)
+                    else [
+                        (_L600_REF_R3, f"L-600 vs L-575 (+{_L600_REF_R3:.2f})", "#fbbf24"),
+                        (0.0, "below:Parity (0.0)", "#94a3b8"),
+                    ]
+                )
+                r3_title = (
+                    "R3 OpenSkill 37.2 Arena (μ−3σ)"
+                    if (is_patch_37_2 and not has_any_r3_l575)
+                    else "R3 OpenSkill vs HELD_OUT L-575 (μ−3σ Margin)"
+                )
+                charts_html.append(
+                    _svg_line_chart(
+                        r3_title,
+                        sxs,
+                        r3_series,
+                        ref_lines=r3_refs,
                         x_prefix="step ",
                         val_fmt=".2f",
+                        card_attr=' data-chart="r3-openskill"',
                         empty_text="Waiting for R3 OpenSkill arena evaluations...",
                         help_key="r3_openskill",
                         hint="怎么看：8人多模型同桌天梯分，越高越好！绿线=保底战力领先留出考官 L-575 的差值（>0 即赢，高于黄虚线 +2.68 即超越起跑线 L-600）。",
                     )
                 )
 
+        if len(eval_records) >= 2 and (full_recs or held_out_singletons):
+            final_rec = full_recs[-1] if full_recs else headline
+            final_card_html = _render_final_full_eval_card(
+                final_rec,
+                is_patch_37_2=is_patch_37_2,
+                r2_has_curve=r2_has_curve,
+                multi_milestone=len(step_recs) >= 2,
+            )
+
         show_t1_col = any(r.get("t1_s") is not None or r.get("t1_g") is not None for r in eval_records)
         show_t1_g = any(r.get("t1_g") is not None for r in eval_records)
         show_t2_g = any(r.get("t2_g") is not None for r in eval_records)
+        show_t3_g = any(r.get("t3_g") is not None for r in eval_records)
+        show_t4_g = any(r.get("t4_g") is not None for r in eval_records)
         show_t5_col = any(r.get("t5_s") is not None or r.get("t5_g") is not None for r in eval_records)
         show_t5_g = any(r.get("t5_g") is not None for r in eval_records)
+
+        def _fmt_absent(rec: dict[str, Any], subtask_keys: Sequence[str], *, scope: str) -> str:
+            pend = set(rec.get("pending_keys") or ())
+            st_cur = str(rec.get("status") or "partial").lower()
+            if any(k in pend for k in subtask_keys):
+                return '<span class="eval-pend" title="排队或正在评测中">待考</span>'
+            if st_cur == "complete" or scope == "quick":
+                tip = "过程快考默认未含此项（正常，非漏测）" if scope == "quick" else "该存档配置未包含此项（非漏测）"
+                return f'<span class="eval-omit" title="{tip}">未含</span>'
+            return '<span class="eval-pend" title="尚未完成评测">待补</span>'
+
+        def _fmt_pair(
+            rec: dict[str, Any],
+            s_key: str,
+            g_key: str,
+            tier_code: str,
+            *,
+            show_g: bool,
+            scope: str,
+        ) -> str:
+            sv = rec.get(s_key)
+            gv = rec.get(g_key)
+            if not show_g:
+                if _is_finite(sv):
+                    return f"{float(sv):.2f}"
+                if _is_finite(gv):
+                    return f"{float(gv):.2f}"
+                return _fmt_absent(rec, (f"r1_{tier_code}_sample",), scope=scope)
+            if _is_finite(sv) and _is_finite(gv):
+                return f"{float(sv):.2f} / {float(gv):.2f}"
+            if _is_finite(sv):
+                pend = set(rec.get("pending_keys") or ())
+                if f"r1_{tier_code}_greedy" in pend:
+                    return f'{float(sv):.2f}<span class="eval-pend-sub" title="greedy 正在评测中"> / 待考</span>'
+                tip = "过程快考仅测 sample，未含 greedy（正常）" if scope == "quick" else "未含 greedy"
+                return f'{float(sv):.2f}<span class="eval-omit-sub" title="{tip}">仅s</span>'
+            if _is_finite(gv):
+                return f'<span class="eval-omit-sub">仅g</span> {float(gv):.2f}'
+            return _fmt_absent(rec, (f"r1_{tier_code}_sample", f"r1_{tier_code}_greedy"), scope=scope)
+
         rows_html: list[str] = []
-        for idx, rec in enumerate(eval_records):
+        for idx, (rec, scope) in enumerate(zip(eval_records, scopes)):
             is_last = idx == len(eval_records) - 1
             step_txt = f"step {rec['step']}" if rec.get("step") is not None else str(rec["name"])
-            t0_txt = _fmt_f(rec.get("t0_s")) if rec.get("t0_s") is not None else _fmt_f(rec.get("t0_g"))
-            if show_t1_col:
-                t1_txt = f"{_fmt_f(rec.get('t1_s'))} / {_fmt_f(rec.get('t1_g'))}" if show_t1_g else _fmt_f(rec.get("t1_s"))
-                t1_cell = f"<td>{t1_txt}</td>"
+            if scope == "quick":
+                scope_badge = '<span class="eval-scope eval-scope-quick" title="Plan B 过程快考：精简档位 + sample 抽签出牌">过程快考</span>'
+            elif scope == "full":
+                full_lbl = "终局全量" if (has_any_quick or is_patch_37_2) else "全量评测"
+                scope_badge = f'<span class="eval-scope eval-scope-full" title="全档位 + sample/greedy 双口径正式成绩单">{full_lbl}</span>'
             else:
-                t1_cell = ""
-            t2_txt = f"{_fmt_f(rec.get('t2_s'))} / {_fmt_f(rec.get('t2_g'))}" if show_t2_g else _fmt_f(rec.get("t2_s"))
-            t3_txt = f"{_fmt_f(rec.get('t3_s'))} / {_fmt_f(rec.get('t3_g'))}"
-            t4_txt = f"{_fmt_f(rec.get('t4_s'))} / {_fmt_f(rec.get('t4_g'))}"
-            if show_t5_col:
-                t5_txt = f"{_fmt_f(rec.get('t5_s'))} / {_fmt_f(rec.get('t5_g'))}" if show_t5_g else _fmt_f(rec.get("t5_s"))
-                t5_cell = f"<td>{t5_txt}</td>"
+                scope_badge = '<span class="eval-scope eval-scope-custom" title="自定义或局部抽测">专项抽测</span>'
+
+            t0_txt = (
+                f"{float(rec['t0_s']):.2f}"
+                if _is_finite(rec.get("t0_s"))
+                else (
+                    f"{float(rec['t0_g']):.2f}"
+                    if _is_finite(rec.get("t0_g"))
+                    else _fmt_absent(rec, ("r1_T0_sample", "r1_T0_greedy"), scope=scope)
+                )
+            )
+            t1_cell = (
+                f"<td>{_fmt_pair(rec, 't1_s', 't1_g', 'T1', show_g=show_t1_g, scope=scope)}</td>"
+                if show_t1_col
+                else ""
+            )
+            t2_txt = _fmt_pair(rec, "t2_s", "t2_g", "T2", show_g=show_t2_g, scope=scope)
+            t3_txt = _fmt_pair(rec, "t3_s", "t3_g", "T3", show_g=show_t3_g, scope=scope)
+            t4_txt = _fmt_pair(rec, "t4_s", "t4_g", "T4", show_g=show_t4_g, scope=scope)
+            t5_cell = (
+                f"<td>{_fmt_pair(rec, 't5_s', 't5_g', 'T5', show_g=show_t5_g, scope=scope)}</td>"
+                if show_t5_col
+                else ""
+            )
+            if _is_finite(rec.get("r2_dec")):
+                dec_txt = f"{float(rec['r2_dec']) * 100.0:.1f}%"
             else:
-                t5_cell = ""
-            dec_txt = f"{rec['r2_dec'] * 100:.1f}%" if _is_finite(rec.get("r2_dec")) else "-"
+                dec_txt = _fmt_absent(rec, ("r2_network", "r2_lookahead"), scope=scope)
             if _is_finite(rec.get("r2_pm")):
                 pm_n = rec.get("r2_pm_n") or 80
                 pm_hits = rec.get("r2_pm_hits") if rec.get("r2_pm_hits") is not None else int(round(rec["r2_pm"] * pm_n))
                 pm_cls = "eval-pos" if rec["r2_pm"] >= 0.25 else ""
                 pm_txt = f'<span class="{pm_cls}">{pm_hits}/{pm_n} ({rec["r2_pm"] * 100:.1f}%)</span>'
             else:
-                pm_txt = "-"
-            rv = rec.get("r3_vs_l575")
-            if _is_finite(rv):
-                rc = "eval-pos" if float(rv) > 0 else "eval-neg"
-                r3_txt = f'<span class="{rc}">{float(rv):+.2f}</span>'
+                pm_txt = _fmt_absent(rec, ("r2_network", "r2_lookahead"), scope=scope)
+
+            if show_r3_col:
+                if is_patch_37_2 and not has_any_r3_l575:
+                    cv = rec.get("r3_cand_cons")
+                    r3_txt = f"{float(cv):.1f}" if _is_finite(cv) else _fmt_absent(rec, ("r3",), scope=scope)
+                else:
+                    rv = rec.get("r3_vs_l575")
+                    if _is_finite(rv):
+                        rc = "eval-pos" if float(rv) > 0 else "eval-neg"
+                        r3_txt = f'<span class="{rc}">{float(rv):+.2f}</span>'
+                    else:
+                        r3_txt = _fmt_absent(rec, ("r3",), scope=scope)
+                r3_cell = f"<td>{r3_txt}</td>"
             else:
-                r3_txt = "-"
+                r3_cell = ""
+
             st = str(rec.get("status") or "partial").lower()
             st_cls = "eval-st-complete" if st == "complete" else ("eval-st-running" if st == "running" else "eval-st-partial")
             tr_cls = ' class="is-latest"' if is_last else ""
             rows_html.append(
                 f"<tr{tr_cls}>"
                 f"<td>{html.escape(step_txt)}</td>"
+                f'<td class="col-scope">{scope_badge}</td>'
                 f"<td>{t0_txt}</td>"
                 f"{t1_cell}"
                 f"<td>{t2_txt}</td>"
@@ -2967,7 +3414,7 @@ def _render_eval_progress_section(
                 f"{t5_cell}"
                 f"<td>{dec_txt}</td>"
                 f"<td>{pm_txt}</td>"
-                f"<td>{r3_txt}</td>"
+                f"{r3_cell}"
                 f'<td><span class="eval-st {st_cls}">{html.escape(st)}</span></td>'
                 f"</tr>"
             )
@@ -2981,23 +3428,40 @@ def _render_eval_progress_section(
             if show_t2_g
             else '<th>T2 (s)<span class="th-cn">中等·抽签↓</span></th>'
         )
+        t3_th = (
+            f'<th>T3 (s / g){_help_dot("sample_greedy")}<span class="th-cn">强档·抽/稳↓</span></th>'
+            if show_t3_g
+            else f'<th>T3 (s){_help_dot("sample_greedy")}<span class="th-cn">强档·抽签↓</span></th>'
+        )
+        t4_th = (
+            '<th>T4 (s / g)<span class="th-cn">地狱·抽/稳↓</span></th>'
+            if show_t4_g
+            else '<th>T4 (s)<span class="th-cn">地狱·抽签↓</span></th>'
+        )
         t5_th = (
             '<th>T5 (s / g)<span class="th-cn">天花板·抽/稳↓</span></th>'
             if show_t5_g
             else '<th>T5 (s)<span class="th-cn">天花板·抽签↓</span></th>'
         ) if show_t5_col else ""
+        r3_th = (
+            (
+                f'<th>R3 (μ−3σ){_help_dot("r3_openskill")}<span class="th-cn">37.2天梯分↑</span></th>'
+                if (is_patch_37_2 and not has_any_r3_l575)
+                else f'<th>R3 vs L-575{_help_dot("r3_openskill")}<span class="th-cn">8人天梯差↑</span></th>'
+            )
+            if show_r3_col
+            else ""
+        )
         table_html = (
             '<div class="eval-table-wrap"><table class="eval-table">'
             "<thead><tr>"
             f'<th>Checkpoint<span class="th-cn">存档轮次</span></th>'
+            f'<th class="col-scope">Scope<span class="th-cn">评测口径</span></th>'
             f'<th>T0 (s)<span class="th-cn">最弱·抽签↓</span></th>'
-            f"{t1_th}{t2_th}"
-            f'<th>T3 (s / g){_help_dot("sample_greedy")}<span class="th-cn">强档·抽/稳↓</span></th>'
-            f'<th>T4 (s / g)<span class="th-cn">地狱·抽/稳↓</span></th>'
-            f"{t5_th}"
+            f"{t1_th}{t2_th}{t3_th}{t4_th}{t5_th}"
             f'<th>R2 Dec%<span class="th-cn">288题总分↑</span></th>'
             f'<th>Policy-Map{_help_dot("policy_map")}<span class="th-cn">直接选牌80题↑</span></th>'
-            f'<th>R3 vs L-575{_help_dot("r3_openskill")}<span class="th-cn">8人天梯差↑</span></th>'
+            f"{r3_th}"
             f'<th>Status<span class="th-cn">状态</span></th>'
             "</tr></thead>"
             f'<tbody>{"".join(rows_html)}</tbody></table></div>'
@@ -3019,6 +3483,7 @@ def _render_eval_progress_section(
         f'{standalone_btn}'
         f'</div>'
         f'{kpi_html}'
+        f'{final_card_html}'
         f'{charts_grid_html}'
         f'{table_html}'
         f'</section>'
@@ -3280,7 +3745,7 @@ def _inject_stage2c_into_run_html(html_text: str, data_dir: Path, run_name: str)
         return html_text
 
     out = html_text
-    if 'id="eval-progress-style"' not in out and ".eval-section {" not in out:
+    if 'id="eval-progress-style"' not in out and (".eval-section {" not in out or ".eval-final-card {" not in out):
         style_tag = f'<style id="eval-progress-style">{_EVAL_PROGRESS_CSS}</style>'
         if "</head>" in out:
             out = out.replace("</head>", f"{style_tag}\n</head>", 1)
@@ -3557,7 +4022,7 @@ def _inject_eval_into_legacy_html(
         return html_text
 
     out = html_text
-    if 'id="eval-progress-style"' not in out and ".eval-section {" not in out:
+    if 'id="eval-progress-style"' not in out and (".eval-section {" not in out or ".eval-final-card {" not in out):
         style_tag = f'<style id="eval-progress-style">{_EVAL_PROGRESS_CSS}</style>'
         if "</head>" in out:
             out = out.replace("</head>", f"{style_tag}\n</head>", 1)
@@ -4154,6 +4619,8 @@ def _render_side_workers_section(
             note = f"{detail} · {reason}" if (detail and reason) else (detail or reason or "-")
             plain_sum = _infer_worker_plain_summary(w)
             plain_html = f'<span class="sw-plain">{html.escape(plain_sum)}</span>' if plain_sum else ""
+            role_lbl, role_cls = _worker_role_badge(w)
+            role_html = f'<span class="sw-role {role_cls}">{html.escape(role_lbl)}</span>' if role_lbl else ""
             target = w.get("target_run")
             if isinstance(target, str) and _RUN_NAME_RE.match(target) and not target.startswith(".") and _run_exists(data_dir, target):
                 t_href = (
@@ -4169,7 +4636,7 @@ def _render_side_workers_section(
             updated = html.escape(str(w.get("updated_at_cn") or "-"))
             tr_list.append(
                 f"<tr>"
-                f"<td><b>{html.escape(wname)}</b></td>"
+                f'<td><div class="sw-name-cell"><b>{html.escape(wname)}</b>{role_html}</div></td>'
                 f'<td><span class="pill {pill_cls}">{html.escape(pill_txt)}</span></td>'
                 f"<td>{html.escape(gpu_str)}</td>"
                 f'<td class="sw-detail">{html.escape(note)}{plain_html}</td>'
@@ -4336,6 +4803,8 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
                 ev_bits.append(f"T3 {float(latest_ev['t3_s']):.2f}")
             if _is_finite(latest_ev.get("r3_vs_l575")):
                 ev_bits.append(f"R3 {float(latest_ev['r3_vs_l575']):+.2f}")
+            elif _is_finite(latest_ev.get("t4_s")):
+                ev_bits.append(f"T4 {float(latest_ev['t4_s']):.2f}")
             ev_detail = f" ({', '.join(ev_bits)})" if ev_bits else ""
             running_note = ""
             if fresh_run_evals:
@@ -4425,6 +4894,12 @@ def _render_index(data_dir: Path, view_qs: str) -> bytes:
   .sw-tbl th, .sw-tbl td {{ padding:6px 8px; text-align:left; border-top:1px solid #202a3d; white-space:nowrap; }}
   .sw-tbl thead th {{ border-top:none; color:#94a3b8; font-size:11px; font-weight:700; }}
   .sw-tbl td.sw-detail {{ white-space:normal; min-width:160px; color:#dbeafe; }}
+  .sw-name-cell {{ display:flex; flex-direction:column; align-items:flex-start; gap:3px; }}
+  .sw-role {{ display:inline-block; padding:1px 7px; border-radius:999px; font-size:10px; font-weight:700; }}
+  .sw-role-quick {{ background:#102a43; color:#7dd3fc; border:1px solid #1e4d72; }}
+  .sw-role-full {{ background:#1c2d1f; color:#86efac; border:1px solid #2d6a4f; }}
+  .sw-role-r2 {{ background:#2a1f45; color:#c4b5fd; border:1px solid #4c3575; }}
+  .sw-role-train {{ background:#1e293b; color:#cbd5e1; border:1px solid #334155; }}
   .sw-link {{ color:#38bdf8; text-decoration:none; font-weight:600; }}
   .sw-link:hover {{ text-decoration:underline; }}
   .sw-muted {{ color:#64748b; }}

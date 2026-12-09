@@ -102,7 +102,7 @@ flowchart TD
 | **首小批比率误差 `first_mb_ratio_max_err > 1e-4`** | 采样与更新掩码不一致，或误开了未校准的低精度 | 确认 `RolloutBatch` 保存的是过滤后掩码；主线默认锁 `precision: fp32, allow_tf32: true`（实测 `~1e-6`） |
 | **训练中出现 `kl_aborted > 0` 触发熔断** | 学习率偏大或梯度尖峰 | 确认 `grad_norm_clip: 0.5` 和 `lr_warmup_iters: 10` 已开启；偶发 1～2 次熔断会自动跳过坏步保护权重 |
 | **`v_vs_aux_reward_mae` 在固定步长下停在 `0.30～0.36`** | 固定 256 步截断下 `aux_head` 只看短局导致的正常偏置 | 先对比 `EV`（解释方差 `> 0.70` 即健康）与 `linear` 对照基线，不要误判成冲冠奖励训歪 |
-| **多点外考跑 3～4 小时太慢** | 误用了单卡 `chunk=64` 串行全考 | 按 **Plan B 规范**：过程点用 4 卡 `--shard-total 4 --r1-tiers T0,T2,T3,T4 --decoding sample --r1-chunk 128`（20 分钟出完）；仅终局冠军跑全量 `T0～T5 + sample,greedy + R2` |
+| **多点外考跑 3～4 小时太慢** | 误用了单卡 `chunk=64` 串行全考 | 按 **Plan B v2 规范**：过程点用 4 卡 `--shard-total 4 --r1-tiers T0,T2,T3,T4 --decoding sample --r1-chunk 128 --r2 network`（20 分钟出完整 R1+R2 曲线）；仅终局冠军跑全量 `T0～T5 + sample,greedy + R2` |
 | **启动前被 `DiskGuardError` 拦截** | `node01` 的 `$AUTOTAVERN_ROOT/runs/` 接近 `15 GB` 红线 | `du -sh $AUTOTAVERN_ROOT/runs`，清理已完成旧实验的中间完整 checkpoint，保留里程碑 `slim_step_*.pt`（已同步 VPS 的可放心清本地冗余） |
 | **新买/换卡后环境识别不到 37.2 规则** | 忘了显式传 `preset="37.2"` | `taverngym.game_version()` 仍返回旧串，代码里必须通过 `build_env_config(preset="37.2")` 显式开启 |
 | **`run_side_worker.sh` 报错退出** | 命令串里直接写了 `&&`、`;` 或 `|` | `lab_guard --side-worker` 走 `shell=False`，多步任务必须先写独立脚本再传路径 |
@@ -146,13 +146,24 @@ $AUTOTAVERN_ROOT/envs/autoHeartStoneTavern372/bin/python -m autotavern_rl.lab_gu
   --curves $AUTOTAVERN_ROOT/data/stage3_lib_37_2/curves_37_2_bot_relative.json \
   --text-emb-cache $AUTOTAVERN_ROOT/data/card_text_emb_37_2.npy
 
-# 2. 跑完后 Plan B 四卡分片追考过程曲线点（4 个终端分别传 --shard-index 0/1/2/3）
+# 2. 跑完后 Plan B v2 四卡分片追考过程曲线点（4 个终端分别传 --shard-index 0/1/2/3；默认带 --r2 network 保曲线完整）
 $AUTOTAVERN_ROOT/envs/autoHeartStoneTavern372/bin/python -m autotavern_rl.eval_suite \
   --watch $AUTOTAVERN_ROOT/runs/s3_m3b_main_paper18m/checkpoints --every-slim \
   --step-stride 200 --shard-total 4 --shard-index 0 --max-polls 1 \
   --name s3_m3b_main_paper18m --out $AUTOTAVERN_ROOT/runs/s3_m3b_main_paper18m/evals \
   --seedset accept --env-preset 37.2 --r1-backend rust \
-  --r1-tiers T0,T2,T3,T4 --r1-games 256 --r1-chunk 128 --decoding sample --r2 "" \
+  --r1-tiers T0,T2,T3,T4 --r1-games 256 --r1-chunk 128 --decoding sample --r2 network \
+  --library $AUTOTAVERN_ROOT/data/stage3_lib_37_2/s3_exam_37_2.jsonl.gz \
+  --curves $AUTOTAVERN_ROOT/data/stage3_lib_37_2/curves_37_2_bot_relative.json \
+  --push-run s3_m3b_main_paper18m
+
+# 2b. 若已有过程快考存档漏跑 R2，单卡加 --allow-add-subtasks 约 2 分钟补齐全部中间点 R2（自动跳过已完 R1）
+$AUTOTAVERN_ROOT/envs/autoHeartStoneTavern372/bin/python -m autotavern_rl.eval_suite \
+  --watch $AUTOTAVERN_ROOT/runs/s3_m3b_main_paper18m/checkpoints --every-slim \
+  --step-stride 200 --max-polls 1 --allow-add-subtasks \
+  --name s3_m3b_main_paper18m --out $AUTOTAVERN_ROOT/runs/s3_m3b_main_paper18m/evals \
+  --seedset accept --env-preset 37.2 --r1-backend rust \
+  --r1-tiers T0,T2,T3,T4 --r1-games 256 --r1-chunk 128 --decoding sample --r2 network \
   --library $AUTOTAVERN_ROOT/data/stage3_lib_37_2/s3_exam_37_2.jsonl.gz \
   --curves $AUTOTAVERN_ROOT/data/stage3_lib_37_2/curves_37_2_bot_relative.json \
   --push-run s3_m3b_main_paper18m
@@ -160,7 +171,7 @@ $AUTOTAVERN_ROOT/envs/autoHeartStoneTavern372/bin/python -m autotavern_rl.eval_s
 # 3. 终局/冠军候选权重跑全量成绩单（T0～T5 × sample,greedy + 288 题 R2）
 $AUTOTAVERN_ROOT/envs/autoHeartStoneTavern372/bin/python -m autotavern_rl.eval_suite \
   --ckpt $AUTOTAVERN_ROOT/runs/s3_m3b_main_paper18m/checkpoints/slim_step_00001300.pt \
-  --name s3_m3b_main_paper18m_step1300 --out $AUTOTAVERN_ROOT/runs/s3_m3b_main_paper18m/evals \
+  --name s3_m3b_main_paper18m_step00001300 --out $AUTOTAVERN_ROOT/runs/s3_m3b_main_paper18m/evals \
   --seedset accept --env-preset 37.2 --r1-backend rust \
   --r1-tiers T0,T1,T2,T3,T4,T5 --r1-games 256 --r1-chunk 128 --decoding sample,greedy --r2 network \
   --library $AUTOTAVERN_ROOT/data/stage3_lib_37_2/s3_exam_37_2.jsonl.gz \
