@@ -91,14 +91,19 @@
 
 ---
 
-## 6. 新对话第一步（运行 Phase 2B Gate 1 破局门控 → Gate 2 抗压融合 → 9 小时主训）
+## 6. 新对话第一步（启动 Phase 2B 9 小时正式高本大训 `s3_phase2b_main_paper18m`）
 
 - **已完成（无需返工）**：
-  - ✅ **S3-M0～S3-M3b（1,300 轮）+ Plan B v2 看板 + Phase 2 100 轮双臂门控**（PR #41～#53）：详见 `docs/EXPERIMENT_LOG.md` §9.1～§9.7 与 `results/s3_phase2_gate100/s3_phase2_gate100_summary.json`。
-  - ✅ **Phase 2B 破局底座与双缓冲提速**（`docs/audits/2026-12-09_cross_model_p2_breakout.md`）：`rust_library` 新增 `multiplier_knots`（真人后期坡度曲线）与 `source: snapshot`（1.0× 原味策略快照库混编）+ 编译期实得身材体检；`FixedStepRolloutCollector` 双缓冲预分配消除 28 秒 `t_batch_pack_obs` 拖尾；新增 `scripts/collect_policy_library.py` 与 `scripts/eval_gate_breakout.py`。
+  - ✅ **S3-M0～S3-M3b（1,300 轮）+ Plan B v2 看板 + Phase 2 100 轮双臂门控**（PR #41～#53）：详见 `docs/EXPERIMENT_LOG.md` §9.1～§9.7。
+  - ✅ **Phase 2B 破局底座、双缓冲提速与 Gate 1 / Gate 2 双门控实证**（PR #54～#55，`docs/EXPERIMENT_LOG.md` §9.8）：
+    - 双缓冲将 `t_batch_pack_obs` 从 `28.21s` 压到 **`0.10s`**（200 轮总计 0 次慢轮，单轮稳在 `20.4s`）。
+    - **Gate 1（通过）**：从 `M3a s200` 训 100 轮纯真人陡峭曲线（75%）+ Arm B 原味快照（25%），`T4<=12` 翻 3.2 倍（`17→55`）、真 4～6 本商店随从翻 3.5 倍（`11→39`，打原味 Arm B 前四率 `80%`）、T14 本级首次破 4 本（`4.18`）、`R2 Policy-Map` 达 `31.25%`。
+    - **Gate 2（否决排雷）**：混入 `15% T4 + 10% T5` 导致 `T4 sample` 反退（`7.35→7.48`）、`R2 PM` 狂跌 10%（`31.25%→21.25%`）、全线掉本 `-0.35～-0.79`，确认正式主训彻底剔除原生 T4/T5。
 - **当前推进 / 下一步**：
-  1. **采集 `Arm B` 原味策略快照库（`node01` 单卡约 2 分钟）**：`scripts/collect_policy_library.py` 用 `s3_phase2_gate100_from1300/checkpoints/slim_step_00000100.pt` 采 200 局训练快照 + 64 局独立 dev 验证快照。
-  2. **跑 35 分钟 Gate 1（`s3_phase2b_gate1`，`configs/ppo_stage3_phase2b_gate1.yaml`，`--init-from s3_m3a_warmup_paper18m/checkpoints/slim_step_00000200.pt`）**：
-     - 用 `scripts/eval_gate_breakout.py` 同种子对比 `M3a s200`、`Gate1 s100`、`Arm B s100`，验收是否真正涌现 T12 前 4 本 + 部署 4～6 本商店随从并在陡峭曲线上击败基线。
-  3. **Gate 1 通过后跑 35 分钟 Gate 2（`configs/ppo_stage3_phase2b_gate2_pressure.yaml`，混入 15% T4 + 10% T5）**：
-     - 验收冻结 `T4 sample` 较 `Arm A` 改善 `>= 0.25`、`T5 greedy` T9 存活 `20/256 → 40+/256`，全部达标后正式开 9 小时主训。
+  1. **跑 8.0 小时 Phase 2B 正式高本大训（`s3_phase2b_main_paper18m`，`configs/ppo_stage3_phase2b_main_paper18m.yaml`，1,400 轮 / 3.67 亿决策）**：
+     - 起跑点：`--init-from $AUTOTAVERN_ROOT/runs/s3_phase2b_gate1/checkpoints/slim_step_00000100.pt`；
+     - 配方：纯 Gate 1 陡峭曲线 + Arm B 原味快照（0% 原生 T4/T5），第 800 轮起余弦退火 `1.0e-4 → 3.0e-5`，每 200 轮留 `slim` 存档。
+  2. **训后自动双验收（全部自动推 VPS，零手动搬运）**：
+     - Plan B v2 4 卡过程快考（`step 200..1200`）+ 终局全量（`step 1400` 含 `T0..T5` + `R2`）；
+     - `scripts/eval_gate_breakout.py`（自动上传 VPS `diagnose/`）同种子配对对比 `Gate1_s100`、`ArmB_s100`、`Main_s600`、`Main_s1000`、`Main_s1400`。
+  3. **长训完成后下一步**：将炼出的 37.2 二代高本战神也采进策略快照库，与一代 1 本战神 `Arm B` 组成「1 本快攻 + 6 本大怪」双流派自博弈飞轮。
