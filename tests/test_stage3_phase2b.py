@@ -586,3 +586,64 @@ def test_eval_gate_breakout_auto_vps_push_resolution(tmp_path: Path):
     assert eval_gate._resolve_push_run("none", p_under_runs) is None
     assert eval_gate._resolve_push_run("", p_under_runs) is None
     assert eval_gate._resolve_push_run("explicit_run", p_other) == "explicit_run"
+
+
+def test_stage3_phase2d_early_bridge_configs_and_curve_math():
+    """Verify Phase 2D 100-iter gate & 1300-iter overnight --resume configs + exact A/T4 midpoint bridge math."""
+    for gate_name, ext_name, expected_n_knots in (
+        ("ppo_stage3_phase2d_gate100_ctrl.yaml", "ppo_stage3_phase2d_ext1300_ctrl.yaml", 2),
+        ("ppo_stage3_phase2d_gate100_bridge.yaml", "ppo_stage3_phase2d_ext1300_bridge.yaml", 3),
+    ):
+        g = TrainConfig.from_yaml(REPO_ROOT / "configs" / gate_name)
+        e = TrainConfig.from_yaml(REPO_ROOT / "configs" / ext_name)
+        for c, iters in ((g, 100), (e, 1300)):
+            c.check_reserved()
+            assert c.env_preset == "37.2"
+            assert c.rollout_mode == "fixed_step"
+            assert c.total_iterations == iters
+            assert c.seed == 742
+            assert c.lr == pytest.approx(1.0e-4)
+            assert c.lr_warmup_iters == 10
+            assert c.lr_warmup_start == pytest.approx(3.0e-5)
+            assert c.target_kl == pytest.approx(0.015)
+            assert c.kl_abort_mult == pytest.approx(2.0)
+            assert c.minibatch_size == 32768
+            assert c.epochs == 1
+            assert c.entropy_coef == pytest.approx(0.002)
+            assert isinstance(c.task_brief, dict)
+            for key in ("tag", "what", "why", "watch"):
+                val = c.task_brief[key]
+                assert len(val) >= 6 and "~" not in val and ":\\" not in val and "/home/" not in val
+        rg = _validate_rust_library(g.rust_library, controlled=(0,))
+        re = _validate_rust_library(e.rust_library, controlled=(0,))
+        assert rg is not None and re is not None
+        assert rust_rung_mix_equal(rg["rung_mix"], re["rung_mix"])
+        assert sum(1 for x in rg["rung_mix"] if x["kind"] == "multiplier_knots") == expected_n_knots
+        assert sum(x["weight"] for x in rg["rung_mix"] if x["kind"] == "multiplier_knots") == pytest.approx(0.75)
+        assert sum(x["weight"] for x in rg["rung_mix"] if x["kind"] == "snapshot") == pytest.approx(0.25)
+        assert g.placement_reward == e.placement_reward
+        assert e.lr_decay_start_iter == 800
+        assert e.lr_min == pytest.approx(3.0e-5)
+
+    # Exact single-variable parity between gate100_ctrl and gate100_bridge (only rung_mix & task_brief differ)
+    c_ctrl = asdict(TrainConfig.from_yaml(REPO_ROOT / "configs" / "ppo_stage3_phase2d_gate100_ctrl.yaml"))
+    c_br = asdict(TrainConfig.from_yaml(REPO_ROOT / "configs" / "ppo_stage3_phase2d_gate100_bridge.yaml"))
+    for k in set(c_ctrl) | set(c_br):
+        if k in ("rust_library", "task_brief"):
+            continue
+        assert c_ctrl[k] == c_br[k], f"Phase 2D ctrl vs bridge mismatch on key={k}"
+
+    # Verify exact midpoint bridge math: A + 0.5 * max(0, T4 - A) on T1..T8, zero late dilution on T10..T20
+    curves = _fake_5tier_curves()
+    curve_a = build_multiplier_knots_curve(
+        curves, knots={1: 1.0, 6: 1.0, 8: 1.75, 10: 5.25, 15: 11.5}, target_max_turn=20
+    )
+    bridge = build_multiplier_knots_curve(
+        curves, knots={1: 2.1875, 6: 2.1875, 8: 2.5625, 10: 5.25, 15: 11.5}, target_max_turn=20
+    )
+    t4_ext = extrapolate_curve_turns(curves["T4"], target_max_turn=20)
+    for t in (1, 2, 4, 6, 8):
+        assert bridge[t] == pytest.approx(0.5 * (curve_a[t] + t4_ext[t]), rel=1e-5)
+    for t in range(10, 21):
+        assert bridge[t] == pytest.approx(curve_a[t], rel=1e-6)
+
