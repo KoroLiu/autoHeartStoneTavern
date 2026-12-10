@@ -1,0 +1,90 @@
+# Stage 3 / Phase 2C A/B Treatment Arm (Patch 37.2, 18M paper model, 4 x RTX 4090 48GB, ~2.2h)
+# Paired 350-iter treatment starting from `s3_phase2b_main_paper18m` step 1400 (`--init-from .../slim_step_00001400.pt`).
+# Carves 15% from Curve A into gentle Turn 6-9 transition Curve C (T1-4 1.0x -> T6 1.75x ~115 -> T8 2.50x ~280
+# -> T10 5.25x -> T15 11.5x, zero late dilution and zero native T4/T5 early wipeout) and upgrades the 25% snapshot
+# pool to Gen-2 mixed snapshots (ArmB_s100 + Main_s1400). Identical seed, LR, batch, reward, and KL breaker as ctrl.
+seed: 642
+mode: "bots"
+n_games_per_rank: 256
+threads_per_rank: 16
+target_decisions_per_iter: 262144
+max_aligned_decisions_per_iter: 262144
+total_iterations: 350
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 10
+
+env_preset: "37.2"
+rollout_mode: "fixed_step"
+rollout_steps: 256
+strict_text_emb: true
+min_text_emb_coverage: 0.90
+
+gamma: 1.0
+gae_lambda: 0.995
+clip_eps: 0.2
+target_kl: 0.015
+kl_abort_mult: 2.0
+entropy_coef: 0.002
+entropy_mode: "joint"
+value_coef: 0.5
+aux_coef: 0.1
+lr: 6.0e-5
+lr_warmup_iters: 10
+lr_warmup_start: 2.0e-5
+lr_decay_start_iter: null
+lr_min: null
+grad_norm_clip: 0.5
+minibatch_size: 32768
+micro_batch_size: 2048
+epochs: 1
+
+precision: "fp32"
+allow_tf32: true
+compile: false
+
+rust_library:
+  library_path: null
+  curves_path: null
+  snapshot_library_path: null
+  seats: [1, 2, 3, 4, 5, 6, 7]
+  rung_mix:
+    # 35% Curve A (soft early T1-6 1.0x -> steep T10 5.25x -> T15 11.5x)
+    - {knots: {1: 1.0, 6: 1.0, 8: 1.75, 10: 5.25, 15: 11.5}, weight: 0.35}
+    # 25% Curve B (mild T1-6 1.5x -> steep T15 10.5x)
+    - {knots: {1: 1.5, 6: 1.5, 8: 2.25, 10: 4.75, 15: 10.5}, weight: 0.25}
+    # 15% Curve C (gentle T6-T9 tempo bridge: T6 1.75x ~115, T8 2.50x ~280 -> merges into Curve A at T10..T15)
+    - {knots: {1: 1.0, 4: 1.0, 6: 1.75, 8: 2.50, 10: 5.25, 15: 11.5}, weight: 0.15}
+    # 25% Gen-2 unscaled 1.0x mixed policy snapshots (ArmB_s100 + Main_s1400)
+    - {source: "snapshot", weight: 0.25}
+  max_rung: 5.0
+  sigma: 0.25
+  pool_size_per_round: 256
+  k_nearest: 8
+  late: 20
+  extras: true
+  fail_on_dropped: true
+
+placement_reward:
+  scheme: "first_place_mild"
+  start_decisions: 0
+  end_decisions: 0
+  standardize: true
+
+checkpoint_every_iters: 50
+slim_every_iters: 175
+keep_slim: 6
+keep_full_checkpoints: 2
+eval_every_iters: 0
+diag_sample_frac: 0.05
+timing_breakdown: true
+
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+
+task_brief:
+  tag: "双臂对照 · Phase2C B组T6-T9过渡+二代快照 (350轮 · 约2.2小时)"
+  what: "从二代战神 Main_s1400 起跑的 350 轮新课程实验组（约 9,175 万决策 / 约 2.2 小时），从 Curve A 拨出 15% 设为第 6 到 9 回合温和过渡曲线（T6 约 115、T8 约 280、T10 起保持 11.5x 后期高压），并将 25% 快照升级为 Arm B + Main_s1400 二代混合快照池。"
+  why: "精准补齐 Main_s1400 在冻结 T4 第 8 到 9 回合暴毙的早中期生存断层，同时用二代自身快照驱动自博弈滚雪球、保住后期大身材与吃鸡率不回落。"
+  watch: "重点看能否在「冻结 T4 名次与第 9 回合存活（基线 85/256）」明显击败 A 组，同时在「steep_curve_A 与 Arm B 主场」不退反进、且全程零 KL 跌坑。"

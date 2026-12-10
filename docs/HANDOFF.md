@@ -91,19 +91,16 @@
 
 ---
 
-## 6. 新对话第一步（启动 Phase 2B 9 小时正式高本大训 `s3_phase2b_main_paper18m`）
+## 6. 新对话第一步（Phase 2C 路线 A：350 轮双臂对照 → 胜者无缝续跑至 800 轮）
 
 - **已完成（无需返工）**：
-  - ✅ **S3-M0～S3-M3b（1,300 轮）+ Plan B v2 看板 + Phase 2 100 轮双臂门控**（PR #41～#53）：详见 `docs/EXPERIMENT_LOG.md` §9.1～§9.7。
-  - ✅ **Phase 2B 破局底座、双缓冲提速与 Gate 1 / Gate 2 双门控实证**（PR #54～#55，`docs/EXPERIMENT_LOG.md` §9.8）：
-    - 双缓冲将 `t_batch_pack_obs` 从 `28.21s` 压到 **`0.10s`**（200 轮总计 0 次慢轮，单轮稳在 `20.4s`）。
-    - **Gate 1（通过）**：从 `M3a s200` 训 100 轮纯真人陡峭曲线（75%）+ Arm B 原味快照（25%），`T4<=12` 翻 3.2 倍（`17→55`）、真 4～6 本商店随从翻 3.5 倍（`11→39`，打原味 Arm B 前四率 `80%`）、T14 本级首次破 4 本（`4.18`）、`R2 Policy-Map` 达 `31.25%`。
-    - **Gate 2（否决排雷）**：混入 `15% T4 + 10% T5` 导致 `T4 sample` 反退（`7.35→7.48`）、`R2 PM` 狂跌 10%（`31.25%→21.25%`）、全线掉本 `-0.35～-0.79`，确认正式主训彻底剔除原生 T4/T5。
-- **当前推进 / 下一步**：
-  1. **跑 8.0 小时 Phase 2B 正式高本大训（`s3_phase2b_main_paper18m`，`configs/ppo_stage3_phase2b_main_paper18m.yaml`，1,400 轮 / 3.67 亿决策）**：
-     - 起跑点：`--init-from $AUTOTAVERN_ROOT/runs/s3_phase2b_gate1/checkpoints/slim_step_00000100.pt`；
-     - 配方：纯 Gate 1 陡峭曲线 + Arm B 原味快照（0% 原生 T4/T5），第 800 轮起余弦退火 `1.0e-4 → 3.0e-5`，每 200 轮留 `slim` 存档。
-  2. **训后自动双验收（全部自动推 VPS，零手动搬运）**：
-     - Plan B v2 4 卡过程快考（`step 200..1200`）+ 终局全量（`step 1400` 含 `T0..T5` + `R2`）；
-     - `scripts/eval_gate_breakout.py`（自动上传 VPS `diagnose/`）同种子配对对比 `Gate1_s100`、`ArmB_s100`、`Main_s600`、`Main_s1000`、`Main_s1400`。
-  3. **长训完成后下一步**：将炼出的 37.2 二代高本战神也采进策略快照库，与一代 1 本战神 `Arm B` 组成「1 本快攻 + 6 本大怪」双流派自博弈飞轮。
+  - ✅ **S3-M0～S3-M3b（1,300 轮）+ Phase 2 Gate + Phase 2B 1,400 轮正式主训 `s3_phase2b_main_paper18m`**（PR #41～#55，详见 `docs/EXPERIMENT_LOG.md` §9.1～§9.9 与 `docs/audits/2026-12-10_cross_model_p2b_main.md`）：
+    - **二代战神 `Main_s1400`（`$AUTOTAVERN_ROOT/runs/s3_phase2b_main_paper18m/checkpoints/slim_step_00001400.pt`）** 在 `steep_curve_A`（`3.88` 名、吃鸡 `20.3%` vs `Arm B` `3.5%`，`-0.508*`）、`Arm B` 主场 `snapshot_dev`（`2.83` 名、吃鸡 `52.7%` vs `3.51`，`-0.684*`）与 `R2 Policy-Map`（`33.8%` vs `17.5%`）三线全面击败一代战神，成为新起跑基线。
+    - 跨模型双盲复盘定位出冻结 `T4=6.69 / T5=7.93` 的核心短板为 **T8→T9 早中期生存断层**（T4 第 8→9 回合 `219→85`，但活过 T12 吃鸡率高达 `79.6%`），同时 `iter 930` 的 `KL=0.0245` 跌坑需靠收紧 KL 熔断（`0.015 × 2.0 = 0.030`）防范。
+- **当前推进 / 下一步（路线 A，约 8.5 小时满载）**：
+  1. **采集二代混合策略快照库（`node01` 单卡约 2 分钟）**：`scripts/collect_policy_library.py` 同时传入 `ArmB_s100` 与 `Main_s1400`，生成 `gen2_mix_snap_train.jsonl.gz`（200 局）+ `gen2_mix_snap_dev.jsonl.gz`（64 局）。
+  2. **350 轮严格配对双臂对照（均从 `Main_s1400` 起跑，同种子 642、同 `lr=6e-5`、同 KL 熔断 `0.030`，共约 4.4 小时）**：
+     - **A 组（原配方对照）**：`configs/ppo_stage3_phase2c_ab350_ctrl.yaml` + `armB_snap_train.jsonl.gz`；
+     - **B 组（T6–T9 过渡曲线 + 二代混合快照）**：`configs/ppo_stage3_phase2c_ab350_tempo.yaml`（从 Curve A 拨出 15% 设 `T1-4 1.0× → T6 1.75× → T8 2.50× → T10 5.25× → T15 11.5×`）+ `gen2_mix_snap_train.jsonl.gz`。
+  3. **双臂配对验收（约 25 分钟，全自动推 VPS）**：冻结 `T3/T4/T5 + R2` + `eval_gate_breakout.py`（自动传 VPS `diagnose/`）同种子对比 `Main_s1400`、`Ctrl_s350`、`Tempo_s350`。
+  4. **胜者无缝 `--resume` 续跑至 800 轮（+450 轮 / 约 2.8 小时）**：用对应的 `configs/ppo_stage3_phase2c_ext800_{ctrl,tempo}.yaml`（第 500 轮起余弦退火到 `2.5e-5`）补满整晚产出并做终局全量验收。
