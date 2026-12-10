@@ -1,0 +1,83 @@
+# Stage 3 / Phase 2C Winner Extension Config (Control Arm, --resume 350 -> 800 iters, +450 iters / ~2.8h)
+# Use ONLY if Control Arm (`ab350_ctrl`) wins the 350-iter paired A/B gate.
+# Exact same rust_library & placement_reward fingerprint as `ppo_stage3_phase2c_ab350_ctrl.yaml` for seamless --resume.
+seed: 642
+mode: "bots"
+n_games_per_rank: 256
+threads_per_rank: 16
+target_decisions_per_iter: 262144
+max_aligned_decisions_per_iter: 262144
+total_iterations: 800
+turn_action_caps: [15, 20, 25, 30, 35, 45, 50, 55, 60]
+dashboard_every_iters: 10
+
+env_preset: "37.2"
+rollout_mode: "fixed_step"
+rollout_steps: 256
+strict_text_emb: true
+min_text_emb_coverage: 0.90
+
+gamma: 1.0
+gae_lambda: 0.995
+clip_eps: 0.2
+target_kl: 0.015
+kl_abort_mult: 2.0
+entropy_coef: 0.002
+entropy_mode: "joint"
+value_coef: 0.5
+aux_coef: 0.1
+lr: 6.0e-5
+lr_warmup_iters: 10
+lr_warmup_start: 2.0e-5
+lr_decay_start_iter: 500
+lr_min: 2.5e-5
+grad_norm_clip: 0.5
+minibatch_size: 32768
+micro_batch_size: 2048
+epochs: 1
+
+precision: "fp32"
+allow_tf32: true
+compile: false
+
+rust_library:
+  library_path: null
+  curves_path: null
+  snapshot_library_path: null
+  seats: [1, 2, 3, 4, 5, 6, 7]
+  rung_mix:
+    - {knots: {1: 1.0, 6: 1.0, 8: 1.75, 10: 5.25, 15: 11.5}, weight: 0.50}
+    - {knots: {1: 1.5, 6: 1.5, 8: 2.25, 10: 4.75, 15: 10.5}, weight: 0.25}
+    - {source: "snapshot", weight: 0.25}
+  max_rung: 5.0
+  sigma: 0.25
+  pool_size_per_round: 256
+  k_nearest: 8
+  late: 20
+  extras: true
+  fail_on_dropped: true
+
+placement_reward:
+  scheme: "first_place_mild"
+  start_decisions: 0
+  end_decisions: 0
+  standardize: true
+
+checkpoint_every_iters: 50
+slim_every_iters: 150
+keep_slim: 8
+keep_full_checkpoints: 2
+eval_every_iters: 0
+diag_sample_frac: 0.05
+timing_breakdown: true
+
+watchdog_enabled: true
+watchdog_cooldown_s: 1800.0
+max_runs_gb: 15.0
+min_partition_free_gb: 20.0
+
+task_brief:
+  tag: "胜者续跑 · Phase2C A组原配方 (350→800轮 · +2.8小时)"
+  what: "在 350 轮双臂对照胜出后的 --resume 无缝续跑（补跑 450 轮至 800 轮 / 累计 2.10 亿决策），第 500 轮起学习率余弦退火至 2.5e-5 稳定收口。"
+  why: "把双臂胜出路线继续放大到整晚 8 到 9 小时满载产出，刷新 37.2 主力最强权重。"
+  watch: "重点看第 800 轮在冻结 T3/T4、steep_curve_A 与二代快照考场上的综合突破与 R2 笔试稳定度。"

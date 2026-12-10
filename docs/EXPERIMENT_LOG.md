@@ -433,6 +433,23 @@ All Stage 3 foundation milestones (`S3-M0`, `S3-M1a`, `S3-M1b`) were verified on
 - **Decision (Locked 9h Formal Main Run)**:
   - Reject Gate 2; launch **`s3_phase2b_main_paper18m`** (`configs/ppo_stage3_phase2b_main_paper18m.yaml`, **`1,400` iters / `367.0M` decisions / ~8.0h**) initialized from **`Gate1 s100`** using the pure verified **Gate 1 breakout mix (`50%` Curve A + `25%` Curve B + `25%` Arm B `1.0×` snapshot, `0%` native T4/T5)**, cosine LR decay `1.0e-4 → 3.0e-5` from iter 800, slim checkpoints every 200 iters, and automatic VPS diagnose push in `eval_gate_breakout.py`.
 
+### 9.9 Stage 3 Phase 2B 1,400-Iter Formal Main Run (`s3_phase2b_main_paper18m`, `main@a0283d5`, 2026-12-10) → Phase 2C Route A Dual-Arm A/B
+- **Training Telemetry (`367.0M` decisions, `8.73h` wall, `med=20.29s`, `mean=22.45s`, `97` host-contention iters `>35s`, `t_batch_pack_obs med=0.098s / max=1.20s`)**:
+  - `0` Rust library errors, `0` dropped trinkets/secrets, `0` NaN, `0` KL aborts, `first_mb_ratio_max_err <= 1.53e-5`, `100%` successor bootstrap (`0` zero / `0` last_value).
+  - Trajectory (`it 1 → 600 → 1000 → 1400`): train `avg_placement` `6.62 → 3.93 → 3.63 → 3.56`, `top1` `0% → 21.0% → 23.0% → 26.5%`, `top4` `6.4% → 58.1% → 65.0% → 66.1%`, `EV` `0.725 → 0.848 → 0.838 → 0.856`, `norm_entropy` `0.287 → 0.151 → 0.112 → 0.111` (mainly `move` conditional entropy `2.148 → 0.186`; `buy`/`play_mag` stable; `type_entropy` `0.350 → 0.171`).
+  - Two anomalies diagnosed: `iter 99` (`pl=6.72, games=231`) = benign `--resume` boundary after `iter 98`; `iter 929–955` = real PPO KL shock (`it 929 gnorm=0.457` → `it 930 approx_kl=0.0245 / post_kl=0.0471`, missed by `0.15` breaker → 25-iter EV/Top-1 dip & temporary `step 1000` R2 drop to `22.3%`, fully recovered by `step 1200–1400`).
+- **Paired Breakout Eval (`diagnose/phase2b_main_breakout_eval.json`, auto-uploaded to VPS, `n=256, sample`)**:
+  - **`steep_curve_A` (`T15=7,388`)**: **`Main_s1400 = 3.88` (`20.3%` Top-1, `55.9%` Top-4, `T14 p50=3,651`)** decisively beats `ArmB_s100 = 4.38` (`3.5%` Top-1, **`-0.508 [-0.781, -0.238]*`**) and `Gate1_s100 = 5.40` (`-1.523*`).
+  - **`snapshot_dev` (`1.0×` Arm B)**: **`Main_s1400 = 2.83` (`52.7%` Top-1, `73.8%` Top-4)** crushes `ArmB_s100 = 3.51` (`39.8%` Top-1, **`-0.684 [-1.047, -0.313]*`**) and still improved `-0.520 [-0.859, -0.184]*` from `Main_s1000` (`3.35 → 2.83`).
+- **Frozen R1-37.2 + R2 Full 13/13 Eval (`step 1400`)**:
+  - `T0 = 1.18/1.17`, `T2 = 1.43/1.42`, `T3 = 3.31/3.15` (`57.0%` Top-1), `T4 = 6.86/6.69` (`39/49 = 79.6%` Top-1 among Turn-12 survivors, but `219 → 85` Turn 8→9 wipeout!), `T5 = 7.91/7.93` (`140 → 9` Turn 8→9 wipeout), **`R2 = 31.3% (Policy-Map 33.8% / 27/80)`**.
+- **Cross-Model Diagnosis & Phase 2C Route A Decision (`docs/audits/2026-12-10_cross_model_p2b_main.md`)**:
+  - Frozen `T4/T5` losses stem from Turn 6–9 early tempo (`Main_s1400` T6/T8 = `105/208` vs `Curve A` soft `T6=67` vs `T4` `223/378`), while `T4<=12` declined `55 → 11` as Tier 2–3 Timewarp (`T14=3,651`) sufficed under soft early turns.
+  - **Next (Route A, matched 350-iter A/B from `Main_s1400` → `--resume` winner to 800 iters)**:
+    - `ab350_ctrl` (`configs/ppo_stage3_phase2c_ab350_ctrl.yaml`): exact Phase 2B mix, `lr=6.0e-5`, tightened KL breaker `0.015 × 2.0 = 0.030`.
+    - `ab350_tempo` (`configs/ppo_stage3_phase2c_ab350_tempo.yaml`): identical seed/LR/batch/KL breaker, carving `15%` from Curve A into gentle Turn 6–9 transition **Curve C (`T1-4 1.0× → T6 1.75× [~115] → T8 2.50× [~280] → T10 5.25× → T15 11.5×`)** + **Gen-2 mixed snapshot pool (`ArmB_s100 + Main_s1400`)**.
+    - Winning arm seamlessly extends 350 → 800 iters via `--resume` (`configs/ppo_stage3_phase2c_ext800_{ctrl,tempo}.yaml`, cosine decay from iter 500 to `2.5e-5`).
+
 
 
 

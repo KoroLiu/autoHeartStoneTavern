@@ -539,6 +539,40 @@ def test_stage3_phase2b_yaml_configs_valid_and_clean():
     assert main_cfg.slim_every_iters == 200
     assert main_cfg.keep_slim == 10
 
+    # Phase 2C Route A paired 350-iter A/B + 800-iter --resume extension configs
+    for ab_name, ext_name, expected_n_knots in (
+        ("ppo_stage3_phase2c_ab350_ctrl.yaml", "ppo_stage3_phase2c_ext800_ctrl.yaml", 2),
+        ("ppo_stage3_phase2c_ab350_tempo.yaml", "ppo_stage3_phase2c_ext800_tempo.yaml", 3),
+    ):
+        ab = TrainConfig.from_yaml(REPO_ROOT / "configs" / ab_name)
+        ext = TrainConfig.from_yaml(REPO_ROOT / "configs" / ext_name)
+        for c, iters in ((ab, 350), (ext, 800)):
+            c.check_reserved()
+            assert c.env_preset == "37.2"
+            assert c.rollout_mode == "fixed_step"
+            assert c.total_iterations == iters
+            assert c.seed == 642
+            assert c.lr == pytest.approx(6.0e-5)
+            assert c.target_kl == pytest.approx(0.015)
+            assert c.kl_abort_mult == pytest.approx(2.0)
+            assert c.minibatch_size == 32768
+            assert c.epochs == 1
+            assert c.entropy_coef == pytest.approx(0.002)
+            assert isinstance(c.task_brief, dict)
+            for key in ("tag", "what", "why", "watch"):
+                val = c.task_brief[key]
+                assert len(val) >= 6 and "~" not in val and ":\\" not in val and "/home/" not in val
+        r_ab = _validate_rust_library(ab.rust_library, controlled=(0,))
+        r_ext = _validate_rust_library(ext.rust_library, controlled=(0,))
+        assert r_ab is not None and r_ext is not None
+        assert rust_rung_mix_equal(r_ab["rung_mix"], r_ext["rung_mix"])
+        assert sum(1 for x in r_ab["rung_mix"] if x["kind"] == "multiplier_knots") == expected_n_knots
+        assert sum(x["weight"] for x in r_ab["rung_mix"] if x["kind"] == "multiplier_knots") == pytest.approx(0.75)
+        assert sum(x["weight"] for x in r_ab["rung_mix"] if x["kind"] == "snapshot") == pytest.approx(0.25)
+        assert ab.placement_reward == ext.placement_reward
+        assert ext.lr_decay_start_iter == 500
+        assert ext.lr_min == pytest.approx(2.5e-5)
+
 
 def test_eval_gate_breakout_auto_vps_push_resolution(tmp_path: Path):
     eval_gate = _load_script("eval_gate_push_test", "scripts/eval_gate_breakout.py")
